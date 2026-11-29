@@ -1,5 +1,10 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.93 — 30 November 2026 (development candidate)
+
+- Fix recurring release metadata audit for the 19-asset Stable distribution using the shared versioned asset contract.
+- Regression-test missing mandatory updater aliases and preserve immutable historical assets.
+
 ## 0.99.92 Stable — 27 November 2026 (development candidate; publication pending)
 
 - Restrict initial signed updater artifact URLs to the exact canonical platform/version release asset; retain mandatory signature verification.

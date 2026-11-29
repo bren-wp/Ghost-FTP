@@ -1,6 +1,6 @@
 # Ghost FTP — capability and acceptance roadmap
 
-Baseline: published v0.99.88, main fa492fb6f6f94947b65223bfec59f60d9363866f (26 November 2026). Next source: 0.99.89 Preview. Windows 10/11 x64 and Linux x86_64 only. Original Ghost FTP code, brand and UI. Feature presence in source is not proof of installed native acceptance.
+Baseline: published v0.99.92, main c7cd14f5840a726137951f6a9eaf03baf5719558 (27 November 2026). Next source: 0.99.93 Stable candidate. Windows 10/11 x64 and Linux x86_64 only. Original Ghost FTP code, brand and UI. Feature presence in source is not proof of installed native acceptance.
 
 ## Evidence and gaps
 
@@ -17,7 +17,7 @@ Baseline: published v0.99.88, main fa492fb6f6f94947b65223bfec59f60d9363866f (26 
 | SSH and mount | terminal.rs, virtualfs/windows.rs; terminal, feature-gated Windows Cloud Filter | Local/dynamic forwarding with explicit bind scope, per-hop auth, lifecycle limits; installed mount acceptance and Linux feasibility; no standalone server |
 | Credential protection | credentials.rs, linux_secret_service.rs, native candidate | Prepared security commits, real KWallet lock/restart, Windows installed acceptance, audit temporary memory, no production candidate switch |
 | Encryption | backup.rs; encrypted local backup | Independently designed/maintained interoperable client-side encrypted vault, authenticated filenames and migration; no ad-hoc cryptography |
-| Release and UX | real native captures, package workflows, static audits | Signed publisher identity, installed upgrades, accessibility, DPI, large directories, three audits and 15 assets per Preview; no claim of blanket superiority |
+| Release and UX | real native captures, package workflows, static audits | Signed publisher identity, installed upgrades, accessibility, DPI, large directories, three audits and 19 mandatory assets per Stable release; no claim of blanket superiority |
 
 ## Delivery order
 
@@ -29,7 +29,7 @@ Baseline: published v0.99.88, main fa492fb6f6f94947b65223bfec59f60d9363866f (26 
 - P5: cloud conditional operations and metadata, interoperable client-side encryption, advanced archive preview and safe batch renaming; archive extraction must reject traversal, symlinks, bombs and overwrite by default.
 - P6: installed OS acceptance, screen-reader/keyboard support, responsive/high-DPI native UI, signed Windows/Linux packages, trusted updater, SBOM, independent audits. Stable only after actual evidence.
 
-Every phase requires original implementation, real UI affordances only when operational, English-first plus all existing translations, no developer text, migration/rollback tests, no blind cleanup, one active PR, exact-head CI, immutable version/tag, and all 15 verified distribution assets. Preserve existing settings, transfers, files, remote data and secrets. Retain the internal Agent but do not revive retired public Server/CLI/Demo or platforms.
+Every phase requires original implementation, real UI affordances only when operational, English-first plus all existing translations, no developer text, migration/rollback tests, no blind cleanup, one active PR, exact-head CI, immutable version/tag, and all 19 verified distribution assets. Preserve existing settings, transfers, files, remote data and secrets. Retain the internal Agent but do not revive retired public Server/CLI/Demo or platforms.
 
 ## External reference documentation (functional research, not source dependencies)
 
