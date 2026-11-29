@@ -647,7 +647,9 @@ fn verify_update_generation(
     expected.validate()?;
     let destination = root.join("recovery.ghostftpbak");
     anyhow::ensure!(
-        std::fs::symlink_metadata(&destination)?.file_type().is_file(),
+        std::fs::symlink_metadata(&destination)?
+            .file_type()
+            .is_file(),
         "recovery archive must be a regular file"
     );
     let archive = decrypt(password, &destination)?;
@@ -661,7 +663,6 @@ fn verify_update_generation(
             .context("decode recovery snapshot")?,
     );
     validate_sqlite_restore_bytes(root, &bytes)
-
 }
 
 /// Inspect an existing backup without applying it — decrypts + returns the
@@ -1265,19 +1266,26 @@ mod tests {
             prepare_update_backup_with_vault(&dir, &db, "short", source, target, &mut vault)
                 .is_err()
         );
-        assert!(
-            prepare_update_backup_with_vault(&dir, &db, "test recovery password", target, source, &mut vault)
-                .is_err()
-        );
+        assert!(prepare_update_backup_with_vault(
+            &dir,
+            &db,
+            "test recovery password",
+            target,
+            source,
+            &mut vault
+        )
+        .is_err());
         let password = "test recovery password";
-        let first = prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+        let first =
+            prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
                 .unwrap();
         let first_path = dir
             .join(format!("pre-update-{first}"))
             .join("recovery.ghostftpbak");
         let original = std::fs::read(&first_path).unwrap();
         db.settings_set("theme", "\"after\"").unwrap();
-        let second = prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+        let second =
+            prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
                 .unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&first_path).unwrap(), original);
