@@ -3,6 +3,7 @@
 ## 0.99.93 — 30 November 2026 (development candidate)
 
 - Fix recurring release metadata audit for the 19-asset Stable distribution using the shared versioned asset contract.
+- Preflight the SQLite WAL checkpoint before replacing update intent; bound recovery-record reads and keep post-update database checks off the async runtime. Add blocked-reader and byte-limit regressions.
 - Regression-test missing mandatory updater aliases and preserve immutable historical assets.
 
 ## 0.99.92 Stable — 27 November 2026 (development candidate; publication pending)

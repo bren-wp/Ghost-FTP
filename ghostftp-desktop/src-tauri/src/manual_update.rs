@@ -121,18 +121,14 @@ pub(crate) fn record_attempt(db: &crate::db::Db, source: &str, target: &str) -> 
 }
 
 fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, String> {
-    // Unlike the historical single-setting helper, this propagates DB read errors.
-    let settings = db
-        .settings_get_all()
-        .map_err(|_| "Cannot read update recovery status")?;
-    let Some(value) = settings.get(UPDATE_ATTEMPT_KEY) else {
+    let Some(value) = db
+        .bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)
+        .map_err(|_| "Cannot read update recovery status")?
+    else {
         return Ok(None);
     };
-    if value.len() > MAX_RESPONSE {
-        return Err("Invalid update recovery record".into());
-    }
     let attempt: UpdateAttempt =
-        serde_json::from_str(value).map_err(|_| "Invalid update recovery record")?;
+        serde_json::from_str(&value).map_err(|_| "Invalid update recovery record")?;
     let attempt = update_attempt(&attempt.source, &attempt.target)?;
     let installed = version_parts(current).ok_or("Invalid installed version")?;
     let target = version_parts(&attempt.target).ok_or("Invalid recorded update version")?;
@@ -150,10 +146,13 @@ fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, 
 }
 
 #[tauri::command]
-pub fn update_recovery_notice(
+pub async fn update_recovery_notice(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
-    recovery_notice(&state.db, env!("CARGO_PKG_VERSION"))
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || recovery_notice(&db, env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|_| "Cannot read update recovery status".to_string())?
 }
 
 #[cfg(test)]
