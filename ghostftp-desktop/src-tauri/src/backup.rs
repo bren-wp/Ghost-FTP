@@ -94,8 +94,31 @@ struct Cred {
     secret: String,
 }
 
+/// Authenticated by the archive's existing AEAD envelope, not by its filename.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryManifest {
+    generation: uuid::Uuid,
+    source: String,
+    target: String,
+}
+
+impl RecoveryManifest {
+    fn validate(&self) -> Result<()> {
+        let source = crate::manual_update::version_parts(&self.source)
+            .context("invalid recovery source version")?;
+        let target = crate::manual_update::version_parts(&self.target)
+            .context("invalid recovery target version")?;
+        anyhow::ensure!(!self.generation.is_nil(), "invalid recovery generation");
+        anyhow::ensure!(source < target, "invalid recovery version lineage");
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Archive {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<RecoveryManifest>,
     created_ms: i64,
     #[serde(default)]
     profiles_json: Option<String>,
@@ -335,6 +358,9 @@ fn clear_archive_memory(archive: &mut Archive) {
 }
 
 fn validate_archive(archive: &Archive) -> Result<()> {
+    if let Some(manifest) = &archive.recovery {
+        manifest.validate()?;
+    }
     if archive.credentials.len() > MAX_CREDENTIALS {
         bail!("backup contains too many credential records");
     }
@@ -489,6 +515,17 @@ fn export_with_vault(
     dest: &Path,
     vault: &mut impl RestoreVault,
 ) -> Result<BackupSummary> {
+    export_with_manifest(dir, db, password, dest, vault, None)
+}
+
+fn export_with_manifest(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    dest: &Path,
+    vault: &mut impl RestoreVault,
+    recovery: Option<RecoveryManifest>,
+) -> Result<BackupSummary> {
     validate_export_password(password)?;
 
     // WAL-safe DB snapshot into a temp file. The guard removes it on every
@@ -499,6 +536,7 @@ fn export_with_vault(
     let mut db_bytes = std::fs::read(&tmp).context("read ghostftp.db snapshot")?;
 
     let mut archive = Archive {
+        recovery,
         created_ms: crate::db::now_ms(),
         profiles_json: read_backup_config_if_present(dir, "profiles.json")?,
         bridge_json: read_backup_config_if_present(dir, "bridge.json")?,
@@ -546,18 +584,32 @@ fn export_with_vault(
 
 /// Create a new, independently decryptable recovery generation. The caller
 /// supplies a recovery password; no password is written to app settings.
-pub(crate) fn prepare_update_backup(dir: &Path, db: &Db, password: &str) -> Result<uuid::Uuid> {
-    prepare_update_backup_with_vault(dir, db, password, &mut OsVault)
+pub(crate) fn prepare_update_backup(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    source: &str,
+    target: &str,
+) -> Result<uuid::Uuid> {
+    prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)
 }
 
 fn prepare_update_backup_with_vault(
     dir: &Path,
     db: &Db,
     password: &str,
+    source: &str,
+    target: &str,
     vault: &mut impl RestoreVault,
 ) -> Result<uuid::Uuid> {
     validate_export_password(password)?;
     let generation = uuid::Uuid::new_v4();
+    let manifest = RecoveryManifest {
+        generation,
+        source: source.into(),
+        target: target.into(),
+    };
+    manifest.validate()?;
     let root = dir.join(format!("pre-update-{generation}"));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -569,21 +621,47 @@ fn prepare_update_backup_with_vault(
         .create(&root)
         .context("create new recovery generation")?;
     let destination = root.join("recovery.ghostftpbak");
-    export_with_vault(dir, db, password, &destination, vault)?;
-    // Verify the final promoted archive, not just its staging file. The same
-    // SQLite validator is used by actual restore; no credentials are restored.
-    let archive = decrypt(password, &destination)?;
-    let bytes = zeroize::Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(&archive.ghostftp_db_b64)
-            .context("decode recovery snapshot")?,
-    );
-    validate_sqlite_restore_bytes(&root, &bytes)?;
+    export_with_manifest(
+        dir,
+        db,
+        password,
+        &destination,
+        vault,
+        Some(manifest.clone()),
+    )?;
+    verify_update_generation(&root, password, &manifest)?;
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|directory| directory.sync_all())
         .context("sync recovery generation directory metadata")?;
     Ok(generation)
+}
+
+/// Read-only restore preflight for an expected generation. A different valid
+/// backup encrypted with the same password must never satisfy this identity.
+fn verify_update_generation(
+    root: &Path,
+    password: &str,
+    expected: &RecoveryManifest,
+) -> Result<()> {
+    expected.validate()?;
+    let destination = root.join("recovery.ghostftpbak");
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&destination)?.file_type().is_file(),
+        "recovery archive must be a regular file"
+    );
+    let archive = decrypt(password, &destination)?;
+    anyhow::ensure!(
+        archive.recovery.as_ref() == Some(expected),
+        "recovery generation identity or version lineage mismatch"
+    );
+    let bytes = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(&archive.ghostftp_db_b64)
+            .context("decode recovery snapshot")?,
+    );
+    validate_sqlite_restore_bytes(root, &bytes)
+
 }
 
 /// Inspect an existing backup without applying it — decrypts + returns the
@@ -1175,24 +1253,50 @@ mod tests {
 
     #[test]
     fn pre_update_generation_keeps_previous_recovery_and_requires_password() {
-        let dir = std::env::temp_dir().join(format!("ghostftp-pre-update-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ghostftp-pre-update-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Db::open(&dir.join("ghostftp.db")).unwrap();
         db.settings_set("theme", "\"before\"").unwrap();
         let mut vault = TestVault::default();
-        assert!(prepare_update_backup_with_vault(&dir, &db, "short", &mut vault).is_err());
+        let source = "0.99.92";
+        let target = "0.99.93";
+        assert!(
+            prepare_update_backup_with_vault(&dir, &db, "short", source, target, &mut vault)
+                .is_err()
+        );
+        assert!(
+            prepare_update_backup_with_vault(&dir, &db, "test recovery password", target, source, &mut vault)
+                .is_err()
+        );
         let password = "test recovery password";
-        let first = prepare_update_backup_with_vault(&dir, &db, password, &mut vault).unwrap();
+        let first = prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+                .unwrap();
         let first_path = dir
             .join(format!("pre-update-{first}"))
             .join("recovery.ghostftpbak");
         let original = std::fs::read(&first_path).unwrap();
         db.settings_set("theme", "\"after\"").unwrap();
-        let second = prepare_update_backup_with_vault(&dir, &db, password, &mut vault).unwrap();
+        let second = prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+                .unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&first_path).unwrap(), original);
         assert!(inspect(password, &first_path).is_ok());
         assert!(inspect("wrong recovery password", &first_path).is_err());
+        let expected = RecoveryManifest {
+            generation: first,
+            source: source.into(),
+            target: target.into(),
+        };
+        let first_root = first_path.parent().unwrap();
+        let second_root = dir.join(format!("pre-update-{second}"));
+        assert!(verify_update_generation(first_root, password, &expected).is_ok());
+        assert!(verify_update_generation(second_root, password, &expected).is_err());
+        let wrong_target = RecoveryManifest {
+            target: "0.99.94".into(),
+            ..expected
+        };
+        assert!(verify_update_generation(first_root, password, &wrong_target).is_err());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1322,6 +1426,7 @@ mod tests {
     fn malformed_and_legacy_plaintext_profile_backups_are_rejected() {
         let json = r#"[{"id":"legacy","name":"Legacy","protocol":"sftp","host":"host","port":22,"username":"user","auth":{"kind":"password","password":"must-not-persist"}}]"#;
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: Some(json.to_string()),
             bridge_json: None,
@@ -1395,6 +1500,7 @@ mod tests {
         let original_db = dir.join("ghostftp.db");
         std::fs::write(&original_db, b"original database untouched").unwrap();
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: Some("[]".to_string()),
             bridge_json: None,
@@ -1536,6 +1642,7 @@ mod tests {
     #[test]
     fn rejects_unknown_credential_service() {
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: None,
             bridge_json: None,

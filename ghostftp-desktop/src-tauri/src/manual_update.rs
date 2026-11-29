@@ -139,7 +139,8 @@ fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, 
     let attempt: UpdateAttempt =
         serde_json::from_str(&value).map_err(|_| "Invalid update recovery record")?;
     if let Some(generation) = &attempt.backup_generation {
-        let parsed = uuid::Uuid::parse_str(generation).map_err(|_| "Invalid recovery generation")?;
+        let parsed =
+            uuid::Uuid::parse_str(generation).map_err(|_| "Invalid recovery generation")?;
         if parsed.to_string() != *generation {
             return Err("Invalid recovery generation".into());
         }
