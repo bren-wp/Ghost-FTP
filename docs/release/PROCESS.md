@@ -1,3 +1,5 @@
+> Current development candidate: v0.99.93 Stable; previous published canonical release: v0.99.92. All 19 required artifacts and the independent signed updater contract must be validated.
+
 # Ghost FTP release process — Windows/Linux desktop
 
 **Active source:** 0.99.91 Stable candidate. **Previous canonical public release:** v0.99.90 (published 27 November 2026). Check GitHub Releases for the actual newest published edition; development version numbers do not prove publication.
