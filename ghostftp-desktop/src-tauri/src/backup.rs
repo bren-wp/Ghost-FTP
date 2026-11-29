@@ -292,7 +292,7 @@ fn credential_target_allowed(service: &str, account: &str) -> bool {
         && !account.chars().any(char::is_control)
 }
 
-fn validate_export_password(password: &str) -> Result<()> {
+pub(crate) fn validate_export_password(password: &str) -> Result<()> {
     let len = password.len();
     if len < MIN_EXPORT_PASSWORD_BYTES {
         bail!("backup password must be at least {MIN_EXPORT_PASSWORD_BYTES} bytes");
@@ -542,6 +542,48 @@ fn export_with_vault(
         .with_context(|| format!("write verified backup to {}", dest.display()))?;
 
     Ok(summary)
+}
+
+/// Create a new, independently decryptable recovery generation. The caller
+/// supplies a recovery password; no password is written to app settings.
+pub(crate) fn prepare_update_backup(dir: &Path, db: &Db, password: &str) -> Result<uuid::Uuid> {
+    prepare_update_backup_with_vault(dir, db, password, &mut OsVault)
+}
+
+fn prepare_update_backup_with_vault(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    vault: &mut impl RestoreVault,
+) -> Result<uuid::Uuid> {
+    validate_export_password(password)?;
+    let generation = uuid::Uuid::new_v4();
+    let root = dir.join(format!("pre-update-{generation}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&root)
+        .context("create new recovery generation")?;
+    let destination = root.join("recovery.ghostftpbak");
+    export_with_vault(dir, db, password, &destination, vault)?;
+    // Verify the final promoted archive, not just its staging file. The same
+    // SQLite validator is used by actual restore; no credentials are restored.
+    let archive = decrypt(password, &destination)?;
+    let bytes = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(&archive.ghostftp_db_b64)
+            .context("decode recovery snapshot")?,
+    );
+    validate_sqlite_restore_bytes(&root, &bytes)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .context("sync recovery generation directory metadata")?;
+    Ok(generation)
 }
 
 /// Inspect an existing backup without applying it — decrypts + returns the
@@ -1129,6 +1171,30 @@ mod tests {
             account: account.to_string(),
             secret: secret.to_string(),
         }
+    }
+
+    #[test]
+    fn pre_update_generation_keeps_previous_recovery_and_requires_password() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-pre-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Db::open(&dir.join("ghostftp.db")).unwrap();
+        db.settings_set("theme", "\"before\"").unwrap();
+        let mut vault = TestVault::default();
+        assert!(prepare_update_backup_with_vault(&dir, &db, "short", &mut vault).is_err());
+        let password = "test recovery password";
+        let first = prepare_update_backup_with_vault(&dir, &db, password, &mut vault).unwrap();
+        let first_path = dir
+            .join(format!("pre-update-{first}"))
+            .join("recovery.ghostftpbak");
+        let original = std::fs::read(&first_path).unwrap();
+        db.settings_set("theme", "\"after\"").unwrap();
+        let second = prepare_update_backup_with_vault(&dir, &db, password, &mut vault).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first_path).unwrap(), original);
+        assert!(inspect(password, &first_path).is_ok());
+        assert!(inspect("wrong recovery password", &first_path).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

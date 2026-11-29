@@ -1431,10 +1431,7 @@ mod tests {
             );
             reader.execute_batch("ROLLBACK").unwrap();
             db.prepare_for_update(key, "new-intent").unwrap();
-            assert_eq!(
-                db.settings_get(key).unwrap().as_deref(),
-                Some("new-intent")
-            );
+            assert_eq!(db.settings_get(key).unwrap().as_deref(), Some("new-intent"));
             assert_eq!(
                 db.settings_get("theme").unwrap().as_deref(),
                 Some("\"dark\"")

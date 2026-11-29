@@ -4,6 +4,7 @@
 
 - Fix recurring release metadata audit for the 19-asset Stable distribution using the shared versioned asset contract.
 - Preflight the SQLite WAL checkpoint before replacing update intent; bound recovery-record reads and keep post-update database checks off the async runtime. Add blocked-reader and byte-limit regressions.
+- Require a newly generated, independently decryptable AES-256-GCM/Argon2id recovery archive before a signed native installation. Verify the promoted archive and SQLite snapshot; associate its UUID with the durable update intent. Recovery passwords are user-provided and not persisted. Installed rollback, complete credential migration and cross-device restore remain unverified.
 - Regression-test missing mandatory updater aliases and preserve immutable historical assets.
 
 ## 0.99.92 Stable — 27 November 2026 (development candidate; publication pending)

@@ -92,7 +92,7 @@ interface UpdaterState {
   /** Check now. `quiet` swallows the "up to date" toast + any endpoint error
    *  (used for the throttled launch check); a manual check surfaces both. */
   check: (quiet: boolean) => Promise<void>;
-  downloadAndInstall: () => Promise<void>;
+  downloadAndInstall: (backupPassword: string) => Promise<void>;
   restart: () => Promise<void>;
   /** Throttled launch check. Returns a no-op cleanup so it slots into the same
    *  mount pattern as the other startup stores. */
@@ -164,7 +164,7 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     }
   },
 
-  downloadAndInstall: async () => {
+  downloadAndInstall: async (backupPassword) => {
     if (!heldVersion || get().status !== "available") return;
     const target = heldVersion;
     // Reserve the operation synchronously, including while awaiting preflight.
@@ -174,7 +174,7 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
       return;
     }
     try {
-      await ipc.installSignedUpdate(target, (progress) => {
+      await ipc.installSignedUpdate(target, backupPassword, (progress) => {
         set({ downloaded: progress.downloaded, total: progress.total });
       });
       heldVersion = null;
@@ -182,9 +182,11 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     } catch (error) {
       console.warn("Native update failed", redactSensitiveText(error, 240));
       const phase = typeof error === "object" && error !== null && "phase" in error ? error.phase : null;
-      if (phase === "prepare" || phase === "download") {
+      if (phase === "prepare" || phase === "download" || phase === "backup") {
         set({ status: "available", downloaded: 0, total: null });
-        toast.warning("Update postponed", phase === "prepare"
+        toast.warning("Update postponed", phase === "backup"
+          ? "Ghost FTP could not create and verify the encrypted recovery backup. Nothing was installed."
+          : phase === "prepare"
           ? "Finish transfers, close remote editors, disable folder sync and complete pending backup restores before updating."
           : "Ghost FTP couldn't download or verify the update. Try again.");
         return;

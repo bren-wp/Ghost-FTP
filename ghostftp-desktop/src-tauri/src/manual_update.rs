@@ -99,6 +99,8 @@ pub(crate) fn ensure_public_setting(key: &str) -> Result<(), String> {
 struct UpdateAttempt {
     source: String,
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_generation: Option<String>,
 }
 
 fn update_attempt(source: &str, target: &str) -> Result<UpdateAttempt, String> {
@@ -110,11 +112,18 @@ fn update_attempt(source: &str, target: &str) -> Result<UpdateAttempt, String> {
     Ok(UpdateAttempt {
         source: source.into(),
         target: target.into(),
+        backup_generation: None,
     })
 }
 
-pub(crate) fn record_attempt(db: &crate::db::Db, source: &str, target: &str) -> Result<(), String> {
-    let attempt = update_attempt(source, target)?;
+pub(crate) fn record_attempt(
+    db: &crate::db::Db,
+    source: &str,
+    target: &str,
+    generation: uuid::Uuid,
+) -> Result<(), String> {
+    let mut attempt = update_attempt(source, target)?;
+    attempt.backup_generation = Some(generation.to_string());
     let value = serde_json::to_string(&attempt).map_err(|_| "Cannot record update attempt")?;
     db.prepare_for_update(UPDATE_ATTEMPT_KEY, &value)
         .map_err(|_| "Cannot persist or checkpoint update recovery state".into())
@@ -129,6 +138,12 @@ fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, 
     };
     let attempt: UpdateAttempt =
         serde_json::from_str(&value).map_err(|_| "Invalid update recovery record")?;
+    if let Some(generation) = &attempt.backup_generation {
+        let parsed = uuid::Uuid::parse_str(generation).map_err(|_| "Invalid recovery generation")?;
+        if parsed.to_string() != *generation {
+            return Err("Invalid recovery generation".into());
+        }
+    }
     let attempt = update_attempt(&attempt.source, &attempt.target)?;
     let installed = version_parts(current).ok_or("Invalid installed version")?;
     let target = version_parts(&attempt.target).ok_or("Invalid recorded update version")?;
@@ -186,8 +201,8 @@ mod tests {
             let db = crate::db::Db::open(&path).unwrap();
             db.settings_set("testUserPreference", "\"dark\"").unwrap();
             assert!(recovery_notice(&db, "0.99.91").unwrap().is_none());
-            assert!(record_attempt(&db, "0.99.91", "0.99.90").is_err());
-            record_attempt(&db, "0.99.91", "0.99.92").unwrap();
+            assert!(record_attempt(&db, "0.99.91", "0.99.90", uuid::Uuid::new_v4()).is_err());
+            record_attempt(&db, "0.99.91", "0.99.92", uuid::Uuid::new_v4()).unwrap();
         }
         {
             let db = crate::db::Db::open(&path).unwrap();

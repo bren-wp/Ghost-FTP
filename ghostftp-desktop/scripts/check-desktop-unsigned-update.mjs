@@ -54,7 +54,7 @@ const create = (definition) => {
 const deps = {
   zustand: { create },
   "@tauri-apps/plugin-process": { relaunch: async () => { restarts++; } },
-  "@/lib/ipc": { ipc: { settingsSet: async () => {}, settingsGetAll: async () => ({}), checkManualUpdate: async () => { manualChecks++; return manualOffered; }, listTransfers: async () => { if (snapshotGate) await snapshotGate; if (snapshotFailure) throw Error("snapshot unavailable"); return transfers; }, transferQueueState: async () => ({ waiting }), checkSignedUpdate: async () => { checks++; return offered; }, installSignedUpdate: async (target, onProgress) => { targetVersion = target; maintenanceCalls++; if (maintenanceFailure) throw { phase: "prepare" }; if (installFailurePhase) throw { phase: installFailurePhase }; onProgress({ downloaded: 42, total: 42 }); installs++; }, updateRecoveryNotice: async () => recoveryNotice } },
+  "@/lib/ipc": { ipc: { settingsSet: async () => {}, settingsGetAll: async () => ({}), checkManualUpdate: async () => { manualChecks++; return manualOffered; }, listTransfers: async () => { if (snapshotGate) await snapshotGate; if (snapshotFailure) throw Error("snapshot unavailable"); return transfers; }, transferQueueState: async () => ({ waiting }), checkSignedUpdate: async () => { checks++; return offered; }, installSignedUpdate: async (target, backupPassword, onProgress) => { assert.equal(backupPassword, "fixture recovery password"); targetVersion = target; maintenanceCalls++; if (maintenanceFailure) throw { phase: "prepare" }; if (installFailurePhase) throw { phase: installFailurePhase }; onProgress({ downloaded: 42, total: 42 }); installs++; }, updateRecoveryNotice: async () => recoveryNotice } },
   "./toastStore": { toast: {
     info: (...args) => notifications.push(["info", ...args]),
     warning: (...args) => notifications.push(["warning", ...args]),
@@ -104,29 +104,29 @@ offered = { available: true, version: "9.9.9", currentVersion: "0.99.91", downlo
 await store.getState().check(false);
 for (const status of ["queued", "transferring", "paused", "unknown"]) {
   transfers = [{ status }];
-  await store.getState().downloadAndInstall();
+  await store.getState().downloadAndInstall("fixture recovery password");
   assert.equal(installs, 0, status);
   assert.equal(store.getState().status, "available");
 }
 transfers = [];
 waiting = ["pending"];
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(installs, 0, "Native queue may contain work absent from transfer snapshot");
 waiting = [];
 snapshotFailure = true;
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(installs, 0, "Unknown queue state must fail closed");
 snapshotFailure = false;
 transfers = ["done", "skipped", "error", "canceled"].map(status => ({ status }));
 maintenanceFailure = true;
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(installs, 0, "Exclusive native admission refusal must block installation");
 assert.equal(store.getState().status, "available");
 maintenanceFailure = false;
 let unblock;
 snapshotGate = new Promise(resolve => { unblock = resolve; });
-const first = store.getState().downloadAndInstall();
-await store.getState().downloadAndInstall();
+const first = store.getState().downloadAndInstall("fixture recovery password");
+await store.getState().downloadAndInstall("fixture recovery password");
 unblock();
 await first;
 snapshotGate = null;
@@ -157,15 +157,15 @@ assert.equal(store.getState().recoveryNotice, recoveryNotice, "Startup surfaces 
 store.setState({ status: "idle" });
 await store.getState().check(false);
 installFailurePhase = "download";
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(store.getState().status, "available", "A verified pre-install failure permits retry");
 installFailurePhase = "install";
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(store.getState().status, "recoveryRequired", "Uncertain install requires recovery");
 const checksBeforeRecovery = checks;
 const installsBeforeRecovery = installs;
 await store.getState().check(false);
-await store.getState().downloadAndInstall();
+await store.getState().downloadAndInstall("fixture recovery password");
 assert.equal(checks, checksBeforeRecovery, "Recovery must not start another update check");
 assert.equal(installs, installsBeforeRecovery, "Recovery must not run another installer");
 await store.getState().restart();
