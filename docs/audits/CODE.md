@@ -1,4 +1,4 @@
-> **Ghost FTP v0.99.94 Stable development. Previous public release: v0.99.93. Active audits retain security and functional requirements; retired design-reference comparisons are not release gates.**
+> **Ghost FTP v0.99.95 Stable development. Previous public release: v0.99.94. Active audits retain security and functional requirements; retired design-reference comparisons are not release gates.**
 
 See [v0.99.71 Windows code/performance audit](WINDOWS_SECURITY_PERFORMANCE_0.99.71.md); static dead-code candidates are advisory until proven unused by the native builds.
 
@@ -99,7 +99,7 @@ TypeScript `noUnusedLocals`, production reachability, Rust Clippy, Go vet and An
 **Trenutačna razvojna verzija:** 0.99.5 (Preview). Prethodni nalazi ostaju povijesni; validacija nove verzije provodi se kroz obvezni CI.
 
 
-Current development line: 0.99.94. Previous canonical release: 0.99.93. The previous canonical Stable release is v0.99.93; consult GitHub Releases and `docs/releases/0.99.93.md` for its actual acceptance limits.
+Current development line: 0.99.95. Previous canonical release: 0.99.94. The previous canonical Stable release is v0.99.94; consult GitHub Releases and `docs/releases/0.99.94.md` for its actual acceptance limits.
 
 ### Structural clone review (v0.99.91)
 

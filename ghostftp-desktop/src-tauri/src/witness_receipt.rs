@@ -278,8 +278,7 @@ mod tests {
     fn persistent_pin_enrollment_and_missing_state_fail_closed() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
 
-        let dir =
-            std::env::temp_dir().join(format!("ghostftp-witness-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ghostftp-witness-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::credentials::configure_recovery_test_vault(dir.join("vault"), None);
         let db_path = dir.join("ghostftp.db");

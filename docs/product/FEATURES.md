@@ -1,4 +1,4 @@
-> **Ghost FTP v0.99.94 Stable-channel candidate. Previous public release: v0.99.93. Publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Ghost FTP v0.99.95 Stable-channel candidate. Previous public release: v0.99.94. Publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP — Implemented Features
 

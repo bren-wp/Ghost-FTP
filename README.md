@@ -29,7 +29,7 @@ FTP, FTPS, SFTP and supported cloud destinations — with smarter file managemen
 
 **[Explore the latest release notes](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.93)** for verified downloads and platform-specific packages. See [release notes](docs/releases/0.99.93.md).
 
-**Ghost FTP 0.99.94 Stable** is in development; download the published v0.99.93 above.
+**Ghost FTP 0.99.95 Stable** is in development; download the published v0.99.94 above.
 
 ## Built for the way you work
 

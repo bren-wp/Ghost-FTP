@@ -1,4 +1,4 @@
-> **Ghost FTP v0.99.94 Stable candidate. Previous public release: v0.99.93. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Ghost FTP v0.99.95 Stable candidate. Previous public release: v0.99.94. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP — Recommended Next Work
 
@@ -134,4 +134,4 @@ User-facing and release-facing names should use:
 Framework-specific words such as Tauri should be kept only where technically required by the build ecosystem. Renaming `src-tauri` purely for appearance is not recommended because it increases maintenance/build risk without improving the user experience.
 
 
-Current development line: 0.99.94. Previous canonical release: 0.99.93. The previous canonical Stable release is v0.99.93; see GitHub Releases and `docs/releases/0.99.93.md` for its acceptance limits.
+Current development line: 0.99.95. Previous canonical release: 0.99.94. The previous canonical Stable release is v0.99.94; see GitHub Releases and `docs/releases/0.99.94.md` for its acceptance limits.
