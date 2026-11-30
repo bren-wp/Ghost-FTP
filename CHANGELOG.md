@@ -1,5 +1,9 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.94 — 30 November 2026 (development candidate)
+
+- Add an optional offline Ed25519 witness status receipt and explicit public-key fingerprint verification against a caller-supplied challenge, installation scope, unsigned counter and root. Reject wrong keys, changed state, invalid signatures and oversized or duplicate-key JSON. Existing witness databases and the legacy operator proof workflow are unchanged. Native update enforcement, authenticated proof submission, durable enrollment, key rotation and installed rollback remain outstanding.
+
 ## 0.99.93 — 30 November 2026 (development candidate)
 
 - Fix recurring release metadata audit for the 19-asset Stable distribution using the shared versioned asset contract.

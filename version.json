@@ -1,8 +1,8 @@
 {
-  "version": "0.99.93",
-  "previousVersion": "0.99.92",
-  "build": "2026.11.30.01",
+  "version": "0.99.94",
+  "previousVersion": "0.99.93",
+  "build": "2026.11.30.02",
   "releaseDate": "30 November 2026",
   "channel": "stable",
-  "previousPublishedVersion": "0.99.92"
+  "previousPublishedVersion": "0.99.93"
 }

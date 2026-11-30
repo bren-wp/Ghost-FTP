@@ -12,3 +12,25 @@ The proof authenticates consistency relative to a pinned root, not the submitter
 The witness stores only scope, counters and digests, not credentials or backup contents. Strict advancement and SQLite transactions preserve the previous anchor on rejected proofs. Do not copy the witness DB into the application's recovery directory. Backing up both on the same rollback domain defeats independence. Tests: `python3 -m unittest discover -s tools/recovery-witness -p 'test_*.py'`.
 
 The witness also rejects a stale anchor when a newer receipt remains in the same database, including across decimal counter boundaries. This check is schema-compatible and uses a receipt scan without loading history into application memory. It does not detect coordinated rollback of the entire witness database, authenticate historical receipts, or replace independently protected witness storage.
+
+## Optional signed status receipts (candidate)
+
+Requires Python 3 and a trusted OpenSSL 3 executable on PATH. The independently administered witness operator generates and protects a dedicated Ed25519 private key; never put the private key in the application, repository, recovery archive or release signing infrastructure. Example for a protected POSIX directory (use equivalent restricted ACLs on Windows):
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -out witness-private.pem
+openssl pkey -in witness-private.pem -pubout -outform DER -out witness-public.der
+openssl dgst -sha256 witness-public.der
+```
+
+Authenticate the public-key SHA-256 fingerprint independently and retain it in verifier-controlled storage. Never accept a key or fingerprint merely because a receipt claims it. Generate a fresh 32-byte random challenge for each check (for example `openssl rand -hex 32`) on the verifier, store it as an outstanding one-use challenge, and send it to the witness operator. Issue a signed snapshot:
+
+```sh
+python3 signed_receipt.py issue --db /trusted/storage/witness.db --private-key witness-private.pem --challenge CHALLENGE > receipt.json
+python3 signed_receipt.py verify receipt.json --public-key witness-public.der --pin PIN --challenge CHALLENGE --scope SCOPE --count COUNT --root ROOT
+```
+
+The expected scope, count and root must come from the independently evaluated local state, not the receipt. Consume the challenge after verification and never reuse it. This CLI validates a supplied pin and challenge, but does not store them or enforce one-use semantics itself. The signed payload is the domain bytes `ghostftp:recovery-witness:status-receipt:v1\0` followed by ASCII scope, canonical decimal unsigned count, root, challenge and SHA-256 of canonical 44-byte DER SubjectPublicKeyInfo, separated by NUL bytes. Ed25519 signature is 64 bytes encoded as lowercase hex. This is a signed snapshot, not an authenticated advancement request or proof of the current witness state after the snapshot was read.
+
+Keep the private key under independently managed access controls. The tool does not implement a key vault, automated enrollment, key rotation/revocation, persistent pinning, network service or native installer enforcement. The existing operator-approved advance flow and database schema are unchanged. Do not treat successful verification alone as permission to install an update.
