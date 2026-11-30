@@ -294,7 +294,7 @@ mod tests {
         let mut payload = DOMAIN.to_vec();
         payload.extend_from_slice(
             [scope.as_str(), "1", &root, &challenge, &pin]
-                .join("\\0")
+                .join("\0")
                 .as_bytes(),
         );
         let signature = key
