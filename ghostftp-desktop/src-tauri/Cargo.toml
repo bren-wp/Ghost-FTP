@@ -1,6 +1,6 @@
 [package]
 name = "ghostftp"
-version = "0.99.92"
+version = "0.99.93"
 edition = "2021"
 description = "Ghost FTP — secure modern FTP, FTPS, SFTP and SSH file transfer client."
 authors = ["Brendigo LTD", "Brendigo, obrt za programiranje"]
@@ -132,6 +132,8 @@ argon2 = "0.5"
 aes-gcm = "0.10"
 flate2 = "1"
 rand = "0.8"
+# Recovery secrets and decrypted snapshots require wiping on both platforms.
+zeroize = "=1.9.1"
 
 # Windows-only: registry access for the PuTTY sessions importer, plus the
 # Cloud Filter API (`cldapi.dll`) that powers on-demand virtual folders (Plan 9)
@@ -140,8 +142,6 @@ rand = "0.8"
 # provider. Using the wrapper instead of hand-rolled `windows`-crate FFI keeps
 # the unsafe surface tiny for code that can only be verified manually in Explorer.
 [target.'cfg(unix)'.dependencies]
-# Linux credential helper and native candidate use the existing locked version.
-zeroize = "=1.9.1"
 # POSIX no-follow and close-on-exec flags protect known_hosts and backup
 libc = "0.2"
 

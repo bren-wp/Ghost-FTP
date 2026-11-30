@@ -99,6 +99,8 @@ pub(crate) fn ensure_public_setting(key: &str) -> Result<(), String> {
 struct UpdateAttempt {
     source: String,
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_generation: Option<String>,
 }
 
 fn update_attempt(source: &str, target: &str) -> Result<UpdateAttempt, String> {
@@ -110,29 +112,53 @@ fn update_attempt(source: &str, target: &str) -> Result<UpdateAttempt, String> {
     Ok(UpdateAttempt {
         source: source.into(),
         target: target.into(),
+        backup_generation: None,
     })
 }
 
-pub(crate) fn record_attempt(db: &crate::db::Db, source: &str, target: &str) -> Result<(), String> {
-    let attempt = update_attempt(source, target)?;
+pub(crate) fn record_attempt(
+    db: &crate::db::Db,
+    source: &str,
+    target: &str,
+    generation: uuid::Uuid,
+) -> Result<(), String> {
+    let mut attempt = update_attempt(source, target)?;
+    attempt.backup_generation = Some(generation.to_string());
     let value = serde_json::to_string(&attempt).map_err(|_| "Cannot record update attempt")?;
     db.prepare_for_update(UPDATE_ATTEMPT_KEY, &value)
         .map_err(|_| "Cannot persist or checkpoint update recovery state".into())
 }
 
-fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, String> {
-    // Unlike the historical single-setting helper, this propagates DB read errors.
-    let settings = db
-        .settings_get_all()
-        .map_err(|_| "Cannot read update recovery status")?;
-    let Some(value) = settings.get(UPDATE_ATTEMPT_KEY) else {
+/// Independently anchored heads must match all three journal identity fields.
+pub(crate) fn recovery_identity(
+    db: &crate::db::Db,
+) -> anyhow::Result<Option<(String, String, String)>> {
+    let Some(value) = db.bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)? else {
         return Ok(None);
     };
-    if value.len() > MAX_RESPONSE {
-        return Err("Invalid update recovery record".into());
-    }
+    let attempt: UpdateAttempt = serde_json::from_str(&value)?;
+    update_attempt(&attempt.source, &attempt.target).map_err(anyhow::Error::msg)?;
+    Ok(attempt
+        .backup_generation
+        .map(|generation| (generation, attempt.source, attempt.target)))
+}
+
+fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, String> {
+    let Some(value) = db
+        .bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)
+        .map_err(|_| "Cannot read update recovery status")?
+    else {
+        return Ok(None);
+    };
     let attempt: UpdateAttempt =
-        serde_json::from_str(value).map_err(|_| "Invalid update recovery record")?;
+        serde_json::from_str(&value).map_err(|_| "Invalid update recovery record")?;
+    if let Some(generation) = &attempt.backup_generation {
+        let parsed =
+            uuid::Uuid::parse_str(generation).map_err(|_| "Invalid recovery generation")?;
+        if parsed.to_string() != *generation {
+            return Err("Invalid recovery generation".into());
+        }
+    }
     let attempt = update_attempt(&attempt.source, &attempt.target)?;
     let installed = version_parts(current).ok_or("Invalid installed version")?;
     let target = version_parts(&attempt.target).ok_or("Invalid recorded update version")?;
@@ -150,10 +176,23 @@ fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, 
 }
 
 #[tauri::command]
-pub fn update_recovery_notice(
+pub async fn update_recovery_notice(
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
-    recovery_notice(&state.db, env!("CARGO_PKG_VERSION"))
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Cannot access recovery state".to_string())?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::backup::check_update_catalog(&dir, &db)
+            .map_err(|_| "Recovery trust anchor requires review")?;
+        recovery_notice(&db, env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|_| "Cannot read update recovery status".to_string())?
 }
 
 #[cfg(test)]
@@ -187,8 +226,8 @@ mod tests {
             let db = crate::db::Db::open(&path).unwrap();
             db.settings_set("testUserPreference", "\"dark\"").unwrap();
             assert!(recovery_notice(&db, "0.99.91").unwrap().is_none());
-            assert!(record_attempt(&db, "0.99.91", "0.99.90").is_err());
-            record_attempt(&db, "0.99.91", "0.99.92").unwrap();
+            assert!(record_attempt(&db, "0.99.91", "0.99.90", uuid::Uuid::new_v4()).is_err());
+            record_attempt(&db, "0.99.91", "0.99.92", uuid::Uuid::new_v4()).unwrap();
         }
         {
             let db = crate::db::Db::open(&path).unwrap();

@@ -104,8 +104,13 @@ pub async fn install_signed_update(
     app: AppHandle,
     state: State<'_, AppState>,
     target: String,
+    backup_password: String,
     progress: Channel<DownloadProgress>,
 ) -> Result<(), UpdateFailure> {
+    let password = zeroize::Zeroizing::new(backup_password);
+    crate::backup::validate_export_password(&password).map_err(|_| {
+        UpdateFailure::new("backup", "Choose a recovery password of 12 or more bytes")
+    })?;
     let current = env!("CARGO_PKG_VERSION");
     if !newer_target(current, &target) {
         return Err(UpdateFailure::new("check", "Invalid update version"));
@@ -151,11 +156,12 @@ pub async fn install_signed_update(
     // the async runtime while retaining the exclusive maintenance guard.
     let recovery_db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        manual_update::record_attempt(&recovery_db, current, &target)
+        crate::backup::prepare_update_backup(&dir, &recovery_db, &password, current, &target)
+            .map(|_| ())
+            .map_err(|_| UpdateFailure::new("backup", "Cannot create or verify recovery backup"))
     })
     .await
-    .map_err(|_| UpdateFailure::new("prepare", "Cannot verify recovery state"))?
-    .map_err(|_| UpdateFailure::new("prepare", "Cannot checkpoint recovery state"))?;
+    .map_err(|_| UpdateFailure::new("prepare", "Cannot verify recovery state"))??;
     // Once installation can start, retain admission until process exit.
     // The plugin verifies the signed bytes again at install; do not bypass it.
     state.transfers.retain_update_maintenance(guard).await;

@@ -9,3 +9,5 @@ Stable here describes the verified distribution channel, not an assertion of com
 Windows Authenticode and Linux package signing remain desirable and are reported separately. Unsigned manual downloads remain permitted. Never install unsigned automatic updates. Keep the embedded updater verification key, signed-version and downgrade checks; incomplete signature sets fail closed. No signing bypass is permitted.
 
 The update web root contains actual release-specific Windows EXE/MSI and Linux DEB/RPM installers, excludes portable packages, and serves local URLs only. Verify SHA-256 and exact-source provenance before publication.
+
+From v0.99.92, the 19-asset inventory includes mandatory byte-identical Windows Update EXE and Linux Update DEB/RPM aliases. The shared versioned validator is authoritative for post-publication metadata verification; never infer completeness from a fixed asset count.

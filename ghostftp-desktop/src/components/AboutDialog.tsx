@@ -160,6 +160,17 @@ function UpdatesContent() {
   const error = useUpdater((s) => s.error);
   const check = useUpdater((s) => s.check);
   const download = useUpdater((s) => s.downloadAndInstall);
+  const [backupPassword, setBackupPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const passwordBytes = new TextEncoder().encode(backupPassword).length;
+  const backupReady = passwordBytes >= 12 && passwordBytes <= 1024 && backupPassword === confirmPassword;
+  const startUpdate = () => {
+    if (!backupReady) return;
+    const password = backupPassword;
+    setBackupPassword("");
+    setConfirmPassword("");
+    void download(password);
+  };
   const restart = useUpdater((s) => s.restart);
   const label = status === "checking" ? "Checking for updates…"
     : status === "available" ? `Ghost FTP ${offered ?? "update"} is available.`
@@ -183,9 +194,18 @@ function UpdatesContent() {
     <p className="mt-3 text-[12px] text-text-muted" aria-live="polite">{label}</p>
     {recoveryNotice && <p className="mt-2 text-[13px] text-text-muted" role="status">{recoveryNotice}</p>}
     {manualVersion && <p className="mt-2 text-[13px] text-accent" role="status">Ghost FTP {manualVersion} is available for manual installation. Open official downloads below.</p>}
+    {status === "available" && <div className="mt-4 grid gap-2 rounded-lg border border-border p-3">
+      <p className="text-[13px] text-text-muted">Choose and remember a recovery password (at least 12 bytes). Ghost FTP creates an encrypted backup in its application data folder before installation. Keep the password separately; it is not saved by Ghost FTP.</p>
+      <label className="text-[13px] text-text-muted">Recovery password
+        <input type="password" autoComplete="new-password" className="mt-1 block w-full rounded border border-border bg-[#051929] p-2 text-text" value={backupPassword} onChange={(event) => setBackupPassword(event.target.value)} />
+      </label>
+      <label className="text-[13px] text-text-muted">Confirm recovery password
+        <input type="password" autoComplete="new-password" className="mt-1 block w-full rounded border border-border bg-[#051929] p-2 text-text" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} />
+      </label>
+    </div>}
     <div className="mt-5 flex flex-wrap gap-2">
       <button className="ghost-primary-button" disabled={status === "checking" || status === "downloading" || status === "ready" || status === "recoveryRequired"} onClick={() => void check(false)}><RefreshCw size={14}/> {tr("Check for Updates")}</button>
-      {status === "available" && <button className="ghost-primary-button" onClick={() => void download()}>{tr("Download & install")}</button>}
+      {status === "available" && <button className="ghost-primary-button" disabled={!backupReady} onClick={startUpdate}>{tr("Download & install")}</button>}
       {(status === "ready" || status === "recoveryRequired") && <button className="ghost-primary-button" onClick={() => void restart()}>{tr("Restart now")}</button>}
     </div>
     <div className="mt-5 rounded-lg border border-border bg-[#051929] p-4">

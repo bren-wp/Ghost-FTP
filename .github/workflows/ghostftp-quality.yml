@@ -35,6 +35,9 @@ jobs:
       - name: VM hard-reset harness safety unit tests
         run: python3 -m unittest discover -s tools/recovery-vm -p 'test_*.py'
 
+      - name: Independent recovery witness unit tests
+        run: python3 -m unittest discover -s tools/recovery-witness -p 'test_*.py'
+
       - name: Verify version train transition regression matrix
         run: node .github/scripts/check-version-policy.mjs
 

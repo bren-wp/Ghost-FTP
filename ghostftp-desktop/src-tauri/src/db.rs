@@ -1139,6 +1139,29 @@ impl Db {
         Ok(row)
     }
 
+    /// Read only the bounded native recovery record, without loading unrelated
+    /// settings or treating SQLite errors as a missing record.
+    pub(crate) fn bounded_update_record(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let limit = i64::try_from(max_bytes).context("invalid recovery record limit")?;
+        let row = conn.query_row(
+            "SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END
+             FROM settings WHERE key = ?1",
+            rusqlite::params![key, limit],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        match row {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => anyhow::bail!("update recovery record exceeds size limit"),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error).context("read update recovery record"),
+        }
+    }
+
     /// Read-only database health check after observing a new installed version.
     /// This does not certify the executable, vault, or installer transaction.
     pub(crate) fn check_update_database_health(&self) -> Result<()> {
@@ -1163,12 +1186,20 @@ impl Db {
             .pragma_query_value(None, "synchronous", |row| row.get(0))
             .context("verify update journal durability")?;
         anyhow::ensure!(synchronous >= 2, "SQLite FULL durability is unavailable");
+        // Refuse an already-blocked WAL before replacing prior recovery intent.
+        // Another process may still race the final checkpoint; if so the new
+        // durable record is retained as conservative evidence, not success.
+        Self::update_checkpoint(&conn)?;
         conn.execute(
             "INSERT INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms",
             rusqlite::params![key, value, now_ms()],
         )
         .context("record durable update intent")?;
+        Self::update_checkpoint(&conn)
+    }
+
+    fn update_checkpoint(conn: &Connection) -> Result<()> {
         let (busy, log, checkpointed): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1368,6 +1399,65 @@ mod tests {
             assert!(db.settings_get("nativeUpdateAttemptV1").unwrap().is_some());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_update_checkpoint_preserves_previous_intent() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-update-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("ghostftp.db");
+        {
+            let db = Db::open(&path).unwrap();
+            let key = "nativeUpdateAttemptV1";
+            db.prepare_for_update(key, "prior-intent").unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .busy_timeout(Duration::ZERO)
+                .unwrap();
+            let reader = Connection::open(&path).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let prior: String = reader
+                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(prior, "prior-intent");
+            db.settings_set("theme", "\"dark\"").unwrap();
+            assert!(db.prepare_for_update(key, "new-intent").is_err());
+            assert_eq!(
+                db.settings_get(key).unwrap().as_deref(),
+                Some("prior-intent")
+            );
+            reader.execute_batch("ROLLBACK").unwrap();
+            db.prepare_for_update(key, "new-intent").unwrap();
+            assert_eq!(db.settings_get(key).unwrap().as_deref(), Some("new-intent"));
+            assert_eq!(
+                db.settings_get("theme").unwrap().as_deref(),
+                Some("\"dark\"")
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_recovery_record_is_bounded_in_bytes() {
+        let db = Db::open_in_memory().unwrap();
+        let key = "nativeUpdateAttemptV1";
+        assert_eq!(db.bounded_update_record(key, 4).unwrap(), None);
+        db.settings_set("unrelated", &"x".repeat(8192)).unwrap();
+        db.settings_set(key, "žž").unwrap();
+        assert_eq!(
+            db.bounded_update_record(key, 4).unwrap().as_deref(),
+            Some("žž")
+        );
+        assert!(db.bounded_update_record(key, 3).is_err());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE settings")
+            .unwrap();
+        assert!(db.bounded_update_record(key, 4).is_err());
     }
 
     #[test]

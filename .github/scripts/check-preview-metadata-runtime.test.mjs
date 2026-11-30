@@ -122,7 +122,8 @@ function recentFixture(version, index) {
   const required = expectedReleaseAssets(version).required;
   const checksum = `GhostFTP-v${version}-SHA256SUMS.txt`;
   const assets = required.filter(n => n !== checksum).map((name, i) => {
-    const bytes = Buffer.from("package bytes for " + name);
+    const original = name.replace("-Update-", name.endsWith(".exe") ? "-Setup-" : "-");
+    const bytes = Buffer.from("package bytes for " + original);
     return { id: 10000 + index * 100 + i, name, size: bytes.length,
       digest: "sha256:" + sha(bytes), state: "uploaded" };
   });
@@ -238,4 +239,19 @@ test("v0.99.41 unexpected historical asset rename must fail closed before any re
   assert.notEqual(result.status, 0, "unproven asset identity must never be auto-repaired");
   assert.match(result.stderr, /asset identity|manual provenance|asset recovery forbidden/);
   assert.equal(recent["0.99.41"].prerelease, false);
+});
+
+test("modern predecessor with mandatory update aliases fails closed on missing update file", () => {
+  const {result,recent} = runScenario(data => {
+    const file = path.join(data, PREVIOUS_PUBLISHED + ".json");
+    const release = JSON.parse(fs.readFileSync(file, "utf8"));
+    const alias = release.assets.find(a => a.name.endsWith("-Update-v" + PREVIOUS_PUBLISHED + ".exe"));
+    assert.ok(alias, "modern predecessor must include Windows updater");
+    release.assets = release.assets.filter(a => a.id !== alias.id);
+    release.prerelease = true;
+    fs.writeFileSync(file, JSON.stringify(release));
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /asset inventory mismatch/);
+  assert.equal(recent[PREVIOUS_PUBLISHED].prerelease, true);
 });

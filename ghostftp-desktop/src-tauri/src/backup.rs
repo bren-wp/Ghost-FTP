@@ -94,8 +94,31 @@ struct Cred {
     secret: String,
 }
 
+/// Authenticated by the archive's existing AEAD envelope, not by its filename.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryManifest {
+    generation: uuid::Uuid,
+    source: String,
+    target: String,
+}
+
+impl RecoveryManifest {
+    fn validate(&self) -> Result<()> {
+        let source = crate::manual_update::version_parts(&self.source)
+            .context("invalid recovery source version")?;
+        let target = crate::manual_update::version_parts(&self.target)
+            .context("invalid recovery target version")?;
+        anyhow::ensure!(!self.generation.is_nil(), "invalid recovery generation");
+        anyhow::ensure!(source < target, "invalid recovery version lineage");
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Archive {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<RecoveryManifest>,
     created_ms: i64,
     #[serde(default)]
     profiles_json: Option<String>,
@@ -292,7 +315,7 @@ fn credential_target_allowed(service: &str, account: &str) -> bool {
         && !account.chars().any(char::is_control)
 }
 
-fn validate_export_password(password: &str) -> Result<()> {
+pub(crate) fn validate_export_password(password: &str) -> Result<()> {
     let len = password.len();
     if len < MIN_EXPORT_PASSWORD_BYTES {
         bail!("backup password must be at least {MIN_EXPORT_PASSWORD_BYTES} bytes");
@@ -335,6 +358,9 @@ fn clear_archive_memory(archive: &mut Archive) {
 }
 
 fn validate_archive(archive: &Archive) -> Result<()> {
+    if let Some(manifest) = &archive.recovery {
+        manifest.validate()?;
+    }
     if archive.credentials.len() > MAX_CREDENTIALS {
         bail!("backup contains too many credential records");
     }
@@ -489,6 +515,17 @@ fn export_with_vault(
     dest: &Path,
     vault: &mut impl RestoreVault,
 ) -> Result<BackupSummary> {
+    export_with_manifest(dir, db, password, dest, vault, None)
+}
+
+fn export_with_manifest(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    dest: &Path,
+    vault: &mut impl RestoreVault,
+    recovery: Option<RecoveryManifest>,
+) -> Result<BackupSummary> {
     validate_export_password(password)?;
 
     // WAL-safe DB snapshot into a temp file. The guard removes it on every
@@ -499,6 +536,7 @@ fn export_with_vault(
     let mut db_bytes = std::fs::read(&tmp).context("read ghostftp.db snapshot")?;
 
     let mut archive = Archive {
+        recovery,
         created_ms: crate::db::now_ms(),
         profiles_json: read_backup_config_if_present(dir, "profiles.json")?,
         bridge_json: read_backup_config_if_present(dir, "bridge.json")?,
@@ -542,6 +580,935 @@ fn export_with_vault(
         .with_context(|| format!("write verified backup to {}", dest.display()))?;
 
     Ok(summary)
+}
+
+// The persistent OS vault, not SQLite, is the authority for the latest
+// verified recovery archive. It holds a bounded receipt rather than a password.
+const UPDATE_HEAD_SERVICE: &str = "com.ghostftp.update-recovery-head.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryHead {
+    manifest: RecoveryManifest,
+    sha256: String,
+    #[serde(default)]
+    counter: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_digest: Option<String>,
+}
+
+// One persistent vault record holds both phases, so replacing a pending
+// publication never discards the previous committed identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPublication {
+    committed: Option<RecoveryHead>,
+    pending: Option<RecoveryHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merkle_root: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredRecoveryPublication {
+    Publication(RecoveryPublication),
+    Legacy(RecoveryHead),
+}
+
+const UPDATE_HISTORY_SERVICE: &str = "com.ghostftp.update-recovery-history.v1";
+const RECOVERY_CHECKPOINT_INTERVAL: u64 = 256;
+
+// Complete aligned binary subtrees are immutable vault entries. A prefix root
+// is the canonical binary tree over counters 1..=count; its root lives in the
+// same trusted publication as the committed head. Receipt hashes are leaves.
+fn merkle_account(scope: &str, start: u64, width: u64) -> String {
+    format!("{scope}:merkle:{start}:{width}")
+}
+
+fn merkle_pair(scope: &str, left: &str, right: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:merkle-node:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(left.as_bytes());
+    digest.update(right.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn valid_merkle_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_merkle_node(scope: &str, start: u64, width: u64) -> Result<String> {
+    let account = merkle_account(scope, start, width);
+    let value = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+        .context("missing recovery Merkle node")?;
+    anyhow::ensure!(valid_merkle_digest(&value), "invalid recovery Merkle node");
+    Ok(value)
+}
+
+fn write_merkle_node(scope: &str, start: u64, width: u64, value: &str) -> Result<()> {
+    anyhow::ensure!(valid_merkle_digest(value), "invalid recovery Merkle digest");
+    let account = merkle_account(scope, start, width);
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(existing == value, "recovery Merkle node conflict");
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, value)?,
+    }
+    anyhow::ensure!(
+        read_merkle_node(scope, start, width)? == value,
+        "recovery Merkle node readback failed"
+    );
+    Ok(())
+}
+
+// Greatest power of two strictly smaller than width (width >= 2).
+fn merkle_split(width: u64) -> u64 {
+    1u64 << (63 - (width - 1).leading_zeros())
+}
+
+fn merkle_range_root(scope: &str, start: u64, width: u64) -> Result<String> {
+    anyhow::ensure!(width > 0, "empty Merkle range");
+    if width.is_power_of_two() {
+        return read_merkle_node(scope, start, width);
+    }
+    let split = merkle_split(width);
+    let left = read_merkle_node(scope, start, split)?;
+    let right = merkle_range_root(scope, start + split, width - split)?;
+    Ok(merkle_pair(scope, &left, &right))
+}
+
+fn append_merkle_receipt(scope: &str, head: &RecoveryHead) -> Result<String> {
+    let count = head.counter;
+    anyhow::ensure!(count > 0, "invalid Merkle leaf counter");
+    write_merkle_node(scope, count - 1, 1, &receipt_digest(scope, head)?)?;
+    let mut width = 1u64;
+    while let Some(parent_width) = width.checked_mul(2) {
+        if !count.is_multiple_of(parent_width) {
+            break;
+        }
+        let start = count - parent_width;
+        let left = read_merkle_node(scope, start, width)?;
+        let right = read_merkle_node(scope, start + width, width)?;
+        write_merkle_node(
+            scope,
+            start,
+            parent_width,
+            &merkle_pair(scope, &left, &right),
+        )?;
+        width = parent_width;
+    }
+    merkle_range_root(scope, 0, count)
+}
+
+// Recompute a proof path from the actual receipt, never its stored leaf hash.
+// Each sibling is a complete subtree or a canonical suffix of complete trees.
+// The path and total reads are logarithmic; recursion is bounded by u64 bits.
+fn merkle_inclusion_root(
+    scope: &str,
+    start: u64,
+    width: u64,
+    index: u64,
+    leaf: &str,
+) -> Result<String> {
+    anyhow::ensure!(width > 0 && index < width, "invalid Merkle proof index");
+    if width == 1 {
+        return Ok(leaf.to_owned());
+    }
+    let split = merkle_split(width);
+    if index < split {
+        let left = merkle_inclusion_root(scope, start, split, index, leaf)?;
+        let right = merkle_range_root(scope, start + split, width - split)?;
+        Ok(merkle_pair(scope, &left, &right))
+    } else {
+        let left = read_merkle_node(scope, start, split)?;
+        let right =
+            merkle_inclusion_root(scope, start + split, width - split, index - split, leaf)?;
+        Ok(merkle_pair(scope, &left, &right))
+    }
+}
+
+fn verify_merkle_inclusion(scope: &str, count: u64, root: &str, head: &RecoveryHead) -> Result<()> {
+    validate_receipt_shape(head)?;
+    anyhow::ensure!(
+        head.counter > 0 && head.counter <= count && valid_merkle_digest(root),
+        "invalid recovery Merkle inclusion parameters"
+    );
+    let leaf = receipt_digest(scope, head)?;
+    let observed = merkle_inclusion_root(scope, 0, count, head.counter - 1, &leaf)?;
+    anyhow::ensure!(observed == root, "recovery Merkle inclusion mismatch");
+    Ok(())
+}
+
+// Reconstruct both prefix roots from shared subtrees. Using the same
+// subtree digest for both roots is essential: two unrelated inclusion
+// checks would not establish append-only consistency.
+fn merkle_consistency_roots(
+    scope: &str,
+    start: u64,
+    old_count: u64,
+    new_count: u64,
+    read: &mut impl FnMut(u64, u64) -> Result<String>,
+) -> Result<(String, String)> {
+    anyhow::ensure!(
+        old_count > 0 && old_count <= new_count,
+        "invalid Merkle consistency range"
+    );
+    if old_count == new_count {
+        let root = read(start, new_count)?;
+        return Ok((root.clone(), root));
+    }
+    let split = merkle_split(new_count);
+    if old_count <= split {
+        let (old, left) = merkle_consistency_roots(scope, start, old_count, split, read)?;
+        let right = read(start + split, new_count - split)?;
+        Ok((old, merkle_pair(scope, &left, &right)))
+    } else {
+        let left = read(start, split)?;
+        let (old, new) = merkle_consistency_roots(
+            scope,
+            start + split,
+            old_count - split,
+            new_count - split,
+            read,
+        )?;
+        Ok((
+            merkle_pair(scope, &left, &old),
+            merkle_pair(scope, &left, &new),
+        ))
+    }
+}
+
+fn verify_merkle_consistency(
+    scope: &str,
+    old_count: u64,
+    old_root: &str,
+    new_count: u64,
+    new_root: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        valid_merkle_digest(old_root) && valid_merkle_digest(new_root),
+        "invalid Merkle consistency digest"
+    );
+    let (observed_old, observed_new) =
+        merkle_consistency_roots(scope, 0, old_count, new_count, &mut |start, width| {
+            merkle_range_root(scope, start, width)
+        })?;
+    anyhow::ensure!(
+        observed_old == old_root && observed_new == new_root,
+        "recovery Merkle consistency mismatch"
+    );
+    Ok(())
+}
+
+// Portable proof carries only scoped digests and counters, never credentials,
+// paths, database contents or backup passwords. The receiver must pin its
+// old root independently; the JSON document is not a trusted anchor.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableConsistencyProof {
+    format: u8,
+    scope: String,
+    old_count: u64,
+    old_root: String,
+    new_count: u64,
+    new_root: String,
+    nodes: Vec<String>,
+}
+
+fn portable_consistency_proof(
+    scope: &str,
+    old_count: u64,
+    old_root: &str,
+    new_count: u64,
+    new_root: &str,
+) -> Result<PortableConsistencyProof> {
+    let mut nodes = Vec::new();
+    let (observed_old, observed_new) =
+        merkle_consistency_roots(scope, 0, old_count, new_count, &mut |start, width| {
+            let digest = merkle_range_root(scope, start, width)?;
+            nodes.push(digest.clone());
+            Ok(digest)
+        })?;
+    anyhow::ensure!(
+        observed_old == old_root && observed_new == new_root && nodes.len() <= 65,
+        "portable recovery consistency mismatch"
+    );
+    Ok(PortableConsistencyProof {
+        format: 1,
+        scope: scope.into(),
+        old_count,
+        old_root: old_root.into(),
+        new_count,
+        new_root: new_root.into(),
+        nodes,
+    })
+}
+
+fn verify_portable_consistency(proof: &PortableConsistencyProof) -> Result<()> {
+    anyhow::ensure!(
+        proof.format == 1
+            && valid_merkle_digest(&proof.scope)
+            && valid_merkle_digest(&proof.old_root)
+            && valid_merkle_digest(&proof.new_root)
+            && proof.nodes.len() <= 65,
+        "invalid portable consistency proof"
+    );
+    let mut nodes = proof.nodes.iter();
+    let (old, new) = merkle_consistency_roots(
+        &proof.scope,
+        0,
+        proof.old_count,
+        proof.new_count,
+        &mut |_, _| {
+            let digest = nodes.next().context("missing portable proof node")?;
+            anyhow::ensure!(valid_merkle_digest(digest), "invalid portable proof node");
+            Ok(digest.clone())
+        },
+    )?;
+    anyhow::ensure!(
+        nodes.next().is_none() && old == proof.old_root && new == proof.new_root,
+        "portable consistency proof mismatch"
+    );
+    Ok(())
+}
+
+// Export on the same recovery transaction path, before committing the head.
+// An interrupted retry writes exactly the same proof; a conflicting existing
+// proof must never be replaced. The witness operator still authorizes import.
+fn persist_portable_consistency(
+    dir: &Path,
+    generation: uuid::Uuid,
+    proof: &PortableConsistencyProof,
+) -> Result<()> {
+    verify_portable_consistency(proof)?;
+    let path = dir
+        .join(format!("pre-update-{generation}"))
+        .join("consistency-proof-v1.json");
+    let bytes = serde_json::to_vec(proof)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.file_type().is_file() && meta.len() == bytes.len() as u64,
+                "existing portable proof is not the expected file"
+            );
+            anyhow::ensure!(std::fs::read(&path)? == bytes, "portable proof conflict");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_private_file(&path, &bytes)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().context("missing proof directory")?)?.sync_all()?;
+    Ok(())
+}
+
+// Only legacy publications without a root use this migration path. The full
+// receipt chain must already have been verified against the trusted head.
+fn rebuild_merkle_index(scope: &str, count: u64) -> Result<String> {
+    let mut root = String::new();
+    for counter in 1..=count {
+        let head =
+            read_history_receipt(scope, counter)?.context("missing Merkle migration receipt")?;
+        root = append_merkle_receipt(scope, &head)?;
+    }
+    anyhow::ensure!(!root.is_empty(), "empty Merkle migration");
+    Ok(root)
+}
+
+fn receipt_digest(scope: &str, head: &RecoveryHead) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:receipt:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(head)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn previous_receipt_digest(scope: &str, previous: Option<&RecoveryHead>) -> Result<Option<String>> {
+    // A legacy counter-zero head predates the receipt ledger.
+    previous
+        .filter(|head| head.counter != 0)
+        .map(|head| receipt_digest(scope, head))
+        .transpose()
+}
+
+fn validate_receipt_shape(head: &RecoveryHead) -> Result<()> {
+    head.manifest.validate()?;
+    let is_digest = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    anyhow::ensure!(is_digest(&head.sha256), "invalid recovery archive digest");
+    match (head.counter, head.previous_digest.as_deref()) {
+        (0 | 1, None) => Ok(()),
+        (2.., Some(digest)) if is_digest(digest) => Ok(()),
+        _ => anyhow::bail!("invalid recovery receipt predecessor"),
+    }
+}
+
+fn read_history_receipt(scope: &str, counter: u64) -> Result<Option<RecoveryHead>> {
+    let account = history_account(scope, counter);
+    let Some(encoded) = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(encoded.len() <= 1024, "oversized history receipt");
+    let head: RecoveryHead = serde_json::from_str(&encoded)?;
+    validate_receipt_shape(&head)?;
+    anyhow::ensure!(head.counter == counter, "history receipt counter mismatch");
+    anyhow::ensure!(
+        serde_json::to_string(&head)? == encoded,
+        "noncanonical recovery history receipt"
+    );
+    Ok(Some(head))
+}
+
+// Checkpoints are immutable-by-policy vault records for complete segments.
+// The receipt chain commits to every preceding receipt; the checkpoint chain
+// additionally commits to every preceding complete segment. The full audit
+// still reads every receipt, so missing historical evidence cannot be skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryCheckpoint {
+    counter: u64,
+    receipt_digest: String,
+    previous_checkpoint_digest: Option<String>,
+}
+
+fn checkpoint_account(scope: &str, counter: u64) -> String {
+    format!("{scope}:checkpoint:{counter}")
+}
+
+fn checkpoint_digest(scope: &str, checkpoint: &RecoveryCheckpoint) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:checkpoint:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(checkpoint)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn read_checkpoint(scope: &str, counter: u64) -> Result<RecoveryCheckpoint> {
+    let account = checkpoint_account(scope, counter);
+    let encoded = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+        .context("missing recovery segment checkpoint")?;
+    anyhow::ensure!(encoded.len() <= 1024, "oversized recovery checkpoint");
+    let checkpoint: RecoveryCheckpoint = serde_json::from_str(&encoded)?;
+    anyhow::ensure!(
+        counter > 0
+            && counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL)
+            && checkpoint.counter == counter,
+        "invalid recovery checkpoint counter"
+    );
+    anyhow::ensure!(
+        serde_json::to_string(&checkpoint)? == encoded,
+        "noncanonical recovery checkpoint"
+    );
+    Ok(checkpoint)
+}
+
+fn publish_checkpoint(scope: &str, head: &RecoveryHead) -> Result<()> {
+    if head.counter == 0 || !head.counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL) {
+        return Ok(());
+    }
+    let previous_checkpoint_digest = if head.counter == RECOVERY_CHECKPOINT_INTERVAL {
+        None
+    } else {
+        let previous = read_checkpoint(scope, head.counter - RECOVERY_CHECKPOINT_INTERVAL)?;
+        Some(checkpoint_digest(scope, &previous)?)
+    };
+    let checkpoint = RecoveryCheckpoint {
+        counter: head.counter,
+        receipt_digest: receipt_digest(scope, head)?,
+        previous_checkpoint_digest,
+    };
+    let account = checkpoint_account(scope, head.counter);
+    let encoded = serde_json::to_string(&checkpoint)?;
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(existing == encoded, "recovery checkpoint conflict");
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &encoded)?,
+    }
+    anyhow::ensure!(
+        read_checkpoint(scope, head.counter)? == checkpoint,
+        "recovery checkpoint readback failed"
+    );
+    Ok(())
+}
+
+fn verify_checkpoint(
+    scope: &str,
+    head: &RecoveryHead,
+    later: Option<&RecoveryCheckpoint>,
+) -> Result<RecoveryCheckpoint> {
+    let checkpoint = read_checkpoint(scope, head.counter)?;
+    anyhow::ensure!(
+        checkpoint.receipt_digest == receipt_digest(scope, head)?,
+        "recovery checkpoint receipt digest mismatch"
+    );
+    if let Some(later) = later {
+        anyhow::ensure!(
+            later.previous_checkpoint_digest.as_deref()
+                == Some(checkpoint_digest(scope, &checkpoint)?.as_str()),
+            "recovery checkpoint chain mismatch"
+        );
+    }
+    if head.counter == RECOVERY_CHECKPOINT_INTERVAL {
+        anyhow::ensure!(
+            checkpoint.previous_checkpoint_digest.is_none(),
+            "invalid first recovery checkpoint"
+        );
+    }
+    Ok(checkpoint)
+}
+
+// Stream backwards from the trusted head, retaining only one predecessor.
+// Verify every historical receipt, not just the current counter.
+fn verify_recovery_chain(scope: &str, head: &RecoveryHead) -> Result<()> {
+    validate_receipt_shape(head)?;
+    if head.counter == 0 {
+        return Ok(());
+    }
+    verify_history_receipt(scope, head)?;
+    let mut current = head.clone();
+    let mut checkpoint = None;
+    loop {
+        if current.counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL) {
+            checkpoint = Some(verify_checkpoint(scope, &current, checkpoint.as_ref())?);
+        }
+        if current.counter == 1 {
+            break;
+        }
+        let previous = read_history_receipt(scope, current.counter - 1)?
+            .context("missing recovery history predecessor")?;
+        anyhow::ensure!(
+            current.previous_digest.as_deref() == Some(receipt_digest(scope, &previous)?.as_str()),
+            "recovery history chain digest mismatch"
+        );
+        anyhow::ensure!(
+            current.manifest.generation != previous.manifest.generation,
+            "repeated adjacent recovery generation"
+        );
+        current = previous;
+    }
+    Ok(())
+}
+
+// The next write-once receipt is a local rollback witness, independent of the
+// mutable head and SQLite, but not independent of a full OS-vault rollback.
+fn verify_next_receipt(scope: &str, publication: &RecoveryPublication) -> Result<()> {
+    let next = next_recovery_counter(publication.committed.as_ref())?;
+    if let Some(receipt) = read_history_receipt(scope, next)? {
+        anyhow::ensure!(
+            publication.pending.as_ref() == Some(&receipt),
+            "recovery head is stale or history publication conflicts"
+        );
+    }
+    Ok(())
+}
+
+fn next_recovery_counter(previous: Option<&RecoveryHead>) -> Result<u64> {
+    previous
+        .map_or(0, |head| head.counter)
+        .checked_add(1)
+        .context("recovery generation counter exhausted")
+}
+
+fn history_account(scope: &str, counter: u64) -> String {
+    format!("{scope}:{counter}")
+}
+
+// Receipts are write-once by application policy. The committed vault head
+// authenticates the latest counter and its receipt; no SQLite state is trusted.
+fn publish_history_receipt(scope: &str, head: &RecoveryHead) -> Result<()> {
+    validate_receipt_shape(head)?;
+    anyhow::ensure!(head.counter != 0, "cannot publish legacy recovery receipt");
+    let account = history_account(scope, head.counter);
+    let encoded = serde_json::to_string(head)?;
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(
+                existing == encoded,
+                "recovery history counter already occupied"
+            );
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &encoded)?,
+    }
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery history receipt readback failed"
+    );
+    Ok(())
+}
+
+fn verify_history_receipt(scope: &str, head: &RecoveryHead) -> Result<()> {
+    // Counter zero is the legacy single-head format.
+    if head.counter == 0 {
+        return Ok(());
+    }
+    let account = history_account(scope, head.counter);
+    let encoded = serde_json::to_string(head)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery history receipt missing or changed"
+    );
+    Ok(())
+}
+
+fn recovery_archive_digest(dir: &Path, generation: uuid::Uuid) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let root = dir.join(format!("pre-update-{generation}"));
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&root)?.file_type().is_dir(),
+        "invalid recovery directory"
+    );
+    let path = root.join("recovery.ghostftpbak");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= MAX_BACKUP_FILE_BYTES,
+        "invalid recovery archive"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(metadata.nlink() == 1, "linked recovery archive");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        anyhow::ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "redirected recovery archive"
+        );
+    }
+    let mut reader = file.take(MAX_BACKUP_FILE_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        digest.update(&buffer[..count]);
+    }
+    anyhow::ensure!(total == metadata.len(), "recovery archive size changed");
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn validate_recovery_head(dir: &Path, encoded: &str) -> Result<RecoveryHead> {
+    anyhow::ensure!(encoded.len() <= 1024, "oversized recovery head");
+    let head: RecoveryHead = serde_json::from_str(encoded)?;
+    validate_receipt_shape(&head)?;
+    anyhow::ensure!(
+        recovery_archive_digest(dir, head.manifest.generation)? == head.sha256,
+        "recovery archive disagrees with persistent trust anchor"
+    );
+    Ok(head)
+}
+
+fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublication> {
+    match crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, scope)? {
+        Some(encoded) => {
+            anyhow::ensure!(encoded.len() <= 2048, "oversized recovery publication");
+            let publication = match serde_json::from_str(&encoded)? {
+                StoredRecoveryPublication::Publication(value) => value,
+                StoredRecoveryPublication::Legacy(head) => RecoveryPublication {
+                    committed: Some(head),
+                    pending: None,
+                    merkle_root: None,
+                },
+            };
+            for head in publication
+                .committed
+                .iter()
+                .chain(publication.pending.iter())
+            {
+                validate_recovery_head(dir, &serde_json::to_string(head)?)?;
+            }
+            if let Some(head) = &publication.committed {
+                verify_recovery_chain(scope, head)?;
+                if let Some(root) = &publication.merkle_root {
+                    anyhow::ensure!(
+                        merkle_range_root(scope, 0, head.counter)? == *root,
+                        "recovery Merkle root mismatch"
+                    );
+                    verify_merkle_inclusion(scope, head.counter, root, head)?;
+                }
+            } else {
+                anyhow::ensure!(publication.merkle_root.is_none(), "orphan Merkle root");
+            }
+            if let Some(pending) = &publication.pending {
+                anyhow::ensure!(
+                    pending.counter == next_recovery_counter(publication.committed.as_ref())?,
+                    "invalid pending recovery counter"
+                );
+                anyhow::ensure!(
+                    pending.previous_digest
+                        == previous_receipt_digest(scope, publication.committed.as_ref())?,
+                    "pending recovery predecessor digest mismatch"
+                );
+                anyhow::ensure!(
+                    publication.committed.as_ref().is_none_or(|head| {
+                        head.manifest.generation != pending.manifest.generation
+                    }),
+                    "duplicate recovery generation"
+                );
+            }
+            anyhow::ensure!(
+                publication.committed.is_some() || publication.pending.is_some(),
+                "empty persistent recovery publication"
+            );
+            verify_next_receipt(scope, &publication)?;
+            Ok(publication)
+        }
+        None => {
+            verify_next_receipt(scope, &RecoveryPublication::default())?;
+            // Missing anchor is not first use when generation evidence exists.
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                anyhow::ensure!(
+                    !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("pre-update-"),
+                    "recovery anchor missing; preserve existing generations for review"
+                );
+            }
+            Ok(RecoveryPublication::default())
+        }
+    }
+}
+
+fn store_recovery_publication(scope: &str, publication: &RecoveryPublication) -> Result<()> {
+    let encoded = serde_json::to_string(publication)?;
+    anyhow::ensure!(encoded.len() <= 2048, "oversized recovery publication");
+    crate::credentials::vault_set(UPDATE_HEAD_SERVICE, scope, &encoded)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, scope)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery publication readback failed"
+    );
+    Ok(())
+}
+
+// Reconcile only the two journal identities authorized by the persistent
+// publication. Never install, restore user data or accept an unrelated journal.
+fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<RecoveryPublication> {
+    let mut publication = load_recovery_publication(dir, scope)?;
+    if let Some(head) = publication
+        .committed
+        .as_ref()
+        .filter(|head| head.counter > 0 && publication.merkle_root.is_none())
+    {
+        publication.merkle_root = Some(rebuild_merkle_index(scope, head.counter)?);
+        store_recovery_publication(scope, &publication)?;
+    }
+    if let Some(pending) = publication.pending.clone() {
+        if ensure_head_matches_journal(Some(&pending), db).is_err() {
+            ensure_head_matches_journal(publication.committed.as_ref(), db)?;
+        }
+        // Repeat the checkpoint even if a prior attempt wrote the journal
+        // before reporting a busy WAL. This operation is idempotent.
+        crate::manual_update::record_attempt(
+            db,
+            &pending.manifest.source,
+            &pending.manifest.target,
+            pending.manifest.generation,
+        )
+        .map_err(anyhow::Error::msg)?;
+        ensure_head_matches_journal(Some(&pending), db)?;
+        publish_history_receipt(scope, &pending)?;
+        publish_checkpoint(scope, &pending)?;
+        let root = append_merkle_receipt(scope, &pending)?;
+        verify_merkle_inclusion(scope, pending.counter, &root, &pending)?;
+        if let Some(previous) = &publication.committed {
+            if previous.counter > 0 {
+                let old_root = publication
+                    .merkle_root
+                    .as_deref()
+                    .context("missing committed Merkle root")?;
+                verify_merkle_consistency(
+                    scope,
+                    previous.counter,
+                    old_root,
+                    pending.counter,
+                    &root,
+                )?;
+                let proof = portable_consistency_proof(
+                    scope,
+                    previous.counter,
+                    old_root,
+                    pending.counter,
+                    &root,
+                )?;
+                persist_portable_consistency(dir, pending.manifest.generation, &proof)?;
+            }
+        }
+        publication.merkle_root = Some(root);
+        publication.committed = Some(pending);
+        publication.pending = None;
+        store_recovery_publication(scope, &publication)?;
+    }
+    ensure_head_matches_journal(publication.committed.as_ref(), db)?;
+    Ok(publication)
+}
+
+fn ensure_head_matches_journal(head: Option<&RecoveryHead>, db: &Db) -> Result<()> {
+    let identity = crate::manual_update::recovery_identity(db)?;
+    match (head, identity) {
+        (None, None) => Ok(()),
+        (Some(head), Some((generation, source, target)))
+            if head.manifest.generation.to_string() == generation
+                && head.manifest.source == source
+                && head.manifest.target == target =>
+        {
+            Ok(())
+        }
+        _ => anyhow::bail!("update journal disagrees with persistent recovery head"),
+    }
+}
+
+pub(crate) fn check_update_catalog(dir: &Path, db: &Db) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    reconcile_recovery_publication(dir, db, &db.recovery_scope()?)?;
+    Ok(())
+}
+
+/// Create a new, independently decryptable recovery generation. The caller
+/// supplies a recovery password; no password is written to app settings.
+pub(crate) fn prepare_update_backup(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    source: &str,
+    target: &str,
+) -> Result<uuid::Uuid> {
+    let _lock = db.recovery_lock()?;
+    let scope = db.recovery_scope()?;
+    let mut publication = reconcile_recovery_publication(dir, db, &scope)?;
+    let counter = next_recovery_counter(publication.committed.as_ref())?;
+    let previous_digest = previous_receipt_digest(&scope, publication.committed.as_ref())?;
+    let generation =
+        prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
+    let head = RecoveryHead {
+        manifest: RecoveryManifest {
+            generation,
+            source: source.into(),
+            target: target.into(),
+        },
+        sha256: recovery_archive_digest(dir, generation)?,
+        counter,
+        previous_digest,
+    };
+    publication.pending = Some(head);
+    store_recovery_publication(&scope, &publication)?;
+    // The same recovery path is used after a crash. Retain the cross-process
+    // lock through durable journal checkpoint and committed vault publication.
+    reconcile_recovery_publication(dir, db, &scope)?;
+    Ok(generation)
+}
+
+fn prepare_update_backup_with_vault(
+    dir: &Path,
+    db: &Db,
+    password: &str,
+    source: &str,
+    target: &str,
+    vault: &mut impl RestoreVault,
+) -> Result<uuid::Uuid> {
+    validate_export_password(password)?;
+    let generation = uuid::Uuid::new_v4();
+    let manifest = RecoveryManifest {
+        generation,
+        source: source.into(),
+        target: target.into(),
+    };
+    manifest.validate()?;
+    let root = dir.join(format!("pre-update-{generation}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&root)
+        .context("create new recovery generation")?;
+    let destination = root.join("recovery.ghostftpbak");
+    export_with_manifest(
+        dir,
+        db,
+        password,
+        &destination,
+        vault,
+        Some(manifest.clone()),
+    )?;
+    verify_update_generation(&root, password, &manifest)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .context("sync recovery generation directory metadata")?;
+    Ok(generation)
+}
+
+/// Read-only restore preflight for an expected generation. A different valid
+/// backup encrypted with the same password must never satisfy this identity.
+fn verify_update_generation(
+    root: &Path,
+    password: &str,
+    expected: &RecoveryManifest,
+) -> Result<()> {
+    expected.validate()?;
+    let destination = root.join("recovery.ghostftpbak");
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&destination)?
+            .file_type()
+            .is_file(),
+        "recovery archive must be a regular file"
+    );
+    let archive = decrypt(password, &destination)?;
+    anyhow::ensure!(
+        archive.recovery.as_ref() == Some(expected),
+        "recovery generation identity or version lineage mismatch"
+    );
+    let bytes = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(&archive.ghostftp_db_b64)
+            .context("decode recovery snapshot")?,
+    );
+    validate_sqlite_restore_bytes(root, &bytes)
 }
 
 /// Inspect an existing backup without applying it — decrypts + returns the
@@ -1132,6 +2099,260 @@ mod tests {
     }
 
     #[test]
+    fn pre_update_generation_keeps_previous_recovery_and_requires_password() {
+        let dir =
+            std::env::temp_dir().join(format!("ghostftp-pre-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Db::open(&dir.join("ghostftp.db")).unwrap();
+        db.settings_set("theme", "\"before\"").unwrap();
+        let mut vault = TestVault::default();
+        let source = "0.99.92";
+        let target = "0.99.93";
+        assert!(
+            prepare_update_backup_with_vault(&dir, &db, "short", source, target, &mut vault)
+                .is_err()
+        );
+        assert!(prepare_update_backup_with_vault(
+            &dir,
+            &db,
+            "test recovery password",
+            target,
+            source,
+            &mut vault
+        )
+        .is_err());
+        let password = "test recovery password";
+        let first =
+            prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+                .unwrap();
+        let first_path = dir
+            .join(format!("pre-update-{first}"))
+            .join("recovery.ghostftpbak");
+        let original = std::fs::read(&first_path).unwrap();
+        db.settings_set("theme", "\"after\"").unwrap();
+        let second =
+            prepare_update_backup_with_vault(&dir, &db, password, source, target, &mut vault)
+                .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first_path).unwrap(), original);
+        assert!(inspect(password, &first_path).is_ok());
+        assert!(inspect("wrong recovery password", &first_path).is_err());
+        let expected = RecoveryManifest {
+            generation: first,
+            source: source.into(),
+            target: target.into(),
+        };
+        let first_root = first_path.parent().unwrap();
+        let second_root = dir.join(format!("pre-update-{second}"));
+        assert!(verify_update_generation(first_root, password, &expected).is_ok());
+        let head = RecoveryHead {
+            manifest: expected.clone(),
+            sha256: recovery_archive_digest(&dir, first).unwrap(),
+            counter: 1,
+            previous_digest: None,
+        };
+        let encoded = serde_json::to_string(&head).unwrap();
+        assert_eq!(validate_recovery_head(&dir, &encoded).unwrap(), head);
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_err());
+        crate::manual_update::record_attempt(&db, source, target, first).unwrap();
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_ok());
+        crate::manual_update::record_attempt(&db, source, "0.99.94", first).unwrap();
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_err());
+        // Substitution with a different valid ciphertext must fail before restore.
+        let second_path = second_root.join("recovery.ghostftpbak");
+        std::fs::copy(&second_path, &first_path).unwrap();
+        assert!(validate_recovery_head(&dir, &encoded).is_err());
+        std::fs::write(&first_path, &original).unwrap();
+        assert!(validate_recovery_head(&dir, &encoded).is_ok());
+        assert!(verify_update_generation(&second_root, password, &expected).is_err());
+        let wrong_target = RecoveryManifest {
+            target: "0.99.94".into(),
+            ..expected
+        };
+        assert!(verify_update_generation(first_root, password, &wrong_target).is_err());
+
+        // Simulate process interruption at the vault/journal boundaries with
+        // an isolated persistent test vault; never access the user's vault.
+        crate::credentials::configure_recovery_test_vault(dir.join("test-vault"), None);
+        let scope = db.recovery_scope().unwrap();
+        let pending = RecoveryPublication {
+            committed: None,
+            pending: Some(head.clone()),
+            merkle_root: None,
+        };
+        store_recovery_publication(&scope, &pending).unwrap();
+        // An unrelated journal is not automatically overwritten.
+        assert!(reconcile_recovery_publication(&dir, &db, &scope).is_err());
+        db.settings_delete(crate::manual_update::UPDATE_ATTEMPT_KEY)
+            .unwrap();
+        let committed = reconcile_recovery_publication(&dir, &db, &scope).unwrap();
+        assert_eq!(committed.committed.as_ref(), Some(&head));
+        assert!(committed.pending.is_none());
+        assert_eq!(next_recovery_counter(Some(&head)).unwrap(), 2);
+        let second_head = RecoveryHead {
+            manifest: RecoveryManifest {
+                generation: second,
+                source: source.into(),
+                target: target.into(),
+            },
+            sha256: recovery_archive_digest(&dir, second).unwrap(),
+            counter: 2,
+            previous_digest: Some(receipt_digest(&scope, &head).unwrap()),
+        };
+        let pending = RecoveryPublication {
+            committed: Some(head.clone()),
+            pending: Some(second_head.clone()),
+            merkle_root: committed.merkle_root.clone(),
+        };
+        store_recovery_publication(&scope, &pending).unwrap();
+        // Simulate a crash after the journal checkpoint but before commit.
+        crate::manual_update::record_attempt(&db, source, target, second).unwrap();
+        let committed = reconcile_recovery_publication(&dir, &db, &scope).unwrap();
+        assert_eq!(committed.committed.as_ref(), Some(&second_head));
+        assert!(committed.pending.is_none());
+        verify_recovery_chain(&scope, &second_head).unwrap();
+        let stale = RecoveryPublication {
+            committed: Some(head.clone()),
+            pending: None,
+            merkle_root: Some(merkle_range_root(&scope, 0, 1).unwrap()),
+        };
+        store_recovery_publication(&scope, &stale).unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        store_recovery_publication(&scope, &committed).unwrap();
+
+        let account = history_account(&scope, 1);
+        let mut tampered = head.clone();
+        tampered.manifest.target = "0.99.94".into();
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&head).unwrap(),
+        )
+        .unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_ok());
+        crate::credentials::vault_delete_strict(UPDATE_HISTORY_SERVICE, &account).unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        assert!(publish_history_receipt(
+            &scope,
+            &RecoveryHead {
+                sha256: "a".repeat(64),
+                ..second_head.clone()
+            }
+        )
+        .is_err());
+        crate::credentials::clear_recovery_test_vault();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_segment_checkpoints_preserve_and_verify_history() {
+        let dir =
+            std::env::temp_dir().join(format!("ghostftp-checkpoints-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(dir.clone(), None);
+        let scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut previous = None;
+        for counter in 1..=RECOVERY_CHECKPOINT_INTERVAL * 2 + 1 {
+            let head = RecoveryHead {
+                manifest: RecoveryManifest {
+                    generation: uuid::Uuid::new_v4(),
+                    source: "0.99.92".into(),
+                    target: "0.99.93".into(),
+                },
+                sha256: "a".repeat(64),
+                counter,
+                previous_digest: previous_receipt_digest(scope, previous.as_ref()).unwrap(),
+            };
+            publish_history_receipt(scope, &head).unwrap();
+            publish_checkpoint(scope, &head).unwrap();
+            append_merkle_receipt(scope, &head).unwrap();
+            previous = Some(head);
+        }
+        let head = previous.unwrap();
+        verify_recovery_chain(scope, &head).unwrap();
+        let root = merkle_range_root(scope, 0, head.counter).unwrap();
+        for counter in [1, 255, 256, 257, 512, 513] {
+            let receipt = read_history_receipt(scope, counter).unwrap().unwrap();
+            verify_merkle_inclusion(scope, head.counter, &root, &receipt).unwrap();
+            let altered = RecoveryHead {
+                sha256: "b".repeat(64),
+                ..receipt
+            };
+            assert!(verify_merkle_inclusion(scope, head.counter, &root, &altered).is_err());
+        }
+        // For leaf 513 the proof reads the complete 512-leaf left subtree.
+        // Mutating a descendant of that subtree is not the same test.
+        let account = merkle_account(scope, 0, 512);
+        let original = read_merkle_node(scope, 0, 512).unwrap();
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &"c".repeat(64)).unwrap();
+        assert!(verify_merkle_inclusion(scope, head.counter, &root, &head).is_err());
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &original).unwrap();
+        assert_eq!(rebuild_merkle_index(scope, head.counter).unwrap(), root);
+        for count in [1, 2, 3, 255, 256, 257, 511, 512, 513] {
+            let old = merkle_range_root(scope, 0, count).unwrap();
+            verify_merkle_consistency(scope, count, &old, head.counter, &root).unwrap();
+            let proof =
+                portable_consistency_proof(scope, count, &old, head.counter, &root).unwrap();
+            let bytes = serde_json::to_vec(&proof).unwrap();
+            let mut proof: PortableConsistencyProof = serde_json::from_slice(&bytes).unwrap();
+            verify_portable_consistency(&proof).unwrap();
+            proof.nodes.push("a".repeat(64));
+            assert!(verify_portable_consistency(&proof).is_err());
+            assert!(
+                verify_merkle_consistency(scope, count, &"b".repeat(64), head.counter, &root)
+                    .is_err()
+            );
+            assert!(
+                verify_merkle_consistency(scope, count, &old, head.counter, &"c".repeat(64))
+                    .is_err()
+            );
+        }
+        assert!(verify_merkle_consistency(scope, 0, &root, head.counter, &root).is_err());
+        assert!(verify_merkle_consistency(scope, 514, &root, head.counter, &root).is_err());
+        let old = merkle_range_root(scope, 0, 257).unwrap();
+        let account = merkle_account(scope, 0, 256);
+        let original = read_merkle_node(scope, 0, 256).unwrap();
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &"d".repeat(64)).unwrap();
+        assert!(verify_merkle_consistency(scope, 257, &old, head.counter, &root).is_err());
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &original).unwrap();
+        verify_merkle_consistency(scope, 257, &old, head.counter, &root).unwrap();
+        let beyond_old_limit = RecoveryHead {
+            counter: 4097,
+            ..head.clone()
+        };
+        validate_receipt_shape(&beyond_old_limit).unwrap();
+        let account = checkpoint_account(scope, RECOVERY_CHECKPOINT_INTERVAL);
+        let checkpoint = read_checkpoint(scope, RECOVERY_CHECKPOINT_INTERVAL).unwrap();
+        let mut altered = checkpoint.clone();
+        altered.receipt_digest = "b".repeat(64);
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&altered).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_recovery_chain(scope, &head).is_err());
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        verify_recovery_chain(scope, &head).unwrap();
+        crate::credentials::vault_delete_strict(UPDATE_HISTORY_SERVICE, &account).unwrap();
+        assert!(verify_recovery_chain(scope, &head).is_err());
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn successive_verified_exports_preserve_previous_encrypted_backup() {
         let dir =
             std::env::temp_dir().join(format!("ghostftp-export-recovery-{}", uuid::Uuid::new_v4()));
@@ -1256,6 +2477,7 @@ mod tests {
     fn malformed_and_legacy_plaintext_profile_backups_are_rejected() {
         let json = r#"[{"id":"legacy","name":"Legacy","protocol":"sftp","host":"host","port":22,"username":"user","auth":{"kind":"password","password":"must-not-persist"}}]"#;
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: Some(json.to_string()),
             bridge_json: None,
@@ -1329,6 +2551,7 @@ mod tests {
         let original_db = dir.join("ghostftp.db");
         std::fs::write(&original_db, b"original database untouched").unwrap();
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: Some("[]".to_string()),
             bridge_json: None,
@@ -1470,6 +2693,7 @@ mod tests {
     #[test]
     fn rejects_unknown_credential_service() {
         let archive = Archive {
+            recovery: None,
             created_ms: 0,
             profiles_json: None,
             bridge_json: None,

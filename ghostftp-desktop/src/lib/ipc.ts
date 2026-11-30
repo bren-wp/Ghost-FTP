@@ -68,10 +68,10 @@ export const ipc = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   checkManualUpdate: () => invoke<string | null>("check_manual_update"),
   checkSignedUpdate: () => invoke<{ version: string; currentVersion: string; body: string | null } | null>("check_signed_update"),
-  installSignedUpdate: (target: string, onProgress: (progress: { downloaded: number; total: number | null }) => void) => {
+  installSignedUpdate: (target: string, backupPassword: string, onProgress: (progress: { downloaded: number; total: number | null }) => void) => {
     const progress = new Channel<{ downloaded: number; total: number | null }>();
     progress.onmessage = onProgress;
-    return invoke<void>("install_signed_update", { target, progress });
+    return invoke<void>("install_signed_update", { target, backupPassword, progress });
   },
   updateRecoveryNotice: () => invoke<string | null>("update_recovery_notice"),
 
