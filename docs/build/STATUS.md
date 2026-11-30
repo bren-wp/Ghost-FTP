@@ -3,7 +3,7 @@
 # Ghost FTP build and QA status
 
 - **Active source/release cycle:** Ghost FTP **0.99.95** Stable.
-- **Previous canonical release:** Ghost FTP **0.99.93**.
+- **Previous canonical release:** Ghost FTP **0.99.94**.
 - **Active platforms:** Windows and Linux desktop.
 - **Windows/Linux:** React, TypeScript, Rust/Tauri; portable EXE, NSIS, MSI, standalone Linux binary, AppImage, DEB and RPM
 - **Release integrity:** exact source SHA, immutable version history, SHA-256 artifact manifest, signed automatic updater policy

@@ -8,7 +8,7 @@ The [capability roadmap](CAPABILITY_ROADMAP.md) is the active forward backlog; h
 
 > Earlier 0.94.0/0.93.0 sections remain historical. Current source is **0.99.4** and latest public release **0.99.3**.
 
-This prioritized improvement backlog covers Ghost FTP **0.99.30**. Previous canonical release: **0.99.93**. Items here are recommendations, not claims of completed functionality.
+This prioritized improvement backlog covers Ghost FTP **0.99.30**. Previous canonical release: **0.99.94**. Items here are recommendations, not claims of completed functionality.
 
 ## Release blockers before FINAL
 
