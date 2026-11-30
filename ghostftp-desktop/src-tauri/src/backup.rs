@@ -586,11 +586,76 @@ fn export_with_manifest(
 // verified recovery archive. It holds a bounded receipt rather than a password.
 const UPDATE_HEAD_SERVICE: &str = "com.ghostftp.update-recovery-head.v1";
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryHead {
     manifest: RecoveryManifest,
     sha256: String,
+    #[serde(default)]
+    counter: u64,
+}
+
+// One persistent vault record holds both phases, so replacing a pending
+// publication never discards the previous committed identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPublication {
+    committed: Option<RecoveryHead>,
+    pending: Option<RecoveryHead>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredRecoveryPublication {
+    Publication(RecoveryPublication),
+    Legacy(RecoveryHead),
+}
+
+const UPDATE_HISTORY_SERVICE: &str = "com.ghostftp.update-recovery-history.v1";
+
+fn next_recovery_counter(previous: Option<&RecoveryHead>) -> Result<u64> {
+    previous
+        .map_or(0, |head| head.counter)
+        .checked_add(1)
+        .context("recovery generation counter exhausted")
+}
+
+fn history_account(scope: &str, counter: u64) -> String {
+    format!("{scope}:{counter}")
+}
+
+// Receipts are write-once by application policy. The committed vault head
+// authenticates the latest counter and its receipt; no SQLite state is trusted.
+fn publish_history_receipt(scope: &str, head: &RecoveryHead) -> Result<()> {
+    let account = history_account(scope, head.counter);
+    let encoded = serde_json::to_string(head)?;
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(existing == encoded, "recovery history counter already occupied");
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &encoded)?,
+    }
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery history receipt readback failed"
+    );
+    Ok(())
+}
+
+fn verify_history_receipt(scope: &str, head: &RecoveryHead) -> Result<()> {
+    // Counter zero is the legacy single-head format.
+    if head.counter == 0 {
+        return Ok(());
+    }
+    let account = history_account(scope, head.counter);
+    let encoded = serde_json::to_string(head)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery history receipt missing or changed"
+    );
+    Ok(())
 }
 
 fn recovery_archive_digest(dir: &Path, generation: uuid::Uuid) -> Result<String> {
@@ -659,9 +724,41 @@ fn validate_recovery_head(dir: &Path, encoded: &str) -> Result<RecoveryHead> {
     Ok(head)
 }
 
-fn load_recovery_head(dir: &Path, scope: &str) -> Result<Option<RecoveryHead>> {
+fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublication> {
     match crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, scope)? {
-        Some(encoded) => Ok(Some(validate_recovery_head(dir, &encoded)?)),
+        Some(encoded) => {
+            anyhow::ensure!(encoded.len() <= 2048, "oversized recovery publication");
+            let publication = match serde_json::from_str(&encoded)? {
+                StoredRecoveryPublication::Publication(value) => value,
+                StoredRecoveryPublication::Legacy(head) => RecoveryPublication {
+                    committed: Some(head),
+                    pending: None,
+                },
+            };
+            for head in publication.committed.iter().chain(publication.pending.iter()) {
+                validate_recovery_head(dir, &serde_json::to_string(head)?)?;
+            }
+            if let Some(head) = &publication.committed {
+                verify_history_receipt(scope, head)?;
+            }
+            if let Some(pending) = &publication.pending {
+                anyhow::ensure!(
+                    pending.counter == next_recovery_counter(publication.committed.as_ref())?,
+                    "invalid pending recovery counter"
+                );
+                anyhow::ensure!(
+                    publication.committed.as_ref().is_none_or(|head| {
+                        head.manifest.generation != pending.manifest.generation
+                    }),
+                    "duplicate recovery generation"
+                );
+            }
+            anyhow::ensure!(
+                publication.committed.is_some() || publication.pending.is_some(),
+                "empty persistent recovery publication"
+            );
+            Ok(publication)
+        }
         None => {
             // Missing anchor is not first use when generation evidence exists.
             for entry in std::fs::read_dir(dir)? {
@@ -674,9 +771,52 @@ fn load_recovery_head(dir: &Path, scope: &str) -> Result<Option<RecoveryHead>> {
                     "recovery anchor missing; preserve existing generations for review"
                 );
             }
-            Ok(None)
+            Ok(RecoveryPublication::default())
         }
     }
+}
+
+fn store_recovery_publication(scope: &str, publication: &RecoveryPublication) -> Result<()> {
+    let encoded = serde_json::to_string(publication)?;
+    anyhow::ensure!(encoded.len() <= 2048, "oversized recovery publication");
+    crate::credentials::vault_set(UPDATE_HEAD_SERVICE, scope, &encoded)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, scope)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery publication readback failed"
+    );
+    Ok(())
+}
+
+// Reconcile only the two journal identities authorized by the persistent
+// publication. Never install, restore user data or accept an unrelated journal.
+fn reconcile_recovery_publication(
+    dir: &Path,
+    db: &Db,
+    scope: &str,
+) -> Result<RecoveryPublication> {
+    let mut publication = load_recovery_publication(dir, scope)?;
+    if let Some(pending) = publication.pending.clone() {
+        if ensure_head_matches_journal(Some(&pending), db).is_err() {
+            ensure_head_matches_journal(publication.committed.as_ref(), db)?;
+        }
+        // Repeat the checkpoint even if a prior attempt wrote the journal
+        // before reporting a busy WAL. This operation is idempotent.
+        crate::manual_update::record_attempt(
+            db,
+            &pending.manifest.source,
+            &pending.manifest.target,
+            pending.manifest.generation,
+        )
+        .map_err(anyhow::Error::msg)?;
+        ensure_head_matches_journal(Some(&pending), db)?;
+        publish_history_receipt(scope, &pending)?;
+        publication.committed = Some(pending);
+        publication.pending = None;
+        store_recovery_publication(scope, &publication)?;
+    }
+    ensure_head_matches_journal(publication.committed.as_ref(), db)?;
+    Ok(publication)
 }
 
 fn ensure_head_matches_journal(head: Option<&RecoveryHead>, db: &Db) -> Result<()> {
@@ -696,8 +836,8 @@ fn ensure_head_matches_journal(head: Option<&RecoveryHead>, db: &Db) -> Result<(
 
 pub(crate) fn check_update_catalog(dir: &Path, db: &Db) -> Result<()> {
     let _lock = db.recovery_lock()?;
-    let head = load_recovery_head(dir, &db.recovery_scope()?)?;
-    ensure_head_matches_journal(head.as_ref(), db)
+    reconcile_recovery_publication(dir, db, &db.recovery_scope()?)?;
+    Ok(())
 }
 
 /// Create a new, independently decryptable recovery generation. The caller
@@ -711,8 +851,8 @@ pub(crate) fn prepare_update_backup(
 ) -> Result<uuid::Uuid> {
     let _lock = db.recovery_lock()?;
     let scope = db.recovery_scope()?;
-    let previous = load_recovery_head(dir, &scope)?;
-    ensure_head_matches_journal(previous.as_ref(), db)?;
+    let mut publication = reconcile_recovery_publication(dir, db, &scope)?;
+    let counter = next_recovery_counter(publication.committed.as_ref())?;
     let generation =
         prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
     let head = RecoveryHead {
@@ -722,15 +862,13 @@ pub(crate) fn prepare_update_backup(
             target: target.into(),
         },
         sha256: recovery_archive_digest(dir, generation)?,
+        counter,
     };
-    let encoded = serde_json::to_string(&head)?;
-    crate::credentials::vault_set(UPDATE_HEAD_SERVICE, &scope, &encoded)?;
-    anyhow::ensure!(
-        crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, &scope)?.as_deref()
-            == Some(encoded.as_str()),
-        "recovery head readback failed"
-    );
-    validate_recovery_head(dir, &encoded)?;
+    publication.pending = Some(head);
+    store_recovery_publication(&scope, &publication)?;
+    // The same recovery path is used after a crash. Retain the cross-process
+    // lock through durable journal checkpoint and committed vault publication.
+    reconcile_recovery_publication(dir, db, &scope)?;
     Ok(generation)
 }
 
@@ -1442,6 +1580,7 @@ mod tests {
         let head = RecoveryHead {
             manifest: expected.clone(),
             sha256: recovery_archive_digest(&dir, first).unwrap(),
+            counter: 1,
         };
         let encoded = serde_json::to_string(&head).unwrap();
         assert_eq!(validate_recovery_head(&dir, &encoded).unwrap(), head);
@@ -1462,6 +1601,51 @@ mod tests {
             ..expected
         };
         assert!(verify_update_generation(first_root, password, &wrong_target).is_err());
+
+        // Simulate process interruption at the vault/journal boundaries with
+        // an isolated persistent test vault; never access the user's vault.
+        crate::credentials::configure_recovery_test_vault(dir.join("test-vault"), None);
+        let scope = db.recovery_scope().unwrap();
+        let pending = RecoveryPublication {
+            committed: None,
+            pending: Some(head.clone()),
+        };
+        store_recovery_publication(&scope, &pending).unwrap();
+        // An unrelated journal is not automatically overwritten.
+        assert!(reconcile_recovery_publication(&dir, &db, &scope).is_err());
+        db.settings_delete(crate::manual_update::UPDATE_ATTEMPT_KEY)
+            .unwrap();
+        let committed = reconcile_recovery_publication(&dir, &db, &scope).unwrap();
+        assert_eq!(committed.committed.as_ref(), Some(&head));
+        assert!(committed.pending.is_none());
+        assert_eq!(next_recovery_counter(Some(&head)).unwrap(), 2);
+        let second_head = RecoveryHead {
+            manifest: RecoveryManifest {
+                generation: second,
+                source: source.into(),
+                target: target.into(),
+            },
+            sha256: recovery_archive_digest(&dir, second).unwrap(),
+            counter: 2,
+        };
+        let pending = RecoveryPublication {
+            committed: Some(head.clone()),
+            pending: Some(second_head.clone()),
+        };
+        store_recovery_publication(&scope, &pending).unwrap();
+        // Simulate a crash after the journal checkpoint but before commit.
+        crate::manual_update::record_attempt(&db, source, target, second).unwrap();
+        let committed = reconcile_recovery_publication(&dir, &db, &scope).unwrap();
+        assert_eq!(committed.committed.as_ref(), Some(&second_head));
+        assert!(committed.pending.is_none());
+        verify_history_receipt(&scope, &head).unwrap();
+        verify_history_receipt(&scope, &second_head).unwrap();
+        assert!(publish_history_receipt(&scope, &RecoveryHead {
+            counter: 1,
+            ..second_head
+        })
+        .is_err());
+        crate::credentials::clear_recovery_test_vault();
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

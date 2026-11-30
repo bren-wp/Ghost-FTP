@@ -124,7 +124,10 @@ pub(crate) fn clear_recovery_test_vault() {
 fn test_recovery_path(service: &str, account: &str) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
 
-    if !service.starts_with("com.ghostftp.download-recovery") {
+    if !service.starts_with("com.ghostftp.download-recovery")
+        && service != "com.ghostftp.update-recovery-head.v1"
+        && service != "com.ghostftp.update-recovery-history.v1"
+    {
         return None;
     }
     RECOVERY_TEST_VAULT.with(|state| {
