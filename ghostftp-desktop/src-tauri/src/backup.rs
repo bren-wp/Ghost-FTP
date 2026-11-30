@@ -1161,9 +1161,10 @@ fn store_recovery_publication(scope: &str, publication: &RecoveryPublication) ->
 // publication. Never install, restore user data or accept an unrelated journal.
 fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<RecoveryPublication> {
     let mut publication = load_recovery_publication(dir, scope)?;
-    if let Some(head) = &publication.committed
-        && head.counter > 0
-        && publication.merkle_root.is_none()
+    if let Some(head) = publication
+        .committed
+        .as_ref()
+        .filter(|head| head.counter > 0 && publication.merkle_root.is_none())
     {
         publication.merkle_root = Some(rebuild_merkle_index(scope, head.counter)?);
         store_recovery_publication(scope, &publication)?;
