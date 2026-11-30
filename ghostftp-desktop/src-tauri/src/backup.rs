@@ -754,24 +754,30 @@ fn merkle_consistency_roots(
     start: u64,
     old_count: u64,
     new_count: u64,
+    read: &mut impl FnMut(u64, u64) -> Result<String>,
 ) -> Result<(String, String)> {
     anyhow::ensure!(
         old_count > 0 && old_count <= new_count,
         "invalid Merkle consistency range"
     );
     if old_count == new_count {
-        let root = merkle_range_root(scope, start, new_count)?;
+        let root = read(start, new_count)?;
         return Ok((root.clone(), root));
     }
     let split = merkle_split(new_count);
     if old_count <= split {
-        let (old, left) = merkle_consistency_roots(scope, start, old_count, split)?;
-        let right = merkle_range_root(scope, start + split, new_count - split)?;
+        let (old, left) = merkle_consistency_roots(scope, start, old_count, split, read)?;
+        let right = read(start + split, new_count - split)?;
         Ok((old, merkle_pair(scope, &left, &right)))
     } else {
-        let left = read_merkle_node(scope, start, split)?;
-        let (old, new) =
-            merkle_consistency_roots(scope, start + split, old_count - split, new_count - split)?;
+        let left = read(start, split)?;
+        let (old, new) = merkle_consistency_roots(
+            scope,
+            start + split,
+            old_count - split,
+            new_count - split,
+            read,
+        )?;
         Ok((
             merkle_pair(scope, &left, &old),
             merkle_pair(scope, &left, &new),
@@ -791,11 +797,116 @@ fn verify_merkle_consistency(
         "invalid Merkle consistency digest"
     );
     let (observed_old, observed_new) =
-        merkle_consistency_roots(scope, 0, old_count, new_count)?;
+        merkle_consistency_roots(scope, 0, old_count, new_count, &mut |start, width| {
+            merkle_range_root(scope, start, width)
+        })?;
     anyhow::ensure!(
         observed_old == old_root && observed_new == new_root,
         "recovery Merkle consistency mismatch"
     );
+    Ok(())
+}
+
+// Portable proof carries only scoped digests and counters, never credentials,
+// paths, database contents or backup passwords. The receiver must pin its
+// old root independently; the JSON document is not a trusted anchor.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableConsistencyProof {
+    format: u8,
+    scope: String,
+    old_count: u64,
+    old_root: String,
+    new_count: u64,
+    new_root: String,
+    nodes: Vec<String>,
+}
+
+fn portable_consistency_proof(
+    scope: &str,
+    old_count: u64,
+    old_root: &str,
+    new_count: u64,
+    new_root: &str,
+) -> Result<PortableConsistencyProof> {
+    let mut nodes = Vec::new();
+    let (observed_old, observed_new) =
+        merkle_consistency_roots(scope, 0, old_count, new_count, &mut |start, width| {
+            let digest = merkle_range_root(scope, start, width)?;
+            nodes.push(digest.clone());
+            Ok(digest)
+        })?;
+    anyhow::ensure!(
+        observed_old == old_root && observed_new == new_root && nodes.len() <= 65,
+        "portable recovery consistency mismatch"
+    );
+    Ok(PortableConsistencyProof {
+        format: 1,
+        scope: scope.into(),
+        old_count,
+        old_root: old_root.into(),
+        new_count,
+        new_root: new_root.into(),
+        nodes,
+    })
+}
+
+fn verify_portable_consistency(proof: &PortableConsistencyProof) -> Result<()> {
+    anyhow::ensure!(
+        proof.format == 1
+            && valid_merkle_digest(&proof.scope)
+            && valid_merkle_digest(&proof.old_root)
+            && valid_merkle_digest(&proof.new_root)
+            && proof.nodes.len() <= 65,
+        "invalid portable consistency proof"
+    );
+    let mut nodes = proof.nodes.iter();
+    let (old, new) = merkle_consistency_roots(
+        &proof.scope,
+        0,
+        proof.old_count,
+        proof.new_count,
+        &mut |_, _| {
+            let digest = nodes.next().context("missing portable proof node")?;
+            anyhow::ensure!(valid_merkle_digest(digest), "invalid portable proof node");
+            Ok(digest.clone())
+        },
+    )?;
+    anyhow::ensure!(
+        nodes.next().is_none() && old == proof.old_root && new == proof.new_root,
+        "portable consistency proof mismatch"
+    );
+    Ok(())
+}
+
+// Export on the same recovery transaction path, before committing the head.
+// An interrupted retry writes exactly the same proof; a conflicting existing
+// proof must never be replaced. The witness operator still authorizes import.
+fn persist_portable_consistency(
+    dir: &Path,
+    generation: uuid::Uuid,
+    proof: &PortableConsistencyProof,
+) -> Result<()> {
+    verify_portable_consistency(proof)?;
+    let path = dir
+        .join(format!("pre-update-{generation}"))
+        .join("consistency-proof-v1.json");
+    let bytes = serde_json::to_vec(proof)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.file_type().is_file() && meta.len() == bytes.len() as u64,
+                "existing portable proof is not the expected file"
+            );
+            anyhow::ensure!(std::fs::read(&path)? == bytes, "portable proof conflict");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_private_file(&path, &bytes)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().context("missing proof directory")?)?.sync_all()?;
     Ok(())
 }
 
@@ -1255,6 +1366,14 @@ fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<Re
                     pending.counter,
                     &root,
                 )?;
+                let proof = portable_consistency_proof(
+                    scope,
+                    previous.counter,
+                    old_root,
+                    pending.counter,
+                    &root,
+                )?;
+                persist_portable_consistency(dir, pending.manifest.generation, &proof)?;
             }
         }
         publication.merkle_root = Some(root);
@@ -2138,7 +2257,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("ghostftp-checkpoints-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(dir.clone(), None);
-        let scope = "checkpoint-test-scope";
+        let scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let mut previous = None;
         for counter in 1..=RECOVERY_CHECKPOINT_INTERVAL * 2 + 1 {
             let head = RecoveryHead {
@@ -2179,6 +2298,13 @@ mod tests {
         for count in [1, 2, 3, 255, 256, 257, 511, 512, 513] {
             let old = merkle_range_root(scope, 0, count).unwrap();
             verify_merkle_consistency(scope, count, &old, head.counter, &root).unwrap();
+            let proof =
+                portable_consistency_proof(scope, count, &old, head.counter, &root).unwrap();
+            let bytes = serde_json::to_vec(&proof).unwrap();
+            let mut proof: PortableConsistencyProof = serde_json::from_slice(&bytes).unwrap();
+            verify_portable_consistency(&proof).unwrap();
+            proof.nodes.push("a".repeat(64));
+            assert!(verify_portable_consistency(&proof).is_err());
             assert!(
                 verify_merkle_consistency(scope, count, &"b".repeat(64), head.counter, &root)
                     .is_err()

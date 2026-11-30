@@ -1759,3 +1759,5 @@ Canonical release notes for `0.1.0` through `0.16.0` are retained under `docs/re
 
 The older `2.1.1-rc.*` identifiers are historical aliases only. Their verified mapping/provenance is recorded in `docs/releases/version-map.json`; they are not the active version scheme.
 
+
+- Candidate: persist portable consistency proof JSON for indexed recovery transitions and add an offline, explicitly provisioned independent witness with monotonic SQLite commits and negative proof tests. Operator authorization and a separately authenticated initial root are mandatory; application enforcement, trusted-root export UI, streaming archive and native rollback are not yet integrated.
