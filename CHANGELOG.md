@@ -6,6 +6,7 @@
 - Preflight the SQLite WAL checkpoint before replacing update intent; bound recovery-record reads and keep post-update database checks off the async runtime. Add blocked-reader and byte-limit regressions.
 - Require a newly generated, independently decryptable AES-256-GCM/Argon2id recovery archive before a signed native installation. Verify the promoted archive and SQLite snapshot; associate its UUID with the durable update intent. Recovery passwords are user-provided and not persisted. Installed rollback, complete credential migration and cross-device restore remain unverified.
 - Bind the recovery generation UUID and exact source/target version lineage inside the authenticated encrypted archive; reject valid but mismatched generations before SQLite restore preflight. Legacy manual archives remain readable. This is a per-generation manifest, not an independent anti-rollback catalog or a verified OS installer rollback.
+- Promote zeroize to the shared Windows/Linux dependency and fix the test path borrow. Persist the latest verified recovery receipt (generation, source/target and ciphertext SHA-256) in the strict OS vault, independent of SQLite; verify readback and reject missing anchors with existing generation evidence or startup journal/head disagreement. This is a bounded latest-head foundation, not a full historical catalog or installer rollback.
 - Regression-test missing mandatory updater aliases and preserve immutable historical assets.
 
 ## 0.99.92 Stable — 27 November 2026 (development candidate; publication pending)

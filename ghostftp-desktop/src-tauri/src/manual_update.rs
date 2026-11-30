@@ -163,12 +163,38 @@ fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, 
 
 #[tauri::command]
 pub async fn update_recovery_notice(
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Cannot access recovery state".to_string())?;
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || recovery_notice(&db, env!("CARGO_PKG_VERSION")))
-        .await
-        .map_err(|_| "Cannot read update recovery status".to_string())?
+    tokio::task::spawn_blocking(move || {
+        let raw = db
+            .bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)
+            .map_err(|_| "Cannot read update recovery status")?;
+        // Legacy journal records contain no generation. Never infer that a
+        // missing journal means the independently anchored recovery is absent.
+        let attempt = raw
+            .as_deref()
+            .map(serde_json::from_str::<UpdateAttempt>)
+            .transpose()
+            .map_err(|_| "Invalid update recovery record")?;
+        crate::backup::check_update_catalog(
+            &dir,
+            &db,
+            attempt
+                .as_ref()
+                .and_then(|record| record.backup_generation.as_deref()),
+        )
+        .map_err(|_| "Recovery trust anchor requires review")?;
+        recovery_notice(&db, env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|_| "Cannot read update recovery status".to_string())?
 }
 
 #[cfg(test)]

@@ -582,6 +582,114 @@ fn export_with_manifest(
     Ok(summary)
 }
 
+// The persistent OS vault, not SQLite, is the authority for the latest
+// verified recovery archive. It holds a bounded receipt rather than a password.
+const UPDATE_HEAD_SERVICE: &str = "com.ghostftp.update-recovery-head.v1";
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryHead {
+    manifest: RecoveryManifest,
+    sha256: String,
+}
+
+fn recovery_archive_digest(dir: &Path, generation: uuid::Uuid) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let root = dir.join(format!("pre-update-{generation}"));
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&root)?.file_type().is_dir(),
+        "invalid recovery directory"
+    );
+    let path = root.join("recovery.ghostftpbak");
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= MAX_BACKUP_FILE_BYTES,
+        "invalid recovery archive"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(metadata.nlink() == 1, "linked recovery archive");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        anyhow::ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "redirected recovery archive"
+        );
+    }
+    let mut reader = file.take(MAX_BACKUP_FILE_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        digest.update(&buffer[..count]);
+    }
+    anyhow::ensure!(total == metadata.len(), "recovery archive size changed");
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn validate_recovery_head(dir: &Path, encoded: &str) -> Result<RecoveryHead> {
+    anyhow::ensure!(encoded.len() <= 1024, "oversized recovery head");
+    let head: RecoveryHead = serde_json::from_str(encoded)?;
+    head.manifest.validate()?;
+    anyhow::ensure!(
+        recovery_archive_digest(dir, head.manifest.generation)? == head.sha256,
+        "recovery archive disagrees with persistent trust anchor"
+    );
+    Ok(head)
+}
+
+fn load_recovery_head(dir: &Path, scope: &str) -> Result<Option<RecoveryHead>> {
+    match crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, scope)? {
+        Some(encoded) => Ok(Some(validate_recovery_head(dir, &encoded)?)),
+        None => {
+            // Missing anchor is not first use when generation evidence exists.
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                anyhow::ensure!(
+                    !entry.file_name().to_string_lossy().starts_with("pre-update-"),
+                    "recovery anchor missing; preserve existing generations for review"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn check_update_catalog(
+    dir: &Path,
+    db: &Db,
+    generation: Option<&str>,
+) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    let head = load_recovery_head(dir, &db.recovery_scope()?)?;
+    match (head, generation) {
+        (None, None) => Ok(()),
+        (Some(head), Some(expected)) if head.manifest.generation.to_string() == expected => Ok(()),
+        _ => anyhow::bail!("update journal disagrees with persistent recovery head"),
+    }
+}
+
 /// Create a new, independently decryptable recovery generation. The caller
 /// supplies a recovery password; no password is written to app settings.
 pub(crate) fn prepare_update_backup(
@@ -591,7 +699,28 @@ pub(crate) fn prepare_update_backup(
     source: &str,
     target: &str,
 ) -> Result<uuid::Uuid> {
-    prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)
+    let _lock = db.recovery_lock()?;
+    let scope = db.recovery_scope()?;
+    load_recovery_head(dir, &scope)?;
+    let generation =
+        prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
+    let head = RecoveryHead {
+        manifest: RecoveryManifest {
+            generation,
+            source: source.into(),
+            target: target.into(),
+        },
+        sha256: recovery_archive_digest(dir, generation)?,
+    };
+    let encoded = serde_json::to_string(&head)?;
+    crate::credentials::vault_set(UPDATE_HEAD_SERVICE, &scope, &encoded)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(UPDATE_HEAD_SERVICE, &scope)?.as_deref()
+            == Some(encoded.as_str()),
+        "recovery head readback failed"
+    );
+    validate_recovery_head(dir, &encoded)?;
+    Ok(generation)
 }
 
 fn prepare_update_backup_with_vault(
@@ -1299,7 +1428,19 @@ mod tests {
         let first_root = first_path.parent().unwrap();
         let second_root = dir.join(format!("pre-update-{second}"));
         assert!(verify_update_generation(first_root, password, &expected).is_ok());
-        assert!(verify_update_generation(second_root, password, &expected).is_err());
+        let head = RecoveryHead {
+            manifest: expected.clone(),
+            sha256: recovery_archive_digest(&dir, first).unwrap(),
+        };
+        let encoded = serde_json::to_string(&head).unwrap();
+        assert_eq!(validate_recovery_head(&dir, &encoded).unwrap(), head);
+        // Substitution with a different valid ciphertext must fail before restore.
+        let second_path = second_root.join("recovery.ghostftpbak");
+        std::fs::copy(&second_path, &first_path).unwrap();
+        assert!(validate_recovery_head(&dir, &encoded).is_err());
+        std::fs::write(&first_path, &original).unwrap();
+        assert!(validate_recovery_head(&dir, &encoded).is_ok());
+        assert!(verify_update_generation(&second_root, password, &expected).is_err());
         let wrong_target = RecoveryManifest {
             target: "0.99.94".into(),
             ..expected
