@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,6 +75,31 @@ class WitnessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 witness.advance(self.db, proof)
         self.assertEqual(witness.status(self.db)["count"], 1)
+
+    def test_stale_anchor_status_across_decimal_boundary(self):
+        self.leaves.extend(hashlib.sha256(bytes([i])).hexdigest() for i in range(10, 13))
+        witness.provision(self.db, self.scope, 9, self.root(self.leaves[:9]))
+        witness.advance(self.db, self.proof(9, 10))
+        self.assertEqual(witness.status(self.db)["count"], 10)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE anchor SET count=?, root=? WHERE id=1",
+                         ("9", self.root(self.leaves[:9])))
+        with self.assertRaisesRegex(ValueError, "stale witness anchor"):
+            witness.status(self.db)
+
+    def test_stale_anchor_rejects_new_branch_without_mutation(self):
+        witness.provision(self.db, self.scope, 1, self.leaves[0])
+        witness.advance(self.db, self.proof(1, 3))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE anchor SET count=?, root=? WHERE id=1",
+                         ("1", self.leaves[0]))
+        before = self.db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "stale witness anchor"):
+            witness.advance(self.db, self.proof(1, 4))
+        self.assertEqual(self.db.read_bytes(), before)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT count FROM receipts ORDER BY count").fetchall(),
+                             [("1",), ("3",)])
 
     def test_duplicate_json_and_size(self):
         path = Path(self.temp.name) / "proof.json"

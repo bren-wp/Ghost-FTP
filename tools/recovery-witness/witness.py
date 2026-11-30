@@ -126,6 +126,13 @@ def read_anchor(conn):
             "invalid witness anchor")
     receipt = conn.execute("SELECT root FROM receipts WHERE count=?", (value,)).fetchone()
     require(receipt == (root,), "witness receipt mismatch")
+    # Counts are canonical unsigned decimal strings, not SQLite signed integers.
+    # Reject an older anchor even if its historical receipt is still present.
+    newer = conn.execute(
+        "SELECT 1 FROM receipts WHERE length(count) > length(?) "
+        "OR (length(count) = length(?) AND count > ?) LIMIT 1",
+        (value, value, value)).fetchone()
+    require(newer is None, "stale witness anchor: newer receipt exists")
     return scope, count, root
 
 
