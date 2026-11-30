@@ -70,13 +70,13 @@ The same familiar file management experience, on your Linux desktop.
 </tr>
 </table>
 
-<!-- Screenshot provenance: real Linux Tauri/WebKit UI; https://github.com/bren-wp/Ghost-FTP/actions/runs/41524829466; source SHA <code>01d816df5bdd3c76a8fa9c062371777cd345aa28</code>. -->
+<!-- Screenshot provenance: real Linux Tauri/WebKit UI; https://github.com/bren-wp/Ghost-FTP/actions/runs/46508521684; source SHA <code>589cb6e49bf39dd6c97a957663612b15844ad13f</code>. -->
 
 <!-- END:real-linux-native-captures -->
 
-<p align="center"><sub>Authentic Windows and Linux application screenshots from earlier versions. The current interface may differ.</sub></p>
+<p align="center"><sub>Authentic Windows and Linux application screenshots from Ghost FTP 0.99.94.</sub></p>
 
-<!-- Windows capture provenance: docs/assets/screenshots/README-NATIVE-CAPTURE.json; native Windows 0.95.53, run 39506868388. -->
+<!-- Windows capture provenance: docs/assets/screenshots/README-NATIVE-CAPTURE.json; native Windows 0.99.94, run 46508521684. -->
 
 ## 🌐 One workspace. Multiple destinations.
 
