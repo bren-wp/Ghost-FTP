@@ -381,14 +381,31 @@ impl Db {
     /// It never authorizes recovery; it only prevents reinitialization after
     /// a previously initialized vault disappears. Caller holds recovery_lock.
     pub(crate) fn recovery_vault_initialized(&self, create: bool) -> Result<bool> {
+        self.trust_marker(
+            "ghostftp.recovery.initialized",
+            b"ghostftp-recovery-vault-initialized-v1",
+            create,
+        )
+    }
+
+    /// Independent, non-authorizing witness enrollment sentinel.
+    /// Caller holds recovery_lock. Never delete on enrollment failure.
+    pub(crate) fn witness_vault_initialized(&self, create: bool) -> Result<bool> {
+        self.trust_marker(
+            "ghostftp.witness.initialized",
+            b"ghostftp-witness-vault-initialized-v1",
+            create,
+        )
+    }
+
+    fn trust_marker(&self, name: &str, marker: &[u8], create: bool) -> Result<bool> {
         use std::io::{Read, Write};
 
-        const MARKER: &[u8] = b"ghostftp-recovery-vault-initialized-v1";
         let root = self
             .recovery_root
             .as_ref()
             .context("missing recovery root")?;
-        let path = root.join("ghostftp.recovery.initialized");
+        let path = root.join(name);
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -403,7 +420,7 @@ impl Db {
             Ok(file) => {
                 let metadata = file.metadata()?;
                 anyhow::ensure!(
-                    metadata.is_file() && metadata.len() == MARKER.len() as u64,
+                    metadata.is_file() && metadata.len() == marker.len() as u64,
                     "invalid recovery initialization marker"
                 );
                 #[cfg(unix)]
@@ -424,8 +441,8 @@ impl Db {
                     );
                 }
                 let mut bytes = Vec::new();
-                file.take(MARKER.len() as u64 + 1).read_to_end(&mut bytes)?;
-                anyhow::ensure!(bytes == MARKER, "invalid recovery initialization marker");
+                file.take(marker.len() as u64 + 1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes == marker, "invalid recovery initialization marker");
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => Ok(false),
@@ -434,7 +451,7 @@ impl Db {
                 #[cfg(unix)]
                 options.mode(0o600);
                 let mut file = options.open(&path)?;
-                file.write_all(MARKER)?;
+                file.write_all(marker)?;
                 file.sync_all()?;
                 #[cfg(unix)]
                 std::fs::File::open(root)?.sync_all()?;

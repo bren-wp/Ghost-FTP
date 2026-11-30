@@ -1,16 +1,16 @@
 {
-  "version": "0.95.53",
+  "version": "0.99.94",
   "platform": "Windows",
-  "capture_source_sha": "27a3f8413f168e4cb8cc31cf6d7b7c85c353f5af",
-  "github_actions_run_id": "39506868388",
+  "capture_source_sha": "589cb6e49bf39dd6c97a957663612b15844ad13f",
+  "github_actions_run_id": "46508521684",
   "provenance": "Ghost FTP native build, real Windows WebView2 compositor QA, 1290x852",
   "images": {
-    "docs/assets/screenshots/ghostftp-native-files.png": "c1076ed20fc8533276202088f34ccce375c6217328808ac7a429bf6a3ac8d9f9",
-    "docs/assets/screenshots/ghostftp-native-new-connection.png": "ba61c9a03f1a4b7d230dffd067637fa9b025dc3873950a92b91a151b0cf69c12",
-    "docs/assets/screenshots/ghostftp-native-sites.png": "addc825f5b0968e2c7f2042427f570b2fe2b494b39a252f62ec9e30d9a81bf70",
-    "docs/assets/screenshots/ghostftp-native-transfers.png": "621471e8e189faddd1c1758d21aadbde983b67e4a00a618906b45cfc1b143d61",
-    "docs/assets/screenshots/ghostftp-native-settings.png": "be8ab24c514340f2d7e0c0bd326a073c2834d85868dcadb0682550cfcc861f9c",
-    "docs/assets/screenshots/ghostftp-native-file-properties.png": "06d88f062936c01b61f673053eaead2559c6c63964c6f043b16a23abe275e698",
-    "docs/assets/screenshots/ghostftp-native-about.png": "6d146ba37699dcdb913de4716db56fce44725a675b798bacd033a930c522050a"
+    "docs/assets/screenshots/ghostftp-native-about.png": "561fe2b0f11a71be4f4e13eb8b1958aac2c2aa3a0cab80a499f1eb91cf31e053",
+    "docs/assets/screenshots/ghostftp-native-file-properties.png": "8fd754fe847b5dca30e71a6bfb2174e12ad057619d3d16b262b276da99438018",
+    "docs/assets/screenshots/ghostftp-native-files.png": "ad525fd7924c73a65ac7e46c31c9b712d74fbd1f178982b6e4633d05111aba7b",
+    "docs/assets/screenshots/ghostftp-native-new-connection.png": "ebf65332fcc576632dade5a9e9259f27362d494d1af9dcd6235d24eea23db29b",
+    "docs/assets/screenshots/ghostftp-native-settings.png": "9a333e225b09280b586de64781e8a55985af7a21709e271b9e4e1bac62ab2ea4",
+    "docs/assets/screenshots/ghostftp-native-sites.png": "e1b34ebc9aeb30b20ebf3a2f6d031a614bc77cada14498c064edeb8efba40074",
+    "docs/assets/screenshots/ghostftp-native-transfers.png": "c1050f07acb7c4781f6b183e187237a201cfb5cb21686b4a990519e17a81a741"
   }
 }

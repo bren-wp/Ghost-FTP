@@ -1,6 +1,6 @@
 # Ghost FTP — capability and acceptance roadmap
 
-Baseline: published v0.99.93, main c6186beebf86f24f6ba9bfcf0de36f0b6a9697f2 (30 November 2026). Next source: 0.99.94 Stable candidate. Windows 10/11 x64 and Linux x86_64 only. Original Ghost FTP code, brand and UI. Feature presence in source is not proof of installed native acceptance.
+Baseline: published v0.99.94, main 589cb6e49bf39dd6c97a957663612b15844ad13f (30 November 2026). Next source: 0.99.95 Stable candidate. Windows 10/11 x64 and Linux x86_64 only. Original Ghost FTP code, brand and UI. Feature presence in source is not proof of installed native acceptance.
 
 ## Evidence and gaps
 

@@ -192,10 +192,40 @@ const verifiedPreviewLinuxImages = new Map([
   ["docs/assets/screenshots/native-linux/ghostftp-linux-sync.png", "1bb0a6182514b8a27551cda2d940e8415faa3698"],
   ["docs/assets/screenshots/native-linux/ghostftp-linux-transfers.png", "526d45c348f3b5c87520fe57733172296aede857"],
 ]);
+// Immutable v0.99.94 Windows/Linux compositor evidence from successful main run 46508521684, exact release commit 589cb6e49bf39dd6c97a957663612b15844ad13f.
+// The images were acquired from the original QA artifacts and independently SHA-256 checked.
+const verified09994Windows = new Map(Object.entries({
+  "docs/assets/screenshots/ghostftp-native-about.png": "561fe2b0f11a71be4f4e13eb8b1958aac2c2aa3a0cab80a499f1eb91cf31e053",
+  "docs/assets/screenshots/ghostftp-native-file-properties.png": "8fd754fe847b5dca30e71a6bfb2174e12ad057619d3d16b262b276da99438018",
+  "docs/assets/screenshots/ghostftp-native-files.png": "ad525fd7924c73a65ac7e46c31c9b712d74fbd1f178982b6e4633d05111aba7b",
+  "docs/assets/screenshots/ghostftp-native-new-connection.png": "ebf65332fcc576632dade5a9e9259f27362d494d1af9dcd6235d24eea23db29b",
+  "docs/assets/screenshots/ghostftp-native-settings.png": "9a333e225b09280b586de64781e8a55985af7a21709e271b9e4e1bac62ab2ea4",
+  "docs/assets/screenshots/ghostftp-native-sites.png": "e1b34ebc9aeb30b20ebf3a2f6d031a614bc77cada14498c064edeb8efba40074",
+  "docs/assets/screenshots/ghostftp-native-transfers.png": "c1050f07acb7c4781f6b183e187237a201cfb5cb21686b4a990519e17a81a741"
+}));
+const verified09994Linux = new Map(Object.entries({
+  "docs/assets/screenshots/native-linux/ghostftp-linux-files.png": "7faf7981ee1ca22a4967ee4db35acae3c0151258",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-about.png": "7405418b2c965c83176a2296558d6fc9b3cbbe46",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-new-connection.png": "82edad322a928e32a92f1a8f05dd2c4205e88d7d",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-settings.png": "00b6c570e5c10834776607c245a7ccc9eb5f2449",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-sites.png": "b1614154d2581a8198102e92f289a399ad97f09c",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-sync.png": "dc5d5620ca2e7efffbc4ed872498b69530929cd4",
+  "docs/assets/screenshots/native-linux/ghostftp-linux-transfers.png": "b281759f3b50171cee3d1427fb3a064558ba1928"
+}));
+const manifest09994 = JSON.parse(fs.readFileSync(path.join(screenshotDir, "README-NATIVE-CAPTURE.json"), "utf8"));
+const exact09994 = manifest09994.version === "0.99.94" &&
+  manifest09994.capture_source_sha === "589cb6e49bf39dd6c97a957663612b15844ad13f" &&
+  manifest09994.github_actions_run_id === "46508521684" &&
+  Object.keys(manifest09994.images ?? {}).length === 7 &&
+  [...verified09994Windows].every(([file, digest]) => manifest09994.images[file] === digest);
+if (exact09994) {
+  const tagCommit = execFileSync("git", ["rev-parse", "v0.99.94^{commit}"], { cwd: root, encoding: "utf8" }).trim();
+  if (tagCommit !== "589cb6e49bf39dd6c97a957663612b15844ad13f") throw new Error("v0.99.94 capture release tag does not match verified source");
+}
 const currentReadme = fs.readFileSync(path.join(root, "README.md"), "utf8");
 const linuxSection = currentReadme.match(/<!-- BEGIN:real-linux-native-captures -->([\s\S]*?)<!-- END:real-linux-native-captures -->/)?.[1] ?? "";
-const linuxSourceEvidence = linuxSection.includes(`actions/runs/${verifiedPreviewLinuxRun}`) &&
-  linuxSection.includes(`source SHA <code>${verifiedPreviewLinuxSource}</code>`) &&
+const linuxSourceEvidence = linuxSection.includes(`actions/runs/${exact09994 ? "46508521684" : verifiedPreviewLinuxRun}`) &&
+  linuxSection.includes(`source SHA <code>${exact09994 ? "589cb6e49bf39dd6c97a957663612b15844ad13f" : verifiedPreviewLinuxSource}</code>`) &&
   linuxSection.includes("real Linux Tauri/WebKit UI");
 const linuxPreviewFailures = [];
 const visibleLinuxCaptures = [...linuxSection.matchAll(/<img\b[^>]*\bsrc="([^"]+)"/g)]
@@ -220,7 +250,7 @@ for (const [imagePath, gitBlob] of verifiedPreviewLinuxImages) {
     continue;
   }
   const actual = execFileSync("git", ["hash-object", "--", imagePath], { cwd: root, encoding: "utf8" }).trim();
-  if (actual !== gitBlob) {
+  if (actual !== (exact09994 && !archivedSplash ? verified09994Linux.get(imagePath) : gitBlob)) {
     linuxPreviewFailures.push(`${imagePath}: changed from verified native QA PNG`);
   }
   const buf = fs.readFileSync(absolute);
@@ -325,6 +355,18 @@ for (const [relative, refs] of [...candidates.entries()].sort(([a], [b]) => a.lo
     // The verified newest native QA image may intentionally differ from the
     // previous release's embedded historical screenshot. Its exact runner
     // artifact SHA256 and source commit are pinned above.
+    if (exact09994 && verified09994Windows.get(relative) === actualHash) {
+      // The exact published native build produced these pixels; they were not
+      // embedded into its source tree until this later README update.
+      if (releaseTag !== "v0.99.94") {
+        try {
+          const latestBlob = execFileSync("git", ["rev-parse", `${releaseTag}:${relative}`], { cwd: root, encoding: "utf8" }).trim();
+          const currentBlob = execFileSync("git", ["hash-object", "--", relative], { cwd: root, encoding: "utf8" }).trim();
+          if (currentBlob !== latestBlob) failures.push(`${relative}: verified capture differs from ${releaseTag}`);
+        } catch { failures.push(`${relative}: verified capture missing from ${releaseTag}`); }
+      }
+      continue;
+    }
     if (isVerified09551Capture(captureManifest, relative, actualHash) ||
         isVerified09552Capture(captureManifest, relative, actualHash) ||
         // Matching an older authenticated image does not bypass a required

@@ -1839,14 +1839,42 @@ fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+// Limit bytes on the opened stream, not just the preceding metadata check.
+// This preserves the v1 archive format; it is not the chunked AEAD engine.
+fn read_bounded_backup(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
+    let sentinel = max_bytes
+        .checked_add(1)
+        .context("invalid backup size limit")?;
+    let mut bytes = Vec::new();
+    reader.take(sentinel).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "Ghost FTP backup exceeds the maximum supported size"
+    );
+    Ok(bytes)
+}
+
 fn decrypt(password: &str, src: &Path) -> Result<Archive> {
     validate_decrypt_password(password)?;
-    let metadata =
-        std::fs::metadata(src).with_context(|| format!("inspect backup {}", src.display()))?;
-    if metadata.len() > MAX_BACKUP_FILE_BYTES {
-        bail!("Ghost FTP backup exceeds the maximum supported size");
-    }
-    let bytes = std::fs::read(src).with_context(|| format!("read backup {}", src.display()))?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options
+        .open(src)
+        .with_context(|| format!("open backup {}", src.display()))?;
+    let metadata = file.metadata().context("inspect opened backup")?;
+    anyhow::ensure!(metadata.is_file(), "backup must be a regular file");
+    anyhow::ensure!(
+        metadata.len() <= MAX_BACKUP_FILE_BYTES,
+        "Ghost FTP backup exceeds the maximum supported size"
+    );
+    let bytes = read_bounded_backup(file, MAX_BACKUP_FILE_BYTES)
+        .with_context(|| format!("read backup {}", src.display()))?;
+    anyhow::ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "backup size changed while reading"
+    );
     let header_len = MAGIC.len() + 1 + SALT_LEN + NONCE_LEN;
     if bytes.len() < header_len + 16 {
         bail!("not a Ghost FTP backup file (too short)");
@@ -2903,6 +2931,20 @@ mod tests {
         assert!(validate_export_password(&"x".repeat(MAX_BACKUP_PASSWORD_BYTES + 1)).is_err());
         assert!(validate_decrypt_password("x").is_ok());
         assert!(validate_decrypt_password("").is_err());
+    }
+
+    #[test]
+    fn backup_stream_limit_is_enforced_without_trusting_metadata() {
+        use std::io::Cursor;
+
+        assert_eq!(
+            read_bounded_backup(Cursor::new(b"1234"), 4).unwrap(),
+            b"1234"
+        );
+        assert!(read_bounded_backup(Cursor::new(b"12345"), 4).is_err());
+        assert!(read_bounded_backup(std::io::repeat(0), 4).is_err());
+        assert!(read_bounded_backup(std::io::empty(), 0).unwrap().is_empty());
+        assert!(read_bounded_backup(Cursor::new(b"x"), 0).is_err());
     }
 
     #[test]

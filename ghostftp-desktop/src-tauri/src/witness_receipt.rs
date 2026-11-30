@@ -1,5 +1,5 @@
 //! Native verification of the offline witness status-receipt v1 wire format.
-//! This is a cryptographic primitive, not update admission or a trust store.
+//! Includes explicit OS-vault pin enrollment and verification; not update admission.
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -111,6 +111,75 @@ pub fn verify_status_receipt(
         .map_err(|_| "invalid witness signature")
 }
 
+const WITNESS_SERVICE: &str = "com.ghostftp.download-recovery.witness.v1";
+
+/// The caller must independently obtain these expectations and explicitly
+/// authorize the fingerprint out of band. This API is not exposed over IPC.
+pub fn enroll_os_witness(
+    db: &crate::db::Db,
+    raw: &[u8],
+    public_der: &[u8],
+    expected: &ExpectedStatus<'_>,
+) -> anyhow::Result<()> {
+    let _lock = db.recovery_lock()?;
+    let scope = db.recovery_scope()?;
+    anyhow::ensure!(
+        expected.scope == scope,
+        "witness installation scope mismatch"
+    );
+    anyhow::ensure!(
+        !db.witness_vault_initialized(false)?,
+        "witness enrollment already attempted; recovery required"
+    );
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(WITNESS_SERVICE, &scope)?.is_none(),
+        "existing witness pin; recovery required"
+    );
+    verify_status_receipt(raw, public_der, expected).map_err(anyhow::Error::msg)?;
+    // The marker is written first: a crash or failed vault write must never
+    // silently reopen enrollment. Recovery/rotation require a separate policy.
+    db.witness_vault_initialized(true)?;
+    crate::credentials::vault_set(WITNESS_SERVICE, &scope, expected.pinned_key_id)?;
+    let saved = crate::credentials::vault_get_strict(WITNESS_SERVICE, &scope)?;
+    anyhow::ensure!(
+        saved.as_deref() == Some(expected.pinned_key_id),
+        "witness pin readback mismatch"
+    );
+    Ok(())
+}
+
+/// Verify against the persistent OS pin, never against a receipt-supplied pin.
+/// Does not consume the challenge or authorize installation.
+pub fn verify_enrolled_status(
+    db: &crate::db::Db,
+    raw: &[u8],
+    public_der: &[u8],
+    count: u64,
+    root: &str,
+    challenge: &str,
+) -> anyhow::Result<()> {
+    let _lock = db.recovery_lock()?;
+    let scope = db.recovery_scope()?;
+    anyhow::ensure!(
+        db.witness_vault_initialized(false)?,
+        "missing witness enrollment marker"
+    );
+    let pin = crate::credentials::vault_get_strict(WITNESS_SERVICE, &scope)?
+        .ok_or_else(|| anyhow::anyhow!("missing enrolled witness pin"))?;
+    verify_status_receipt(
+        raw,
+        public_der,
+        &ExpectedStatus {
+            scope: &scope,
+            count,
+            root,
+            challenge,
+            pinned_key_id: &pin,
+        },
+    )
+    .map_err(anyhow::Error::msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +272,66 @@ mod tests {
         item["extra"] = json!(true);
         assert!(check(&serde_json::to_vec(&item).unwrap(), &der()).is_err());
         assert!(check(&vec![b' '; MAX_RECEIPT_BYTES + 1], &der()).is_err());
+    }
+
+    #[test]
+    fn persistent_pin_enrollment_and_missing_state_fail_closed() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let dir = std::env::temp_dir().join(format!("ghostftp-witness-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::credentials::configure_recovery_test_vault(dir.join("vault"), None);
+        let db_path = dir.join("ghostftp.db");
+        let db = crate::db::Db::open(&db_path).unwrap();
+        let scope = db.recovery_scope().unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut der = SPKI_PREFIX.to_vec();
+        der.extend_from_slice(key.public_key().as_ref());
+        let pin = format!("{:x}", Sha256::digest(&der));
+        let root = "b".repeat(64);
+        let challenge = "c".repeat(64);
+        let mut payload = DOMAIN.to_vec();
+        payload.extend_from_slice(
+            [scope.as_str(), "1", &root, &challenge, &pin]
+                .join("\0")
+                .as_bytes(),
+        );
+        let signature = key
+            .sign(&payload)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
+        let raw = serde_json::to_vec(&json!({
+            "format": 1, "scope": scope, "count": 1, "root": root,
+            "challenge": challenge, "key_id": pin, "signature": signature,
+        }))
+        .unwrap();
+        let expected = ExpectedStatus {
+            scope: &scope,
+            count: 1,
+            root: &root,
+            challenge: &challenge,
+            pinned_key_id: &pin,
+        };
+        assert!(verify_enrolled_status(&db, &raw, &der, 1, &root, &challenge).is_err());
+        let mut substituted = der.clone();
+        substituted[43] ^= 1;
+        assert!(enroll_os_witness(&db, &raw, &substituted, &expected).is_err());
+        assert!(!db.witness_vault_initialized(false).unwrap());
+        enroll_os_witness(&db, &raw, &der, &expected).unwrap();
+        assert!(enroll_os_witness(&db, &raw, &der, &expected).is_err());
+        drop(db);
+        let db = crate::db::Db::open(&db_path).unwrap();
+        verify_enrolled_status(&db, &raw, &der, 1, &root, &challenge).unwrap();
+        assert!(verify_enrolled_status(&db, &raw, &substituted, 1, &root, &challenge).is_err());
+        assert!(verify_enrolled_status(&db, &raw, &der, 2, &root, &challenge).is_err());
+        crate::credentials::vault_delete_strict(WITNESS_SERVICE, &scope).unwrap();
+        assert!(verify_enrolled_status(&db, &raw, &der, 1, &root, &challenge).is_err());
+        assert!(enroll_os_witness(&db, &raw, &der, &expected).is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

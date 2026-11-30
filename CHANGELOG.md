@@ -1,5 +1,9 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.95 — 30 November 2026 (development candidate)
+
+- Bound v1 backup input reads and add explicit persistent native witness pin enrollment and fail-closed verification. Native admission, replay protection, streaming AEAD and transactional restore remain outstanding.
+
 ## 0.99.94 — 30 November 2026 (development candidate)
 
 - Add an optional offline Ed25519 witness status receipt and explicit public-key fingerprint verification against a caller-supplied challenge, installation scope, unsigned counter and root. Reject wrong keys, changed state, invalid signatures and oversized or duplicate-key JSON. Existing witness databases and the legacy operator proof workflow are unchanged. Native update enforcement, authenticated proof submission, durable enrollment, key rotation and installed rollback remain outstanding.

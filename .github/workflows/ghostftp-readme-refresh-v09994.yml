@@ -1,0 +1,53 @@
+name: Refresh authentic v0.99.94 README screenshots
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghostftp-readme-refresh-v09994-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  promote:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/bounded-backup-stream-read' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+      - name: Fetch and verify exact published native QA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          git fetch origin refs/tags/v0.99.94:refs/tags/v0.99.94 --depth=1
+          test "$(git rev-parse 'v0.99.94^{commit}')" = "589cb6e49bf39dd6c97a957663612b15844ad13f"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46508521684" --jq .conclusion)" = success
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46508521684" --jq .head_sha)" = "589cb6e49bf39dd6c97a957663612b15844ad13f"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15422173381/zip" > "$RUNNER_TEMP/ghostftp-windows.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15421339787/zip" > "$RUNNER_TEMP/ghostftp-linux.zip"
+          python3 .github/scripts/promote-v09994-readme.py "$RUNNER_TEMP/ghostftp-windows.zip" "$RUNNER_TEMP/ghostftp-linux.zip"
+          GHOSTFTP_LATEST_RELEASE_TAG=v0.99.94 node .github/scripts/check-release-images.mjs
+      - name: Commit only validated screenshots and gallery
+        env:
+          PR_BRANCH: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add README.md docs/assets/screenshots/
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'docs: embed verified native Windows and Linux v0.99.94 screenshots'
+          git push origin "HEAD:refs/heads/$PR_BRANCH"

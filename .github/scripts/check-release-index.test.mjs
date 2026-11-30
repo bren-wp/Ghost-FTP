@@ -34,14 +34,21 @@ test("publisher and post-release checker share one exact manifest",()=>{
   assert.ok(read(".github/workflows/ghostftp-quality.yml").includes("validate-release-assets.test.mjs"));
   for(const text of ["gh release delete","--cleanup-tag","git push origin :refs/tags/"]) assert.ok(!verify.includes(text));
 });
-test("README links to all public Previews, never stable-only /releases/latest",()=>{
+test("Product README has accurate version metadata without public download links; release history retains the canonical index",()=>{
   const readme=read("README.md");
-  assert.ok(readme.includes("[**Releases**](https://github.com/bren-wp/Ghost-FTP/releases)"));
+  const history=read("docs/releases/README.md");
+  const canonical="https://github.com/bren-wp/Ghost-FTP/releases";
+  const visible=readme.replace(/<!--[\s\S]*?-->/g,"");
+  assert.ok(readme.includes("<!-- Canonical publication record: "+canonical+" -->"));
+  assert.ok(history.includes("]("+canonical+")"), "Complete release catalog must remain available in release documentation");
   assert.ok(!readme.includes("releases/latest"));
+  assert.ok(!history.includes("releases/latest"));
+  assert.ok(!visible.includes(canonical), "Marketing README must not contain release/download links");
+  assert.doesNotMatch(visible, /\/releases\/(?:download|tag|latest)(?:\/|\b)/i);
   const version=JSON.parse(read("version.json"));
-  assert.ok(readme.includes("Ghost FTP "+version.version+" Stable"));
+  assert.ok(visible.includes("Current development version: "+version.version));
   assert.equal(version.previousPublishedVersion,version.previousVersion);
-  assert.ok(readme.includes("published v"+version.previousPublishedVersion));
+  assert.ok(visible.includes("Published version: "+version.previousPublishedVersion+" ·"));
 });
 
 test("published Preview metadata can be healed after late release.edited without bypassing strict gates",()=>{

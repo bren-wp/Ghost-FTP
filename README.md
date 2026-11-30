@@ -1,141 +1,130 @@
 <!-- Ghost FTP by Brendigo -->
 <div align="center">
 
-**Ghost FTP by Brendigo**
-
-<img src="ghostftp-desktop/branding/ghostftp-logo.svg" alt="Ghost FTP" width="420">
+<img src="ghostftp-desktop/branding/ghostftp-logo.svg" alt="Ghost FTP — More Than Transfer. Total Control." width="480">
 
 # Ghost FTP
 
-### More Than Transfer. Total Control.
+### Your files. Your servers. Your workspace.
 
-**Your files. Your servers. One powerful, beautifully organized workspace.**
+**A modern desktop file transfer client that brings local files, remote servers and supported cloud storage together in one beautifully organized workspace.**
 
-FTP, FTPS, SFTP and supported cloud destinations — with smarter file management, clear transfer progress and security-first connections.
+**🪟 Windows 10/11 x64 &nbsp; · &nbsp; 🐧 Linux x86_64 &nbsp; · &nbsp; 🔐 FTP / FTPS / SFTP**
 
-**Windows 10/11 x64 · Linux x86_64 · Portable and installable**
-
-[**Download Ghost FTP for Windows & Linux**](https://github.com/bren-wp/Ghost-FTP/releases) · [Explore features](#built-for-the-way-you-work) · [See the app](#ghost-ftp-in-action) · [Installation](docs/guides/INSTALLATION.md)
+<img src="docs/assets/screenshots/ghostftp-native-files.png" alt="Ghost FTP desktop application with side-by-side local and remote file panels" width="100%">
 
 </div>
 
 ---
 
-## Download Ghost FTP
+## ✨ A better way to move files
 
-**[Get v0.99.93 Stable](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.93)** — choose a portable or installable edition for your desktop.
-
-[Windows & Linux package options](#choose-your-platform) · [**Releases**](https://github.com/bren-wp/Ghost-FTP/releases)
-
-**[Explore the latest release notes](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.93)** for verified downloads and platform-specific packages. See [release notes](docs/releases/0.99.93.md).
-
-**Ghost FTP 0.99.94 Stable** is in development; download the published v0.99.93 above.
-
-## Built for the way you work
+From everyday uploads to managing multiple remote destinations, Ghost FTP gives you a familiar, focused environment for the work that matters. Browse, connect, transfer and organize without constantly switching between applications.
 
 | | |
 | --- | --- |
-| **📁 Two-pane file manager** — Work with local and remote files side by side. Browse folders, inspect file details and organize your workspace. | **⚡ Transfer Center** — Upload, download and monitor queued operations, progress, transfer history and supported retry controls. |
-| **🔖 Site Manager** — Keep frequent destinations together and get back to the right server without rebuilding every connection. | **🔄 Compare & synchronize** — Check directories and use supported sync workflows with safeguards against accidental changes. |
-| **🔐 Security-minded connections** — Prefer SFTP with host-key validation or explicit FTPS with trusted TLS certificates. | **☁️ Flexible destinations** — Use compatible WebDAV, S3 and configured cloud-provider adapters where available. |
-| **🎨 Comfortable desktop design** — A focused dark interface with keyboard navigation, flexible windows and settings for your workflow. | **🛡️ Private by design** — No mandatory Ghost FTP account or background telemetry requirement; OS credential vaults where supported. |
+| **📂 Your entire workspace, side by side**<br>Navigate local and remote directories together, inspect file properties and keep your files organized. | **⚡ Transfers at a glance**<br>Queue uploads and downloads, follow progress and review completed or interrupted operations. |
+| **🔖 Your favorite destinations**<br>Save connection profiles and return to frequently used servers from one organized Site Manager. | **🔄 Keep folders in sync**<br>Compare directories and use supported synchronization workflows to manage changes with greater confidence. |
+| **🔐 Connect with confidence**<br>Use SFTP host-key verification or explicit FTPS with trusted TLS certificates for encrypted connections. | **☁️ Beyond traditional FTP**<br>Work with compatible WebDAV, S3 and configured cloud storage connections. |
+| **🎨 Designed for the desktop**<br>A distinctive dark interface, clear navigation, keyboard controls and flexible workspace settings. | **🛡️ Privacy comes first**<br>No mandatory Ghost FTP account or background telemetry requirement. OS-protected credential storage where supported. |
 
-## Ghost FTP in action
+## 🖥️ Meet your new workspace
 
-Explore the two-pane workspace, saved connections, transfer queue and preferences in genuine native Windows/Linux application captures from earlier versions.
-
-**Windows 0.99.71 native captures:** [Windows & Linux build QA — 20 November 2026](https://github.com/bren-wp/Ghost-FTP/actions/runs/44665767749) (artifact **GhostFTP-Windows-x64-Preview-QA**; files, sites, transfers, settings, About, properties and responsive compact/minimum windows). The embedded images below retain their documented earlier-version provenance; current QA capture bundles are linked rather than silently relabeled.
-
-**Published v0.99.93 Windows native QA package:** [GhostFTP-Windows-x64-v0.99.93-Native-QA.zip](https://github.com/bren-wp/Ghost-FTP/releases/download/v0.99.93/GhostFTP-Windows-x64-v0.99.93-Native-QA.zip). The archive accompanies that published release; the gallery below shows earlier builds with their original capture information.
-
-<a href="docs/assets/screenshots/ghostftp-native-files.png"><img src="docs/assets/screenshots/ghostftp-native-files.png" alt="Ghost FTP on Windows: actual local and remote file workspace" width="100%"></a>
+### Windows
 
 <table>
 <tr>
-<td width="50%" align="center"><a href="docs/assets/screenshots/ghostftp-native-new-connection.png"><img src="docs/assets/screenshots/ghostftp-native-new-connection.png" alt="Real Ghost FTP new connection screen"></a><b>Connect with confidence</b><br>Make the connection yours.</td>
-<td width="50%" align="center"><a href="docs/assets/screenshots/ghostftp-native-sites.png"><img src="docs/assets/screenshots/ghostftp-native-sites.png" alt="Real Ghost FTP saved sites screen"></a><b>Stay organized</b><br>All your favorite destinations.</td>
+<td width="50%" align="center"><img src="docs/assets/screenshots/ghostftp-native-new-connection.png" alt="Ghost FTP Windows new connection screen" width="100%"><br><strong>Connect your way</strong><br>Set up your server connection.</td>
+<td width="50%" align="center"><img src="docs/assets/screenshots/ghostftp-native-sites.png" alt="Ghost FTP Windows saved sites" width="100%"><br><strong>Everything in its place</strong><br>Organize your saved destinations.</td>
 </tr>
 <tr>
-<td align="center"><a href="docs/assets/screenshots/ghostftp-native-transfers.png"><img src="docs/assets/screenshots/ghostftp-native-transfers.png" alt="Real Ghost FTP transfer center"></a><b>Keep transfers in view</b><br>Progress without the guesswork.</td>
-<td align="center"><a href="docs/assets/screenshots/ghostftp-native-settings.png"><img src="docs/assets/screenshots/ghostftp-native-settings.png" alt="Real Ghost FTP preferences"></a><b>Make it yours</b><br>Controls where you need them.</td>
+<td align="center"><img src="docs/assets/screenshots/ghostftp-native-transfers.png" alt="Ghost FTP Windows transfer center" width="100%"><br><strong>Stay in control</strong><br>Follow your file transfers.</td>
+<td align="center"><img src="docs/assets/screenshots/ghostftp-native-settings.png" alt="Ghost FTP Windows application preferences" width="100%"><br><strong>Make it yours</strong><br>Personalize your workspace.</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/assets/screenshots/ghostftp-native-file-properties.png" alt="Ghost FTP Windows file properties dialog" width="100%"><br><strong>Know your files</strong><br>View important file details.</td>
+<td align="center"><img src="docs/assets/screenshots/ghostftp-native-about.png" alt="Ghost FTP Windows About screen" width="100%"><br><strong>Distinctively Ghost FTP</strong><br>One consistent desktop identity.</td>
 </tr>
 </table>
 
 <!-- BEGIN:real-linux-native-captures -->
 
-### Linux — the real desktop experience
+### Linux
 
-Browse files, organize sites, launch connections and manage transfers in Ghost FTP for Linux.
+The same familiar file management experience, on your Linux desktop.
+
+<img src="docs/assets/screenshots/native-linux/ghostftp-linux-files.png" alt="Ghost FTP Linux local and remote file manager" width="100%">
 
 <table>
 <tr>
-<td width="50%" align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-files.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-files.png" alt="Real Linux Ghost FTP Files workspace"></a><strong>Files</strong></td>
-<td width="50%" align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-sites.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-sites.png" alt="Real Linux Ghost FTP saved Sites workspace"></a><strong>Sites</strong></td>
+<td width="50%" align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-sites.png" alt="Ghost FTP Linux saved sites" width="100%"><br><strong>Site Manager</strong></td>
+<td width="50%" align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-new-connection.png" alt="Ghost FTP Linux new connection" width="100%"><br><strong>New connection</strong></td>
 </tr>
 <tr>
-<td align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-new-connection.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-new-connection.png" alt="Real Linux new connection form"></a><strong>New connection</strong></td>
-<td align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-transfers.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-transfers.png" alt="Real Linux transfer center"></a><strong>Transfer Center</strong></td>
+<td align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-transfers.png" alt="Ghost FTP Linux transfer center" width="100%"><br><strong>Transfer Center</strong></td>
+<td align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-sync.png" alt="Ghost FTP Linux folder synchronization" width="100%"><br><strong>Synchronization</strong></td>
 </tr>
 <tr>
-<td align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-sync.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-sync.png" alt="Real Linux synchronize folders workspace"></a><strong>Sync</strong></td>
-<td align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-settings.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-settings.png" alt="Real Linux settings workspace"></a><strong>Settings</strong></td>
-</tr>
-<tr>
-<td align="center"><a href="docs/assets/screenshots/native-linux/ghostftp-linux-about.png"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-about.png" alt="Real Linux Ghost FTP About workspace"></a><strong>Help & About</strong></td>
+<td align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-settings.png" alt="Ghost FTP Linux settings" width="100%"><br><strong>Preferences</strong></td>
+<td align="center"><img src="docs/assets/screenshots/native-linux/ghostftp-linux-about.png" alt="Ghost FTP Linux About screen" width="100%"><br><strong>Help &amp; About</strong></td>
 </tr>
 </table>
 
-<p><sub>Verified <strong>real Linux Tauri/WebKit UI</strong> from <a href="https://github.com/bren-wp/Ghost-FTP/actions/runs/41524829466">GitHub Actions native build 41524829466</a>, source SHA <code>01d816df5bdd3c76a8fa9c062371777cd345aa28</code>. These are historical native screenshots, not simulated screens or the latest version.</sub></p>
+<!-- Screenshot provenance: real Linux Tauri/WebKit UI; https://github.com/bren-wp/Ghost-FTP/actions/runs/46508521684; source SHA <code>589cb6e49bf39dd6c97a957663612b15844ad13f</code>. -->
 
 <!-- END:real-linux-native-captures -->
 
-<sub>Original capture information: [Windows image provenance](docs/assets/screenshots/README-NATIVE-CAPTURE.json) · [Linux native capture workflow](https://github.com/bren-wp/Ghost-FTP/actions/runs/41524829466). Historical screenshots are not presented as captures of the current release.</sub>
+<p align="center"><sub>Authentic Windows and Linux application screenshots from Ghost FTP 0.99.94.</sub></p>
 
-## Choose your platform
+<!-- Windows capture provenance: docs/assets/screenshots/README-NATIVE-CAPTURE.json; native Windows 0.99.94, run 46508521684. -->
 
-| Platform | Download | Ideal for |
-| --- | --- | --- |
-| **🪟 Windows x64** | **Portable .exe** | Launch without a guided installation |
-| **🪟 Windows x64** | **Setup .exe** | Standard desktop installation |
-| **🪟 Windows x64** | **Setup .msi** | MSI-based or managed deployments |
-| **🐧 Linux x86_64** | **AppImage** | Portable use on compatible Linux desktops |
-| **🐧 Linux x86_64** | **.deb** | Debian and Ubuntu families |
-| **🐧 Linux x86_64** | **.rpm** | Compatible Fedora, openSUSE and RHEL families |
-| **🐧 Linux x86_64** | **Executable / .tar.gz** | Manual portable installation |
+## 🌐 One workspace. Multiple destinations.
 
-**[Get Ghost FTP for Windows or Linux](https://github.com/bren-wp/Ghost-FTP/releases)**
+| Connection | Made for |
+| --- | --- |
+| **FTP** | Traditional remote file management |
+| **FTPS** | FTP connections protected by TLS |
+| **SFTP** | Encrypted file transfers over SSH |
+| **WebDAV** | Compatible remote document and file services |
+| **S3 & cloud adapters** | Supported object storage and configured cloud providers |
 
-Each published version includes its own SHA-256 checksums. Pick the package for your operating system and verify the matching hash before installation. Platform compatibility and signing are documented in the [installation guide](docs/guides/INSTALLATION.md). Hashes show file integrity against the manifest; they do not establish publisher identity.
+Connection options and available operations depend on the protocol, server and provider. Use FTPS or SFTP instead of unencrypted FTP for sensitive files.
 
-## From first connection to finished transfer
+## 🚀 From connection to completion
 
-1. **Connect** to a server with FTP, explicit FTPS or SFTP, or select a supported cloud adapter.
-2. **Explore** local and remote folders in one workspace.
-3. **Transfer** files while tracking queue progress and reviewing outcomes.
-4. **Return anytime** with saved profiles and preferences.
+**1. Connect** — Choose your destination and connection settings.
 
-**For developers**, Ghost FTP keeps deployment and server-side file work close at hand. **For site owners**, it offers a clear view of what is on the computer and what is remote. **For administrators**, host identity checks and controlled file operations support more deliberate workflows.
+**2. Explore** — Browse local and remote files in a single workspace.
 
-## A clearer workspace in Ghost FTP
+**3. Transfer** — Move files and follow progress in the Transfer Center.
 
-The **Sites** workspace makes better use of the desktop window, with a simpler first-connection experience and a responsive layout for saved connections. Browse, transfer and manage remote files from the same familiar workspace.
+**4. Return** — Keep your favorite destinations and workspace preferences ready for the next session.
 
-For the latest *published* packages, select [Releases](https://github.com/bren-wp/Ghost-FTP/releases). The published v0.99.93 Stable and full technical history are documented in the [changelog](CHANGELOG.md). Features vary by protocol and server.
+## 💼 Built for people who work with files
 
-## Your trust matters
+| | |
+| --- | --- |
+| **👨‍💻 Developers**<br>Manage project files and remote deployments without leaving your file workspace. | **🌍 Website owners**<br>Organize website files, media and remote folders with a clearer view of your content. |
+| **🖧 System administrators**<br>Keep multiple server destinations organized and manage routine file operations. | **🎨 Digital professionals**<br>Move project assets between local storage and supported remote destinations. |
 
-FTP transmits data without encryption; use FTPS or SFTP for sensitive operations. SFTP host keys and FTPS certificates should be verified against a trusted source. Credentials are handled by OS-protected storage where available. Some cloud connections require OAuth consent or provider-specific credentials and may need separate setup.
+## 🔒 Your connections. Your control.
 
-[Features](docs/product/FEATURES.md) · [Security](SECURITY.md) · [Privacy](docs/legal/PRIVACY.md) · [Release notes](CHANGELOG.md) · [Support](https://ghostftp.com/hr/support)
-
-<sub>The images above are authentic, documented native captures from earlier builds; consult GitHub Releases for current downloads and native QA evidence. A Stable release requires separate signing, installed-upgrade and native-platform verification.</sub>
+Ghost FTP puts you in charge of where your files go. Connect directly to your chosen destinations, verify server identities and manage access with supported operating-system credential protection. No mandatory Ghost FTP registration.
 
 ---
 
 <div align="center">
 
-**Ghost FTP — More Than Transfer. Total Control.**
+<img src="assets/branding/ghostftp-app-icon.svg" alt="Original Ghost FTP application icon" width="72">
 
-Made by **BRENDIGO** · [brendigo.com](https://brendigo.com)
+### Ghost FTP
+
+**More Than Transfer. Total Control.**
+
+Made by **BRENDIGO**
+
+<sub>Published version: 0.99.94 · Current development version: 0.99.95</sub>
 
 </div>
+
+<!-- Canonical publication record: https://github.com/bren-wp/Ghost-FTP/releases -->
