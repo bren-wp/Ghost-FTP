@@ -696,7 +696,12 @@ fn append_merkle_receipt(scope: &str, head: &RecoveryHead) -> Result<String> {
         let start = count - parent_width;
         let left = read_merkle_node(scope, start, width)?;
         let right = read_merkle_node(scope, start + width, width)?;
-        write_merkle_node(scope, start, parent_width, &merkle_pair(scope, &left, &right))?;
+        write_merkle_node(
+            scope,
+            start,
+            parent_width,
+            &merkle_pair(scope, &left, &right),
+        )?;
         width = parent_width;
     }
     merkle_range_root(scope, 0, count)
@@ -723,17 +728,13 @@ fn merkle_inclusion_root(
         Ok(merkle_pair(scope, &left, &right))
     } else {
         let left = read_merkle_node(scope, start, split)?;
-        let right = merkle_inclusion_root(scope, start + split, width - split, index - split, leaf)?;
+        let right =
+            merkle_inclusion_root(scope, start + split, width - split, index - split, leaf)?;
         Ok(merkle_pair(scope, &left, &right))
     }
 }
 
-fn verify_merkle_inclusion(
-    scope: &str,
-    count: u64,
-    root: &str,
-    head: &RecoveryHead,
-) -> Result<()> {
+fn verify_merkle_inclusion(scope: &str, count: u64, root: &str, head: &RecoveryHead) -> Result<()> {
     validate_receipt_shape(head)?;
     anyhow::ensure!(
         head.counter > 0 && head.counter <= count && valid_merkle_digest(root),
@@ -745,12 +746,66 @@ fn verify_merkle_inclusion(
     Ok(())
 }
 
+// Reconstruct both prefix roots from shared subtrees. Using the same
+// subtree digest for both roots is essential: two unrelated inclusion
+// checks would not establish append-only consistency.
+fn merkle_consistency_roots(
+    scope: &str,
+    start: u64,
+    old_count: u64,
+    new_count: u64,
+) -> Result<(String, String)> {
+    anyhow::ensure!(
+        old_count > 0 && old_count <= new_count,
+        "invalid Merkle consistency range"
+    );
+    if old_count == new_count {
+        let root = merkle_range_root(scope, start, new_count)?;
+        return Ok((root.clone(), root));
+    }
+    let split = merkle_split(new_count);
+    if old_count <= split {
+        let (old, left) = merkle_consistency_roots(scope, start, old_count, split)?;
+        let right = merkle_range_root(scope, start + split, new_count - split)?;
+        Ok((old, merkle_pair(scope, &left, &right)))
+    } else {
+        let left = read_merkle_node(scope, start, split)?;
+        let (old, new) =
+            merkle_consistency_roots(scope, start + split, old_count - split, new_count - split)?;
+        Ok((
+            merkle_pair(scope, &left, &old),
+            merkle_pair(scope, &left, &new),
+        ))
+    }
+}
+
+fn verify_merkle_consistency(
+    scope: &str,
+    old_count: u64,
+    old_root: &str,
+    new_count: u64,
+    new_root: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        valid_merkle_digest(old_root) && valid_merkle_digest(new_root),
+        "invalid Merkle consistency digest"
+    );
+    let (observed_old, observed_new) =
+        merkle_consistency_roots(scope, 0, old_count, new_count)?;
+    anyhow::ensure!(
+        observed_old == old_root && observed_new == new_root,
+        "recovery Merkle consistency mismatch"
+    );
+    Ok(())
+}
+
 // Only legacy publications without a root use this migration path. The full
 // receipt chain must already have been verified against the trusted head.
 fn rebuild_merkle_index(scope: &str, count: u64) -> Result<String> {
     let mut root = String::new();
     for counter in 1..=count {
-        let head = read_history_receipt(scope, counter)?.context("missing Merkle migration receipt")?;
+        let head =
+            read_history_receipt(scope, counter)?.context("missing Merkle migration receipt")?;
         root = append_merkle_receipt(scope, &head)?;
     }
     anyhow::ensure!(!root.is_empty(), "empty Merkle migration");
@@ -1187,6 +1242,21 @@ fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<Re
         publish_checkpoint(scope, &pending)?;
         let root = append_merkle_receipt(scope, &pending)?;
         verify_merkle_inclusion(scope, pending.counter, &root, &pending)?;
+        if let Some(previous) = &publication.committed {
+            if previous.counter > 0 {
+                let old_root = publication
+                    .merkle_root
+                    .as_deref()
+                    .context("missing committed Merkle root")?;
+                verify_merkle_consistency(
+                    scope,
+                    previous.counter,
+                    old_root,
+                    pending.counter,
+                    &root,
+                )?;
+            }
+        }
         publication.merkle_root = Some(root);
         publication.committed = Some(pending);
         publication.pending = None;
@@ -2098,12 +2168,35 @@ mod tests {
             };
             assert!(verify_merkle_inclusion(scope, head.counter, &root, &altered).is_err());
         }
-        let account = merkle_account(scope, 0, 256);
-        let original = read_merkle_node(scope, 0, 256).unwrap();
+        // For leaf 513 the proof reads the complete 512-leaf left subtree.
+        // Mutating a descendant of that subtree is not the same test.
+        let account = merkle_account(scope, 0, 512);
+        let original = read_merkle_node(scope, 0, 512).unwrap();
         crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &"c".repeat(64)).unwrap();
         assert!(verify_merkle_inclusion(scope, head.counter, &root, &head).is_err());
         crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &original).unwrap();
         assert_eq!(rebuild_merkle_index(scope, head.counter).unwrap(), root);
+        for count in [1, 2, 3, 255, 256, 257, 511, 512, 513] {
+            let old = merkle_range_root(scope, 0, count).unwrap();
+            verify_merkle_consistency(scope, count, &old, head.counter, &root).unwrap();
+            assert!(
+                verify_merkle_consistency(scope, count, &"b".repeat(64), head.counter, &root)
+                    .is_err()
+            );
+            assert!(
+                verify_merkle_consistency(scope, count, &old, head.counter, &"c".repeat(64))
+                    .is_err()
+            );
+        }
+        assert!(verify_merkle_consistency(scope, 0, &root, head.counter, &root).is_err());
+        assert!(verify_merkle_consistency(scope, 514, &root, head.counter, &root).is_err());
+        let old = merkle_range_root(scope, 0, 257).unwrap();
+        let account = merkle_account(scope, 0, 256);
+        let original = read_merkle_node(scope, 0, 256).unwrap();
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &"d".repeat(64)).unwrap();
+        assert!(verify_merkle_consistency(scope, 257, &old, head.counter, &root).is_err());
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &original).unwrap();
+        verify_merkle_consistency(scope, 257, &old, head.counter, &root).unwrap();
         let beyond_old_limit = RecoveryHead {
             counter: 4097,
             ..head.clone()
