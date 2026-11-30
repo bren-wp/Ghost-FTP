@@ -1,5 +1,5 @@
 > **Active development source:** Ghost FTP 0.99.95 Stable (Windows/Linux). Publication is determined by GitHub Releases.
-> **Previous canonical release:** v0.99.93 (published 30 November 2026).
+> **Previous canonical release:** v0.99.94 (published 30 November 2026).
 
 # Ghost FTP 0.99.95 — desktop production-readiness assessment
 
