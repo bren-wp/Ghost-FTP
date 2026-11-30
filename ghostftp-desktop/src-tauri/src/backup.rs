@@ -604,6 +604,8 @@ struct RecoveryHead {
 struct RecoveryPublication {
     committed: Option<RecoveryHead>,
     pending: Option<RecoveryHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merkle_root: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -615,6 +617,145 @@ enum StoredRecoveryPublication {
 
 const UPDATE_HISTORY_SERVICE: &str = "com.ghostftp.update-recovery-history.v1";
 const RECOVERY_CHECKPOINT_INTERVAL: u64 = 256;
+
+// Complete aligned binary subtrees are immutable vault entries. A prefix root
+// is the canonical binary tree over counters 1..=count; its root lives in the
+// same trusted publication as the committed head. Receipt hashes are leaves.
+fn merkle_account(scope: &str, start: u64, width: u64) -> String {
+    format!("{scope}:merkle:{start}:{width}")
+}
+
+fn merkle_pair(scope: &str, left: &str, right: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:merkle-node:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(left.as_bytes());
+    digest.update(right.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn valid_merkle_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_merkle_node(scope: &str, start: u64, width: u64) -> Result<String> {
+    let account = merkle_account(scope, start, width);
+    let value = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+        .context("missing recovery Merkle node")?;
+    anyhow::ensure!(valid_merkle_digest(&value), "invalid recovery Merkle node");
+    Ok(value)
+}
+
+fn write_merkle_node(scope: &str, start: u64, width: u64, value: &str) -> Result<()> {
+    anyhow::ensure!(valid_merkle_digest(value), "invalid recovery Merkle digest");
+    let account = merkle_account(scope, start, width);
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(existing == value, "recovery Merkle node conflict");
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, value)?,
+    }
+    anyhow::ensure!(
+        read_merkle_node(scope, start, width)? == value,
+        "recovery Merkle node readback failed"
+    );
+    Ok(())
+}
+
+// Greatest power of two strictly smaller than width (width >= 2).
+fn merkle_split(width: u64) -> u64 {
+    1u64 << (63 - (width - 1).leading_zeros())
+}
+
+fn merkle_range_root(scope: &str, start: u64, width: u64) -> Result<String> {
+    anyhow::ensure!(width > 0, "empty Merkle range");
+    if width.is_power_of_two() {
+        return read_merkle_node(scope, start, width);
+    }
+    let split = merkle_split(width);
+    let left = read_merkle_node(scope, start, split)?;
+    let right = merkle_range_root(scope, start + split, width - split)?;
+    Ok(merkle_pair(scope, &left, &right))
+}
+
+fn append_merkle_receipt(scope: &str, head: &RecoveryHead) -> Result<String> {
+    let count = head.counter;
+    anyhow::ensure!(count > 0, "invalid Merkle leaf counter");
+    write_merkle_node(scope, count - 1, 1, &receipt_digest(scope, head)?)?;
+    let mut width = 1u64;
+    while let Some(parent_width) = width.checked_mul(2) {
+        if !count.is_multiple_of(parent_width) {
+            break;
+        }
+        let start = count - parent_width;
+        let left = read_merkle_node(scope, start, width)?;
+        let right = read_merkle_node(scope, start + width, width)?;
+        write_merkle_node(scope, start, parent_width, &merkle_pair(scope, &left, &right))?;
+        width = parent_width;
+    }
+    merkle_range_root(scope, 0, count)
+}
+
+// Recompute a proof path from the actual receipt, never its stored leaf hash.
+// Each sibling is a complete subtree or a canonical suffix of complete trees.
+// The path and total reads are logarithmic; recursion is bounded by u64 bits.
+fn merkle_inclusion_root(
+    scope: &str,
+    start: u64,
+    width: u64,
+    index: u64,
+    leaf: &str,
+) -> Result<String> {
+    anyhow::ensure!(width > 0 && index < width, "invalid Merkle proof index");
+    if width == 1 {
+        return Ok(leaf.to_owned());
+    }
+    let split = merkle_split(width);
+    if index < split {
+        let left = merkle_inclusion_root(scope, start, split, index, leaf)?;
+        let right = merkle_range_root(scope, start + split, width - split)?;
+        Ok(merkle_pair(scope, &left, &right))
+    } else {
+        let left = read_merkle_node(scope, start, split)?;
+        let right = merkle_inclusion_root(scope, start + split, width - split, index - split, leaf)?;
+        Ok(merkle_pair(scope, &left, &right))
+    }
+}
+
+fn verify_merkle_inclusion(
+    scope: &str,
+    count: u64,
+    root: &str,
+    head: &RecoveryHead,
+) -> Result<()> {
+    validate_receipt_shape(head)?;
+    anyhow::ensure!(
+        head.counter > 0 && head.counter <= count && valid_merkle_digest(root),
+        "invalid recovery Merkle inclusion parameters"
+    );
+    let leaf = receipt_digest(scope, head)?;
+    let observed = merkle_inclusion_root(scope, 0, count, head.counter - 1, &leaf)?;
+    anyhow::ensure!(observed == root, "recovery Merkle inclusion mismatch");
+    Ok(())
+}
+
+// Only legacy publications without a root use this migration path. The full
+// receipt chain must already have been verified against the trusted head.
+fn rebuild_merkle_index(scope: &str, count: u64) -> Result<String> {
+    let mut root = String::new();
+    for counter in 1..=count {
+        let head = read_history_receipt(scope, counter)?.context("missing Merkle migration receipt")?;
+        root = append_merkle_receipt(scope, &head)?;
+    }
+    anyhow::ensure!(!root.is_empty(), "empty Merkle migration");
+    Ok(root)
+}
 
 fn receipt_digest(scope: &str, head: &RecoveryHead) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -703,7 +844,7 @@ fn read_checkpoint(scope: &str, counter: u64) -> Result<RecoveryCheckpoint> {
     let checkpoint: RecoveryCheckpoint = serde_json::from_str(&encoded)?;
     anyhow::ensure!(
         counter > 0
-            && counter % RECOVERY_CHECKPOINT_INTERVAL == 0
+            && counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL)
             && checkpoint.counter == counter,
         "invalid recovery checkpoint counter"
     );
@@ -715,7 +856,7 @@ fn read_checkpoint(scope: &str, counter: u64) -> Result<RecoveryCheckpoint> {
 }
 
 fn publish_checkpoint(scope: &str, head: &RecoveryHead) -> Result<()> {
-    if head.counter == 0 || head.counter % RECOVERY_CHECKPOINT_INTERVAL != 0 {
+    if head.counter == 0 || !head.counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL) {
         return Ok(());
     }
     let previous_checkpoint_digest = if head.counter == RECOVERY_CHECKPOINT_INTERVAL {
@@ -781,7 +922,7 @@ fn verify_recovery_chain(scope: &str, head: &RecoveryHead) -> Result<()> {
     let mut current = head.clone();
     let mut checkpoint = None;
     loop {
-        if current.counter % RECOVERY_CHECKPOINT_INTERVAL == 0 {
+        if current.counter.is_multiple_of(RECOVERY_CHECKPOINT_INTERVAL) {
             checkpoint = Some(verify_checkpoint(scope, &current, checkpoint.as_ref())?);
         }
         if current.counter == 1 {
@@ -940,6 +1081,7 @@ fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublicat
                 StoredRecoveryPublication::Legacy(head) => RecoveryPublication {
                     committed: Some(head),
                     pending: None,
+                    merkle_root: None,
                 },
             };
             for head in publication
@@ -951,6 +1093,15 @@ fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublicat
             }
             if let Some(head) = &publication.committed {
                 verify_recovery_chain(scope, head)?;
+                if let Some(root) = &publication.merkle_root {
+                    anyhow::ensure!(
+                        merkle_range_root(scope, 0, head.counter)? == *root,
+                        "recovery Merkle root mismatch"
+                    );
+                    verify_merkle_inclusion(scope, head.counter, root, head)?;
+                }
+            } else {
+                anyhow::ensure!(publication.merkle_root.is_none(), "orphan Merkle root");
             }
             if let Some(pending) = &publication.pending {
                 anyhow::ensure!(
@@ -1010,6 +1161,13 @@ fn store_recovery_publication(scope: &str, publication: &RecoveryPublication) ->
 // publication. Never install, restore user data or accept an unrelated journal.
 fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<RecoveryPublication> {
     let mut publication = load_recovery_publication(dir, scope)?;
+    if let Some(head) = &publication.committed
+        && head.counter > 0
+        && publication.merkle_root.is_none()
+    {
+        publication.merkle_root = Some(rebuild_merkle_index(scope, head.counter)?);
+        store_recovery_publication(scope, &publication)?;
+    }
     if let Some(pending) = publication.pending.clone() {
         if ensure_head_matches_journal(Some(&pending), db).is_err() {
             ensure_head_matches_journal(publication.committed.as_ref(), db)?;
@@ -1026,6 +1184,9 @@ fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<Re
         ensure_head_matches_journal(Some(&pending), db)?;
         publish_history_receipt(scope, &pending)?;
         publish_checkpoint(scope, &pending)?;
+        let root = append_merkle_receipt(scope, &pending)?;
+        verify_merkle_inclusion(scope, pending.counter, &root, &pending)?;
+        publication.merkle_root = Some(root);
         publication.committed = Some(pending);
         publication.pending = None;
         store_recovery_publication(scope, &publication)?;
@@ -1827,6 +1988,7 @@ mod tests {
         let pending = RecoveryPublication {
             committed: None,
             pending: Some(head.clone()),
+            merkle_root: None,
         };
         store_recovery_publication(&scope, &pending).unwrap();
         // An unrelated journal is not automatically overwritten.
@@ -1850,6 +2012,7 @@ mod tests {
         let pending = RecoveryPublication {
             committed: Some(head.clone()),
             pending: Some(second_head.clone()),
+            merkle_root: committed.merkle_root.clone(),
         };
         store_recovery_publication(&scope, &pending).unwrap();
         // Simulate a crash after the journal checkpoint but before commit.
@@ -1861,6 +2024,7 @@ mod tests {
         let stale = RecoveryPublication {
             committed: Some(head.clone()),
             pending: None,
+            merkle_root: Some(merkle_range_root(&scope, 0, 1).unwrap()),
         };
         store_recovery_publication(&scope, &stale).unwrap();
         assert!(load_recovery_publication(&dir, &scope).is_err());
@@ -1900,7 +2064,8 @@ mod tests {
 
     #[test]
     fn recovery_segment_checkpoints_preserve_and_verify_history() {
-        let dir = std::env::temp_dir().join(format!("ghostftp-checkpoints-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ghostftp-checkpoints-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(dir.clone(), None);
         let scope = "checkpoint-test-scope";
         let mut previous = None;
@@ -1917,10 +2082,27 @@ mod tests {
             };
             publish_history_receipt(scope, &head).unwrap();
             publish_checkpoint(scope, &head).unwrap();
+            append_merkle_receipt(scope, &head).unwrap();
             previous = Some(head);
         }
         let head = previous.unwrap();
         verify_recovery_chain(scope, &head).unwrap();
+        let root = merkle_range_root(scope, 0, head.counter).unwrap();
+        for counter in [1, 255, 256, 257, 512, 513] {
+            let receipt = read_history_receipt(scope, counter).unwrap().unwrap();
+            verify_merkle_inclusion(scope, head.counter, &root, &receipt).unwrap();
+            let altered = RecoveryHead {
+                sha256: "b".repeat(64),
+                ..receipt
+            };
+            assert!(verify_merkle_inclusion(scope, head.counter, &root, &altered).is_err());
+        }
+        let account = merkle_account(scope, 0, 256);
+        let original = read_merkle_node(scope, 0, 256).unwrap();
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &"c".repeat(64)).unwrap();
+        assert!(verify_merkle_inclusion(scope, head.counter, &root, &head).is_err());
+        crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &original).unwrap();
+        assert_eq!(rebuild_merkle_index(scope, head.counter).unwrap(), root);
         let beyond_old_limit = RecoveryHead {
             counter: 4097,
             ..head.clone()
