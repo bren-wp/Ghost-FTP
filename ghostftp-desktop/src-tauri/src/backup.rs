@@ -667,7 +667,10 @@ fn load_recovery_head(dir: &Path, scope: &str) -> Result<Option<RecoveryHead>> {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 anyhow::ensure!(
-                    !entry.file_name().to_string_lossy().starts_with("pre-update-"),
+                    !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("pre-update-"),
                     "recovery anchor missing; preserve existing generations for review"
                 );
             }
@@ -676,18 +679,25 @@ fn load_recovery_head(dir: &Path, scope: &str) -> Result<Option<RecoveryHead>> {
     }
 }
 
-pub(crate) fn check_update_catalog(
-    dir: &Path,
-    db: &Db,
-    generation: Option<&str>,
-) -> Result<()> {
-    let _lock = db.recovery_lock()?;
-    let head = load_recovery_head(dir, &db.recovery_scope()?)?;
-    match (head, generation) {
+fn ensure_head_matches_journal(head: Option<&RecoveryHead>, db: &Db) -> Result<()> {
+    let identity = crate::manual_update::recovery_identity(db)?;
+    match (head, identity) {
         (None, None) => Ok(()),
-        (Some(head), Some(expected)) if head.manifest.generation.to_string() == expected => Ok(()),
+        (Some(head), Some((generation, source, target)))
+            if head.manifest.generation.to_string() == generation
+                && head.manifest.source == source
+                && head.manifest.target == target =>
+        {
+            Ok(())
+        }
         _ => anyhow::bail!("update journal disagrees with persistent recovery head"),
     }
+}
+
+pub(crate) fn check_update_catalog(dir: &Path, db: &Db) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    let head = load_recovery_head(dir, &db.recovery_scope()?)?;
+    ensure_head_matches_journal(head.as_ref(), db)
 }
 
 /// Create a new, independently decryptable recovery generation. The caller
@@ -701,7 +711,8 @@ pub(crate) fn prepare_update_backup(
 ) -> Result<uuid::Uuid> {
     let _lock = db.recovery_lock()?;
     let scope = db.recovery_scope()?;
-    load_recovery_head(dir, &scope)?;
+    let previous = load_recovery_head(dir, &scope)?;
+    ensure_head_matches_journal(previous.as_ref(), db)?;
     let generation =
         prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
     let head = RecoveryHead {
@@ -1434,6 +1445,11 @@ mod tests {
         };
         let encoded = serde_json::to_string(&head).unwrap();
         assert_eq!(validate_recovery_head(&dir, &encoded).unwrap(), head);
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_err());
+        crate::manual_update::record_attempt(&db, source, target, first).unwrap();
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_ok());
+        crate::manual_update::record_attempt(&db, source, "0.99.94", first).unwrap();
+        assert!(ensure_head_matches_journal(Some(&head), &db).is_err());
         // Substitution with a different valid ciphertext must fail before restore.
         let second_path = second_root.join("recovery.ghostftpbak");
         std::fs::copy(&second_path, &first_path).unwrap();

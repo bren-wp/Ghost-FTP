@@ -129,6 +129,20 @@ pub(crate) fn record_attempt(
         .map_err(|_| "Cannot persist or checkpoint update recovery state".into())
 }
 
+/// Independently anchored heads must match all three journal identity fields.
+pub(crate) fn recovery_identity(
+    db: &crate::db::Db,
+) -> anyhow::Result<Option<(String, String, String)>> {
+    let Some(value) = db.bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)? else {
+        return Ok(None);
+    };
+    let attempt: UpdateAttempt = serde_json::from_str(&value)?;
+    update_attempt(&attempt.source, &attempt.target).map_err(anyhow::Error::msg)?;
+    Ok(attempt
+        .backup_generation
+        .map(|generation| (generation, attempt.source, attempt.target)))
+}
+
 fn recovery_notice(db: &crate::db::Db, current: &str) -> Result<Option<String>, String> {
     let Some(value) = db
         .bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)
@@ -173,24 +187,8 @@ pub async fn update_recovery_notice(
         .map_err(|_| "Cannot access recovery state".to_string())?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        let raw = db
-            .bounded_update_record(UPDATE_ATTEMPT_KEY, MAX_RESPONSE)
-            .map_err(|_| "Cannot read update recovery status")?;
-        // Legacy journal records contain no generation. Never infer that a
-        // missing journal means the independently anchored recovery is absent.
-        let attempt = raw
-            .as_deref()
-            .map(serde_json::from_str::<UpdateAttempt>)
-            .transpose()
-            .map_err(|_| "Invalid update recovery record")?;
-        crate::backup::check_update_catalog(
-            &dir,
-            &db,
-            attempt
-                .as_ref()
-                .and_then(|record| record.backup_generation.as_deref()),
-        )
-        .map_err(|_| "Recovery trust anchor requires review")?;
+        crate::backup::check_update_catalog(&dir, &db)
+            .map_err(|_| "Recovery trust anchor requires review")?;
         recovery_notice(&db, env!("CARGO_PKG_VERSION"))
     })
     .await
