@@ -34,3 +34,30 @@ python3 signed_receipt.py verify receipt.json --public-key witness-public.der --
 The expected scope, count and root must come from the independently evaluated local state, not the receipt. Consume the challenge after verification and never reuse it. This CLI validates a supplied pin and challenge, but does not store them or enforce one-use semantics itself. The signed payload is the domain bytes `ghostftp:recovery-witness:status-receipt:v1\0` followed by ASCII scope, canonical decimal unsigned count, root, challenge and SHA-256 of canonical 44-byte DER SubjectPublicKeyInfo, separated by NUL bytes. Ed25519 signature is 64 bytes encoded as lowercase hex. This is a signed snapshot, not an authenticated advancement request or proof of the current witness state after the snapshot was read.
 
 Keep the private key under independently managed access controls. The tool does not implement a key vault, automated enrollment, key rotation/revocation, persistent pinning, network service or native installer enforcement. The existing operator-approved advance flow and database schema are unchanged. Do not treat successful verification alone as permission to install an update.
+
+## Persistent offline verifier (candidate)
+
+Use a separate verifier database in a verifier-controlled, restricted directory.
+Provision explicitly using independently authenticated scope and fingerprint;
+this refuses replacement of an existing database. It is not an OS vault.
+
+```sh
+python3 persistent_verifier.py --db verifier.db provision --scope SCOPE --pin PIN
+python3 persistent_verifier.py --db verifier.db begin --count COUNT --root ROOT --ttl 300
+# Submit the returned challenge through the existing offline signed receipt flow.
+python3 persistent_verifier.py --db verifier.db consume --count COUNT --root ROOT receipt.json --public-key witness-public.der
+```
+
+The operator must independently re-evaluate the local count and root before
+consumption. A single pending 256-bit challenge is stored across restarts,
+bound to the enrolled scope, fingerprint and expected anchor. SQLite
+serializes consumption, commits before success is reported, and clears an
+observed expired challenge. A persisted clock high-water mark detects
+backward clock movement relative to successful state transitions. An expired
+pending challenge may be replaced; an unexpired one may not. The standalone
+stateless receipt CLI remains available for diagnostics only.
+
+This is an offline operator tool, not mutual authentication, native installer
+admission, protected pinning, or an end-to-end anti-rollback guarantee.
+Protect the database against modification and coordinated rollback. No key
+rotation or revocation is provided; do not silently recreate missing state.
