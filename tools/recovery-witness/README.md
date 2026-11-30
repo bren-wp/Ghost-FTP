@@ -61,3 +61,7 @@ This is an offline operator tool, not mutual authentication, native installer
 admission, protected pinning, or an end-to-end anti-rollback guarantee.
 Protect the database against modification and coordinated rollback. No key
 rotation or revocation is provided; do not silently recreate missing state.
+
+## Native receipt verification primitive
+
+The Rust desktop library exposes `witness_receipt::verify_status_receipt` using the existing locked ring Ed25519 implementation. It validates the same v1 domain, DER fingerprint and unsigned counter as the offline Python tool. The Rust regression suite includes a public RFC 8032 test-key vector signed using OpenSSL 3.5.5, malformed inputs and tampering. It is not yet wired to installer admission or persistent OS trust storage; callers must supply independently authenticated expectations and consume the challenge separately.
