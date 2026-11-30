@@ -35,6 +35,7 @@ mod terminal;
 mod transfer;
 mod virtualfs;
 mod windows_process;
+pub mod witness_receipt;
 
 pub struct AppState {
     pub sessions: Arc<session::SessionManager>,

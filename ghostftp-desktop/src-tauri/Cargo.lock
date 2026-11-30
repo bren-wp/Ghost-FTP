@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp"
-version = "0.99.93"
+version = "0.99.94"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2343,6 +2343,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "russh",
  "russh-sftp",
@@ -2374,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp-agent-proto"
-version = "0.99.93"
+version = "0.99.94"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2391,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp-agentd"
-version = "0.99.93"
+version = "0.99.94"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
