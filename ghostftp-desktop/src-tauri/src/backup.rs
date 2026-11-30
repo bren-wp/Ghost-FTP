@@ -614,7 +614,7 @@ enum StoredRecoveryPublication {
 }
 
 const UPDATE_HISTORY_SERVICE: &str = "com.ghostftp.update-recovery-history.v1";
-const MAX_RECOVERY_RECEIPTS: u64 = 4096;
+const RECOVERY_CHECKPOINT_INTERVAL: u64 = 256;
 
 fn receipt_digest(scope: &str, head: &RecoveryHead) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -627,10 +627,7 @@ fn receipt_digest(scope: &str, head: &RecoveryHead) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn previous_receipt_digest(
-    scope: &str,
-    previous: Option<&RecoveryHead>,
-) -> Result<Option<String>> {
+fn previous_receipt_digest(scope: &str, previous: Option<&RecoveryHead>) -> Result<Option<String>> {
     // A legacy counter-zero head predates the receipt ledger.
     previous
         .filter(|head| head.counter != 0)
@@ -647,10 +644,6 @@ fn validate_receipt_shape(head: &RecoveryHead) -> Result<()> {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     };
     anyhow::ensure!(is_digest(&head.sha256), "invalid recovery archive digest");
-    anyhow::ensure!(
-        head.counter <= MAX_RECOVERY_RECEIPTS,
-        "recovery ledger verification limit reached"
-    );
     match (head.counter, head.previous_digest.as_deref()) {
         (0 | 1, None) => Ok(()),
         (2.., Some(digest)) if is_digest(digest) => Ok(()),
@@ -660,8 +653,7 @@ fn validate_receipt_shape(head: &RecoveryHead) -> Result<()> {
 
 fn read_history_receipt(scope: &str, counter: u64) -> Result<Option<RecoveryHead>> {
     let account = history_account(scope, counter);
-    let Some(encoded) =
-        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+    let Some(encoded) = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
     else {
         return Ok(None);
     };
@@ -676,6 +668,108 @@ fn read_history_receipt(scope: &str, counter: u64) -> Result<Option<RecoveryHead
     Ok(Some(head))
 }
 
+// Checkpoints are immutable-by-policy vault records for complete segments.
+// The receipt chain commits to every preceding receipt; the checkpoint chain
+// additionally commits to every preceding complete segment. The full audit
+// still reads every receipt, so missing historical evidence cannot be skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryCheckpoint {
+    counter: u64,
+    receipt_digest: String,
+    previous_checkpoint_digest: Option<String>,
+}
+
+fn checkpoint_account(scope: &str, counter: u64) -> String {
+    format!("{scope}:checkpoint:{counter}")
+}
+
+fn checkpoint_digest(scope: &str, checkpoint: &RecoveryCheckpoint) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:checkpoint:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(checkpoint)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn read_checkpoint(scope: &str, counter: u64) -> Result<RecoveryCheckpoint> {
+    let account = checkpoint_account(scope, counter);
+    let encoded = crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+        .context("missing recovery segment checkpoint")?;
+    anyhow::ensure!(encoded.len() <= 1024, "oversized recovery checkpoint");
+    let checkpoint: RecoveryCheckpoint = serde_json::from_str(&encoded)?;
+    anyhow::ensure!(
+        counter > 0
+            && counter % RECOVERY_CHECKPOINT_INTERVAL == 0
+            && checkpoint.counter == counter,
+        "invalid recovery checkpoint counter"
+    );
+    anyhow::ensure!(
+        serde_json::to_string(&checkpoint)? == encoded,
+        "noncanonical recovery checkpoint"
+    );
+    Ok(checkpoint)
+}
+
+fn publish_checkpoint(scope: &str, head: &RecoveryHead) -> Result<()> {
+    if head.counter == 0 || head.counter % RECOVERY_CHECKPOINT_INTERVAL != 0 {
+        return Ok(());
+    }
+    let previous_checkpoint_digest = if head.counter == RECOVERY_CHECKPOINT_INTERVAL {
+        None
+    } else {
+        let previous = read_checkpoint(scope, head.counter - RECOVERY_CHECKPOINT_INTERVAL)?;
+        Some(checkpoint_digest(scope, &previous)?)
+    };
+    let checkpoint = RecoveryCheckpoint {
+        counter: head.counter,
+        receipt_digest: receipt_digest(scope, head)?,
+        previous_checkpoint_digest,
+    };
+    let account = checkpoint_account(scope, head.counter);
+    let encoded = serde_json::to_string(&checkpoint)?;
+    match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
+        Some(existing) => {
+            anyhow::ensure!(existing == encoded, "recovery checkpoint conflict");
+        }
+        None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &encoded)?,
+    }
+    anyhow::ensure!(
+        read_checkpoint(scope, head.counter)? == checkpoint,
+        "recovery checkpoint readback failed"
+    );
+    Ok(())
+}
+
+fn verify_checkpoint(
+    scope: &str,
+    head: &RecoveryHead,
+    later: Option<&RecoveryCheckpoint>,
+) -> Result<RecoveryCheckpoint> {
+    let checkpoint = read_checkpoint(scope, head.counter)?;
+    anyhow::ensure!(
+        checkpoint.receipt_digest == receipt_digest(scope, head)?,
+        "recovery checkpoint receipt digest mismatch"
+    );
+    if let Some(later) = later {
+        anyhow::ensure!(
+            later.previous_checkpoint_digest.as_deref()
+                == Some(checkpoint_digest(scope, &checkpoint)?.as_str()),
+            "recovery checkpoint chain mismatch"
+        );
+    }
+    if head.counter == RECOVERY_CHECKPOINT_INTERVAL {
+        anyhow::ensure!(
+            checkpoint.previous_checkpoint_digest.is_none(),
+            "invalid first recovery checkpoint"
+        );
+    }
+    Ok(checkpoint)
+}
+
 // Stream backwards from the trusted head, retaining only one predecessor.
 // Verify every historical receipt, not just the current counter.
 fn verify_recovery_chain(scope: &str, head: &RecoveryHead) -> Result<()> {
@@ -685,12 +779,18 @@ fn verify_recovery_chain(scope: &str, head: &RecoveryHead) -> Result<()> {
     }
     verify_history_receipt(scope, head)?;
     let mut current = head.clone();
-    while current.counter > 1 {
+    let mut checkpoint = None;
+    loop {
+        if current.counter % RECOVERY_CHECKPOINT_INTERVAL == 0 {
+            checkpoint = Some(verify_checkpoint(scope, &current, checkpoint.as_ref())?);
+        }
+        if current.counter == 1 {
+            break;
+        }
         let previous = read_history_receipt(scope, current.counter - 1)?
             .context("missing recovery history predecessor")?;
         anyhow::ensure!(
-            current.previous_digest.as_deref()
-                == Some(receipt_digest(scope, &previous)?.as_str()),
+            current.previous_digest.as_deref() == Some(receipt_digest(scope, &previous)?.as_str()),
             "recovery history chain digest mismatch"
         );
         anyhow::ensure!(
@@ -925,6 +1025,7 @@ fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<Re
         .map_err(anyhow::Error::msg)?;
         ensure_head_matches_journal(Some(&pending), db)?;
         publish_history_receipt(scope, &pending)?;
+        publish_checkpoint(scope, &pending)?;
         publication.committed = Some(pending);
         publication.pending = None;
         store_recovery_publication(scope, &publication)?;
@@ -967,10 +1068,6 @@ pub(crate) fn prepare_update_backup(
     let scope = db.recovery_scope()?;
     let mut publication = reconcile_recovery_publication(dir, db, &scope)?;
     let counter = next_recovery_counter(publication.committed.as_ref())?;
-    anyhow::ensure!(
-        counter <= MAX_RECOVERY_RECEIPTS,
-        "recovery ledger verification limit reached"
-    );
     let previous_digest = previous_receipt_digest(&scope, publication.committed.as_ref())?;
     let generation =
         prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
@@ -1798,6 +1895,58 @@ mod tests {
         .is_err());
         crate::credentials::clear_recovery_test_vault();
         drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_segment_checkpoints_preserve_and_verify_history() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-checkpoints-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(dir.clone(), None);
+        let scope = "checkpoint-test-scope";
+        let mut previous = None;
+        for counter in 1..=RECOVERY_CHECKPOINT_INTERVAL * 2 + 1 {
+            let head = RecoveryHead {
+                manifest: RecoveryManifest {
+                    generation: uuid::Uuid::new_v4(),
+                    source: "0.99.92".into(),
+                    target: "0.99.93".into(),
+                },
+                sha256: "a".repeat(64),
+                counter,
+                previous_digest: previous_receipt_digest(scope, previous.as_ref()).unwrap(),
+            };
+            publish_history_receipt(scope, &head).unwrap();
+            publish_checkpoint(scope, &head).unwrap();
+            previous = Some(head);
+        }
+        let head = previous.unwrap();
+        verify_recovery_chain(scope, &head).unwrap();
+        let beyond_old_limit = RecoveryHead {
+            counter: 4097,
+            ..head.clone()
+        };
+        validate_receipt_shape(&beyond_old_limit).unwrap();
+        let account = checkpoint_account(scope, RECOVERY_CHECKPOINT_INTERVAL);
+        let checkpoint = read_checkpoint(scope, RECOVERY_CHECKPOINT_INTERVAL).unwrap();
+        let mut altered = checkpoint.clone();
+        altered.receipt_digest = "b".repeat(64);
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&altered).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_recovery_chain(scope, &head).is_err());
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        verify_recovery_chain(scope, &head).unwrap();
+        crate::credentials::vault_delete_strict(UPDATE_HISTORY_SERVICE, &account).unwrap();
+        assert!(verify_recovery_chain(scope, &head).is_err());
+        crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
