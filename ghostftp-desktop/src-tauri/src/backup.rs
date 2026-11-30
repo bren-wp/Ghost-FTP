@@ -593,6 +593,8 @@ struct RecoveryHead {
     sha256: String,
     #[serde(default)]
     counter: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_digest: Option<String>,
 }
 
 // One persistent vault record holds both phases, so replacing a pending
@@ -612,6 +614,106 @@ enum StoredRecoveryPublication {
 }
 
 const UPDATE_HISTORY_SERVICE: &str = "com.ghostftp.update-recovery-history.v1";
+const MAX_RECOVERY_RECEIPTS: u64 = 4096;
+
+fn receipt_digest(scope: &str, head: &RecoveryHead) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp:update-recovery:receipt:v1\0");
+    digest.update(scope.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(head)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn previous_receipt_digest(
+    scope: &str,
+    previous: Option<&RecoveryHead>,
+) -> Result<Option<String>> {
+    // A legacy counter-zero head predates the receipt ledger.
+    previous
+        .filter(|head| head.counter != 0)
+        .map(|head| receipt_digest(scope, head))
+        .transpose()
+}
+
+fn validate_receipt_shape(head: &RecoveryHead) -> Result<()> {
+    head.manifest.validate()?;
+    let is_digest = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    anyhow::ensure!(is_digest(&head.sha256), "invalid recovery archive digest");
+    anyhow::ensure!(
+        head.counter <= MAX_RECOVERY_RECEIPTS,
+        "recovery ledger verification limit reached"
+    );
+    match (head.counter, head.previous_digest.as_deref()) {
+        (0 | 1, None) => Ok(()),
+        (2.., Some(digest)) if is_digest(digest) => Ok(()),
+        _ => anyhow::bail!("invalid recovery receipt predecessor"),
+    }
+}
+
+fn read_history_receipt(scope: &str, counter: u64) -> Result<Option<RecoveryHead>> {
+    let account = history_account(scope, counter);
+    let Some(encoded) =
+        crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)?
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(encoded.len() <= 1024, "oversized history receipt");
+    let head: RecoveryHead = serde_json::from_str(&encoded)?;
+    validate_receipt_shape(&head)?;
+    anyhow::ensure!(head.counter == counter, "history receipt counter mismatch");
+    anyhow::ensure!(
+        serde_json::to_string(&head)? == encoded,
+        "noncanonical recovery history receipt"
+    );
+    Ok(Some(head))
+}
+
+// Stream backwards from the trusted head, retaining only one predecessor.
+// Verify every historical receipt, not just the current counter.
+fn verify_recovery_chain(scope: &str, head: &RecoveryHead) -> Result<()> {
+    validate_receipt_shape(head)?;
+    if head.counter == 0 {
+        return Ok(());
+    }
+    verify_history_receipt(scope, head)?;
+    let mut current = head.clone();
+    while current.counter > 1 {
+        let previous = read_history_receipt(scope, current.counter - 1)?
+            .context("missing recovery history predecessor")?;
+        anyhow::ensure!(
+            current.previous_digest.as_deref()
+                == Some(receipt_digest(scope, &previous)?.as_str()),
+            "recovery history chain digest mismatch"
+        );
+        anyhow::ensure!(
+            current.manifest.generation != previous.manifest.generation,
+            "repeated adjacent recovery generation"
+        );
+        current = previous;
+    }
+    Ok(())
+}
+
+// The next write-once receipt is a local rollback witness, independent of the
+// mutable head and SQLite, but not independent of a full OS-vault rollback.
+fn verify_next_receipt(scope: &str, publication: &RecoveryPublication) -> Result<()> {
+    let next = next_recovery_counter(publication.committed.as_ref())?;
+    if let Some(receipt) = read_history_receipt(scope, next)? {
+        anyhow::ensure!(
+            publication.pending.as_ref() == Some(&receipt),
+            "recovery head is stale or history publication conflicts"
+        );
+    }
+    Ok(())
+}
 
 fn next_recovery_counter(previous: Option<&RecoveryHead>) -> Result<u64> {
     previous
@@ -627,11 +729,16 @@ fn history_account(scope: &str, counter: u64) -> String {
 // Receipts are write-once by application policy. The committed vault head
 // authenticates the latest counter and its receipt; no SQLite state is trusted.
 fn publish_history_receipt(scope: &str, head: &RecoveryHead) -> Result<()> {
+    validate_receipt_shape(head)?;
+    anyhow::ensure!(head.counter != 0, "cannot publish legacy recovery receipt");
     let account = history_account(scope, head.counter);
     let encoded = serde_json::to_string(head)?;
     match crate::credentials::vault_get_strict(UPDATE_HISTORY_SERVICE, &account)? {
         Some(existing) => {
-            anyhow::ensure!(existing == encoded, "recovery history counter already occupied");
+            anyhow::ensure!(
+                existing == encoded,
+                "recovery history counter already occupied"
+            );
         }
         None => crate::credentials::vault_set(UPDATE_HISTORY_SERVICE, &account, &encoded)?,
     }
@@ -716,7 +823,7 @@ fn recovery_archive_digest(dir: &Path, generation: uuid::Uuid) -> Result<String>
 fn validate_recovery_head(dir: &Path, encoded: &str) -> Result<RecoveryHead> {
     anyhow::ensure!(encoded.len() <= 1024, "oversized recovery head");
     let head: RecoveryHead = serde_json::from_str(encoded)?;
-    head.manifest.validate()?;
+    validate_receipt_shape(&head)?;
     anyhow::ensure!(
         recovery_archive_digest(dir, head.manifest.generation)? == head.sha256,
         "recovery archive disagrees with persistent trust anchor"
@@ -735,16 +842,25 @@ fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublicat
                     pending: None,
                 },
             };
-            for head in publication.committed.iter().chain(publication.pending.iter()) {
+            for head in publication
+                .committed
+                .iter()
+                .chain(publication.pending.iter())
+            {
                 validate_recovery_head(dir, &serde_json::to_string(head)?)?;
             }
             if let Some(head) = &publication.committed {
-                verify_history_receipt(scope, head)?;
+                verify_recovery_chain(scope, head)?;
             }
             if let Some(pending) = &publication.pending {
                 anyhow::ensure!(
                     pending.counter == next_recovery_counter(publication.committed.as_ref())?,
                     "invalid pending recovery counter"
+                );
+                anyhow::ensure!(
+                    pending.previous_digest
+                        == previous_receipt_digest(scope, publication.committed.as_ref())?,
+                    "pending recovery predecessor digest mismatch"
                 );
                 anyhow::ensure!(
                     publication.committed.as_ref().is_none_or(|head| {
@@ -757,9 +873,11 @@ fn load_recovery_publication(dir: &Path, scope: &str) -> Result<RecoveryPublicat
                 publication.committed.is_some() || publication.pending.is_some(),
                 "empty persistent recovery publication"
             );
+            verify_next_receipt(scope, &publication)?;
             Ok(publication)
         }
         None => {
+            verify_next_receipt(scope, &RecoveryPublication::default())?;
             // Missing anchor is not first use when generation evidence exists.
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
@@ -790,11 +908,7 @@ fn store_recovery_publication(scope: &str, publication: &RecoveryPublication) ->
 
 // Reconcile only the two journal identities authorized by the persistent
 // publication. Never install, restore user data or accept an unrelated journal.
-fn reconcile_recovery_publication(
-    dir: &Path,
-    db: &Db,
-    scope: &str,
-) -> Result<RecoveryPublication> {
+fn reconcile_recovery_publication(dir: &Path, db: &Db, scope: &str) -> Result<RecoveryPublication> {
     let mut publication = load_recovery_publication(dir, scope)?;
     if let Some(pending) = publication.pending.clone() {
         if ensure_head_matches_journal(Some(&pending), db).is_err() {
@@ -853,6 +967,11 @@ pub(crate) fn prepare_update_backup(
     let scope = db.recovery_scope()?;
     let mut publication = reconcile_recovery_publication(dir, db, &scope)?;
     let counter = next_recovery_counter(publication.committed.as_ref())?;
+    anyhow::ensure!(
+        counter <= MAX_RECOVERY_RECEIPTS,
+        "recovery ledger verification limit reached"
+    );
+    let previous_digest = previous_receipt_digest(&scope, publication.committed.as_ref())?;
     let generation =
         prepare_update_backup_with_vault(dir, db, password, source, target, &mut OsVault)?;
     let head = RecoveryHead {
@@ -863,6 +982,7 @@ pub(crate) fn prepare_update_backup(
         },
         sha256: recovery_archive_digest(dir, generation)?,
         counter,
+        previous_digest,
     };
     publication.pending = Some(head);
     store_recovery_publication(&scope, &publication)?;
@@ -1581,6 +1701,7 @@ mod tests {
             manifest: expected.clone(),
             sha256: recovery_archive_digest(&dir, first).unwrap(),
             counter: 1,
+            previous_digest: None,
         };
         let encoded = serde_json::to_string(&head).unwrap();
         assert_eq!(validate_recovery_head(&dir, &encoded).unwrap(), head);
@@ -1627,6 +1748,7 @@ mod tests {
             },
             sha256: recovery_archive_digest(&dir, second).unwrap(),
             counter: 2,
+            previous_digest: Some(receipt_digest(&scope, &head).unwrap()),
         };
         let pending = RecoveryPublication {
             committed: Some(head.clone()),
@@ -1638,12 +1760,41 @@ mod tests {
         let committed = reconcile_recovery_publication(&dir, &db, &scope).unwrap();
         assert_eq!(committed.committed.as_ref(), Some(&second_head));
         assert!(committed.pending.is_none());
-        verify_history_receipt(&scope, &head).unwrap();
-        verify_history_receipt(&scope, &second_head).unwrap();
-        assert!(publish_history_receipt(&scope, &RecoveryHead {
-            counter: 1,
-            ..second_head
-        })
+        verify_recovery_chain(&scope, &second_head).unwrap();
+        let stale = RecoveryPublication {
+            committed: Some(head.clone()),
+            pending: None,
+        };
+        store_recovery_publication(&scope, &stale).unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        store_recovery_publication(&scope, &committed).unwrap();
+
+        let account = history_account(&scope, 1);
+        let mut tampered = head.clone();
+        tampered.manifest.target = "0.99.94".into();
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        crate::credentials::vault_set(
+            UPDATE_HISTORY_SERVICE,
+            &account,
+            &serde_json::to_string(&head).unwrap(),
+        )
+        .unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_ok());
+        crate::credentials::vault_delete_strict(UPDATE_HISTORY_SERVICE, &account).unwrap();
+        assert!(load_recovery_publication(&dir, &scope).is_err());
+        assert!(publish_history_receipt(
+            &scope,
+            &RecoveryHead {
+                sha256: "a".repeat(64),
+                ..second_head.clone()
+            }
+        )
         .is_err());
         crate::credentials::clear_recovery_test_vault();
         drop(db);

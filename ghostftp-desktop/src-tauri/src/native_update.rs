@@ -156,15 +156,9 @@ pub async fn install_signed_update(
     // the async runtime while retaining the exclusive maintenance guard.
     let recovery_db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        crate::backup::prepare_update_backup(
-            &dir,
-            &recovery_db,
-            &password,
-            current,
-            &target,
-        )
-        .map(|_| ())
-        .map_err(|_| UpdateFailure::new("backup", "Cannot create or verify recovery backup"))
+        crate::backup::prepare_update_backup(&dir, &recovery_db, &password, current, &target)
+            .map(|_| ())
+            .map_err(|_| UpdateFailure::new("backup", "Cannot create or verify recovery backup"))
     })
     .await
     .map_err(|_| UpdateFailure::new("prepare", "Cannot verify recovery state"))??;
