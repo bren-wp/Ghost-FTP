@@ -20,10 +20,10 @@ The original v0.99.96 session-store regressions passed in Quality CI run [467472
 |---|---|---|---|---|
 | List / refresh directory | FilePane / fileUiAdapter | listDirectory | commands::list_directory → fs.list_dir | NOT RUN: navigation, errors, 10k entries |
 | Capability gating | FilePane / fileUiAdapter | capabilities | commands::capabilities → fs.capabilities | NOT RUN: per-protocol capability matrix |
-| Rename | FilePane / fileUiAdapter | renamePath | commands::rename_path → fs.rename | NOT RUN: no-overwrite, case-only, failure |
+| Rename | FilePane / fileUiAdapter | renamePath | commands::rename_path → fs.rename | FAIL baseline: relative paths could become absolute; sibling resolver and leaf validation added; native no-overwrite/case-only acceptance NOT RUN |
 | Delete | FilePane / fileUiAdapter | deletePath | commands::delete_path → fs.delete | NOT RUN: recursive, multi-select, symlink |
-| New directory | FilePane / fileUiAdapter | createDirectory | commands::create_directory → fs.create_dir | NOT RUN: invalid names, permission errors |
-| Permissions | FilePane / fileUiAdapter | chmodPath / chmodPathRecursive | commands::chmod_path / chmod_path_recursive | NOT RUN: Windows/Linux and protocol support |
+| New directory | FilePane / fileUiAdapter | createDirectory | commands::create_directory → fs.create_dir | FAIL baseline: arbitrary path fragments accepted by UI; leaf validation added; native permission errors NOT RUN |
+| Permissions | FilePane / fileUiAdapter | chmodPath / chmodPathRecursive | commands::chmod_path / chmod_path_recursive | FAIL baseline: partial octal input accepted and mode zero displayed as 644; strict parser and zero handling added; native protocol support NOT RUN |
 | Checksum | fileUiAdapter | checksumPath | commands::checksum_path | NOT RUN: known SHA-256, unsupported provider |
 | Upload | FileBrowser / DualPaneBrowser / transfersStore | startUpload | commands::start_upload → transfers.start_upload | PARTIAL: protocol roundtrip PASS; native picker and conflict flow NOT RUN |
 | Download | FileBrowser / DualPaneBrowser / transfersStore | startDownload | commands::start_download → transfers.start_download | PARTIAL: protocol roundtrip PASS; native picker / destination errors NOT RUN |

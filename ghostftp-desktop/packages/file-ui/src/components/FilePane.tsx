@@ -54,14 +54,7 @@ import { PropertiesModal } from "./PropertiesModal";
 import { FileListSkeleton } from "./Skeleton";
 import { EmptyState } from "./EmptyState";
 import { Thumbnail } from "./Thumbnail";
-
-// A drive-letter (C:\ or C:/) or UNC (\\server\share) path is Windows-style
-// regardless of whether the session is local — a Ghost FTP Agent on a Windows host
-// serves these too, so the separator must be inferred from the path itself,
-// never from the session kind.
-function isWindowsPath(path: string): boolean {
-  return /^[a-zA-Z]:/.test(path) || path.startsWith("\\\\");
-}
+import { childPath, isWindowsPath, parsePermissionMode, siblingPath } from "../lib/fileOperationPaths";
 
 const DRAG_MIME = "application/x-ghostftp";
 
@@ -481,12 +474,6 @@ export function FilePane({
     onPathChange(next || (isRelative ? "." : "/"));
   };
 
-  const joinPath = (parent: string, name: string) => {
-    const sep = isWindowsPath(parent) ? "\\" : "/";
-    if (parent.endsWith(sep) || parent.endsWith("/")) return `${parent}${name}`;
-    return `${parent}${sep}${name}`;
-  };
-
   const onRowClick = (entry: DirEntry, e: React.MouseEvent) => {
     containerRef.current?.focus(); // so arrow / type-ahead nav works after a click
     if (e.shiftKey && anchor) {
@@ -887,13 +874,8 @@ export function FilePane({
 
   const doRename = async (entry: DirEntry, newName: string) => {
     if (!sessionId) return;
-    const parentEnd = Math.max(
-      entry.path.lastIndexOf("/"),
-      entry.path.lastIndexOf("\\")
-    );
-    const parent = entry.path.slice(0, parentEnd);
-    const to = joinPath(parent, newName);
     try {
+      const to = siblingPath(entry.path, newName);
       await fs.rename(sessionId, entry.path, to);
       await load(path);
     } catch (e) {
@@ -928,7 +910,7 @@ export function FilePane({
   const doMkdir = async (name: string) => {
     if (!sessionId) return;
     try {
-      await fs.mkdir(sessionId, joinPath(path, name));
+      await fs.mkdir(sessionId, childPath(path, name));
       await load(path);
     } catch (e) {
       setError(errorText(e));
@@ -938,8 +920,8 @@ export function FilePane({
 
   const doChmod = async (entry: DirEntry, modeText: string) => {
     if (!sessionId) return;
-    const mode = parseInt(modeText, 8);
-    if (Number.isNaN(mode)) {
+    const mode = parsePermissionMode(modeText);
+    if (mode === null) {
       const error = new Error(`invalid mode "${modeText}" — use octal like 755`);
       setError(error.message);
       throw error;
@@ -1316,7 +1298,7 @@ export function FilePane({
           title={`Permissions for ${modal.entry.name}`}
           label="Octal mode (e.g. 755, 644)"
           initialValue={
-            modal.entry.mode
+            modal.entry.mode != null
               ? (modal.entry.mode & 0o777).toString(8)
               : "644"
           }
