@@ -1,5 +1,12 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.97 — 1 December 2026 (development candidate)
+
+- Preserve edited transfer schedules during pending retries; retry transient Downloads resolution errors.
+- Serialize sync pair changes and refresh snapshots.
+- Validate file manager names and octal permissions; preserve relative paths.
+- Harden File Properties and multi-file operation handling; full native acceptance remains pending.
+
 ## 0.99.96 — 1 December 2026 (development candidate)
 
 - Serialize per-session disconnect requests, invalidate stale health probes and suppress new probes during teardown.

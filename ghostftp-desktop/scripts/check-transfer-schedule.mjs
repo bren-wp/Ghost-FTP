@@ -122,3 +122,86 @@ test("native-window wake triggers check transfers and remove every event listene
   assert.ok(store.includes('if (updateStatus === "downloading" || updateStatus === "ready" || updateStatus === "recoveryRequired") return'), "due schedules must defer during update installation and restart");
   assert.ok(store.includes("due.getTime() <= schedule.lastRunAt"), "each occurrence is handled once");
 });
+
+
+// Pokrećemo stvarni scheduler store uz kontrolirani IPC i lokalnu pohranu.
+const storeSource = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
+const storeBegin = storeSource.indexOf("export type TransferScheduleMode");
+assert.ok(storeBegin >= 0);
+const schedulerHarness = `
+let state;
+const create = initializer => {
+  const get = () => state;
+  const set = patch => { state = { ...state, ...patch }; };
+  state = initializer(set, get);
+  return { getState: get, setState: set };
+};
+const localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const toast = { warning: () => {}, success: () => {}, error: () => {} };
+const messageOf = String;
+const useUpdater = { getState: () => ({ status: "idle" }) };
+let retry;
+const calls = [];
+const useTransfers = { getState: () => ({
+  initialized: true, byId: { old: {status: "done"}, fresh: {status: "done"} },
+  retry: id => { calls.push(id); return retry.promise; },
+}) };
+export function resetScheduler() {
+  calls.length = 0;
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  retry = {promise, resolve, reject};
+  useTransferSchedule.setState({
+    mode: "once", date: "2000-01-01", time: "12:00",
+    transferId: "old", armed: true, lastRunAt: 0,
+  });
+  return { store: useTransferSchedule, calls, retry };
+}
+`;
+const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { runScheduleTick };", {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  reportDiagnostics: true,
+});
+assert.deepEqual(schedulerModule.diagnostics ?? [], []);
+const { resetScheduler, runScheduleTick } = await import(
+  "data:text/javascript;base64," + Buffer.from(schedulerModule.outputText).toString("base64")
+);
+
+test("old one-shot retry completion cannot disarm or consume an edited schedule", async () => {
+  const {store, calls, retry} = resetScheduler();
+  const running = runScheduleTick();
+  assert.deepEqual(calls, ["old"]);
+  store.getState().setTarget("fresh");
+  store.getState().setArmed(true);
+  const marker = store.getState().lastRunAt;
+  retry.resolve();
+  await running;
+  assert.equal(store.getState().transferId, "fresh");
+  assert.equal(store.getState().armed, true);
+  assert.equal(store.getState().lastRunAt, marker);
+});
+
+test("old failed retry cannot overwrite a user's disarm and rearm", async () => {
+  const {store, retry} = resetScheduler();
+  const running = runScheduleTick();
+  store.getState().setArmed(false);
+  store.getState().setArmed(true);
+  const marker = store.getState().lastRunAt;
+  retry.reject(new Error("network unavailable"));
+  await running;
+  assert.equal(store.getState().armed, true);
+  assert.equal(store.getState().lastRunAt, marker);
+});
+
+test("unchanged one-shot schedule still consumes the occurrence once", async () => {
+  const {store, calls, retry} = resetScheduler();
+  const running = runScheduleTick();
+  await runScheduleTick();
+  assert.deepEqual(calls, ["old"]);
+  retry.resolve();
+  await running;
+  assert.equal(store.getState().armed, false);
+  assert.ok(store.getState().lastRunAt > 0);
+  await runScheduleTick();
+  assert.deepEqual(calls, ["old"]);
+});

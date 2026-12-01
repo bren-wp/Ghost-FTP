@@ -10,3 +10,42 @@ Baseline: `722993682f7fadfe694adfb2f4a27e0eb453d578` (v0.99.95). Scope: session 
 | File Manager, transfer queue, synchronization, editor, cloud, scheduler, settings, terminal and other controls | inventory pending | inventory pending | inventory pending | Windows/Linux | NOT RUN | full functional inventory and native E2E required |
 
 The candidate preserves the existing local cleanup policy after IPC rejection, but does not claim that native closure succeeded. Native transport termination and OS-level behavior require independent integration evidence. No other functions are marked PASS.
+
+
+## Expanded static inventory — candidate 31a92a6
+
+The original v0.99.96 session-store regressions passed in Quality CI run [46747228971](https://github.com/bren-wp/Ghost-FTP/actions/runs/46747228971); protocol E2E run [46747228572](https://github.com/bren-wp/Ghost-FTP/actions/runs/46747228572) passed. This does not certify every UI operation. Native Windows/Linux acceptance of the following options remains NOT RUN unless specifically documented.
+
+| Option | UI / store | IPC | Native route | Status / next test |
+|---|---|---|---|---|
+| List / refresh directory | FilePane / fileUiAdapter | listDirectory | commands::list_directory → fs.list_dir | NOT RUN: navigation, errors, 10k entries |
+| Capability gating | FilePane / fileUiAdapter | capabilities | commands::capabilities → fs.capabilities | NOT RUN: per-protocol capability matrix |
+| Rename | FilePane / fileUiAdapter | renamePath | commands::rename_path → fs.rename | FAIL baseline: relative paths could become absolute; sibling resolver and leaf validation added; native no-overwrite/case-only acceptance NOT RUN |
+| Delete | FilePane / fileUiAdapter | deletePath | commands::delete_path → fs.delete | FAIL baseline: partial batch failure left stale rows and original retry selection; sequential fail-stop/count + refresh and session scope guard added; native symlink and multi-select acceptance NOT RUN |
+| New directory | FilePane / fileUiAdapter | createDirectory | commands::create_directory → fs.create_dir | FAIL baseline: arbitrary path fragments accepted by UI; leaf validation added; native permission errors NOT RUN |
+| Permissions | FilePane / fileUiAdapter | chmodPath / chmodPathRecursive | commands::chmod_path / chmod_path_recursive | FAIL baseline: partial octal input accepted and mode zero displayed as 644; strict parser and zero handling added; native protocol support NOT RUN |
+| Checksum | fileUiAdapter | checksumPath | commands::checksum_path | NOT RUN: known SHA-256, unsupported provider |
+| Upload | FileBrowser / DualPaneBrowser / transfersStore | startUpload | commands::start_upload → transfers.start_upload | PARTIAL: protocol roundtrip PASS; native picker and conflict flow NOT RUN |
+| Download | FileBrowser / DualPaneBrowser / transfersStore | startDownload | commands::start_download → transfers.start_download | PARTIAL: protocol roundtrip PASS; native picker / destination errors NOT RUN |
+| Default Downloads directory | FileBrowser | Tauri path downloadDir | OS path resolution | FAIL baseline: transient rejection cached permanently; retryable resolver added in work branch; tests NOT RUN |
+| Pause | transfersStore | transferPause | commands::transfer_pause → transfers.pause | NOT RUN: pause boundary, protocol-specific resume |
+| Resume | transfersStore | transferResume | commands::transfer_resume → transfers.resume | NOT RUN: byte integrity, reconnect |
+| Cancel | transfersStore | cancelTransfer | commands::cancel_transfer → transfers.cancel | NOT RUN: cancellation cleanup |
+| Retry | transfersStore | transferRetry | commands::transfer_retry → recovery profile / transfers | NOT RUN: stale credentials, reconnect |
+| Scheduled retry | transferScheduleStore | transferRetry | commands::transfer_retry | FAIL baseline: old pending occurrence may disarm edited schedule; revision guard added in work branch; tests NOT RUN |
+| External / built-in editor | fileUiAdapter / editorStore | startEdit / stopEdit | native editor commands (full lifecycle audit pending) | PARTIAL: frontend mapping confirmed; crash draft and remote conflict NOT RUN |
+| Sync pair CRUD / run | syncStore | folderSyncList / Upsert / Remove / SetEnabled / SyncNow | foldersync command surface (full backend audit pending) | FAIL baseline: overlapping whole-list snapshots can restore stale pairs; serialized operations, queued refresh coalescing and startup subscription added; 5/5 isolated production-store regression tests PASS (local Node; source/test Git blob SHA matched); full native acceptance NOT RUN |
+| View modes and sort | FileUiBridge / settingsStore | settings persistence (full route audit pending) | native DB settings (full route audit pending) | NOT RUN: persistence, narrow window, keyboard |
+| Remaining UI, cloud, security, updater, terminal, accessibility, localization | inventory pending | inventory pending | inventory pending | NOT RUN |
+
+Native acceptance, all 24 development phases, 24 localizations and 19 package types remain mandatory. No claims of complete functionality or production readiness are made.
+
+## File Properties and destructive actions — v0.99.97 candidate
+
+- Properties: capability-gated permissions/duplicate, immediate operation lock, error formatter, old checksum clearing; native acceptance NOT RUN.
+- Multi-delete: stop at first failure or changed scope, count completed operations, refresh real contents and require fresh selection; four isolated tests added (NOT RUN).
+- Recursive chmod backend requires separate native security audit, including symlink handling. No claim of full security acceptance.
+
+## Native recursive permissions — confined Linux candidate
+
+The previous local recursive path followed links and applied parent permissions before children. New Linux implementation opens every root component without symlinks, uses pinned child descriptors and openat2 with NO_XDEV/NO_SYMLINKS/BENEATH, rejects special nodes and multiply-linked files, and applies directory permissions postorder. On an unsafe entry, unavailable kernel primitive, or OS failure, recursion returns an error; prior successful changes are not rolled back. Concurrent external namespace changes and hard-link creation remain limitations; this is not transactional. Remote recursion is explicitly unavailable until equivalent guarantees exist; ordinary chmod remains supported by existing backends. Three native regression tests added; NOT RUN pending CI. Windows/Linux end-to-end UI acceptance remains NOT RUN.

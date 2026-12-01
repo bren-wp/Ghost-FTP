@@ -28,6 +28,8 @@ interface TransferScheduleState extends TransferScheduleData {
 
 const STORAGE_KEY = "ghostftp.transferSchedule.v2";
 let schedulePersistenceWarningShown = false;
+// Svaka promjena rasporeda poništava dovršetak starije asinkrone operacije.
+let scheduleRevision = 0;
 
 const DEFAULTS: TransferScheduleData = {
   mode: "off",
@@ -120,6 +122,7 @@ function update(
 ) {
   const current = dataFromState(get());
   const next = normalize({ ...current, ...patch });
+  scheduleRevision++;
   persistSchedule(next);
   set(next);
 }
@@ -156,6 +159,7 @@ async function runScheduleTick() {
   const updateStatus = useUpdater.getState().status;
   if (updateStatus === "downloading" || updateStatus === "ready" || updateStatus === "recoveryRequired") return;
   const schedule = dataFromState(useTransferSchedule.getState());
+  const revision = scheduleRevision;
   if (
     !schedule.armed ||
     schedule.mode === "off" ||
@@ -208,11 +212,18 @@ async function runScheduleTick() {
   } finally {
     // Mark the occurrence even on failure so a broken/stale transfer id cannot
     // hammer the native backend every few seconds.
-    useTransferSchedule.getState().markRun(due.getTime());
-    if (schedule.mode === "once") {
-      useTransferSchedule.getState().setArmed(false);
+    try {
+      // Korisnik je tijekom retry IPC-a mogao promijeniti ili ponovno aktivirati
+      // raspored. Stari posao ne smije potrošiti ili deaktivirati novi raspored.
+      if (scheduleRevision === revision) {
+        useTransferSchedule.getState().markRun(due.getTime());
+        if (schedule.mode === "once") {
+          useTransferSchedule.getState().setArmed(false);
+        }
+      }
+    } finally {
+      tickBusy = false;
     }
-    tickBusy = false;
   }
 }
 

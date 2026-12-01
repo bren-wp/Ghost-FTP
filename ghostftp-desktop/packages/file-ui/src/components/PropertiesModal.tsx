@@ -9,17 +9,23 @@ interface Props {
   entry: DirEntry;
   sessionId: SessionId | null;
   onClose: () => void;
+  canChmod?: boolean;
+  canRecursiveChmod?: boolean;
+  canDuplicate?: boolean;
   onApplied?: () => void;
   onOpenContainingFolder?: () => void;
 }
 
 type Tab = "general" | "checksums";
 
-export function PropertiesModal({ entry, sessionId, onClose, onApplied, onOpenContainingFolder }: Props) {
+export function PropertiesModal({ entry, sessionId, canChmod = false, canRecursiveChmod = false, canDuplicate = false, onClose, onApplied, onOpenContainingFolder }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  const { fs } = useFileUi();
-  useDialog(panelRef, { onClose });
+  const { fs, formatError } = useFileUi();
+  const errorText = (error: unknown) => formatError ? formatError(error) : error instanceof Error ? error.message : "Action failed.";
+  const operationRef = useRef(false);
+  const closeIfIdle = () => { if (!operationRef.current) onClose(); };
+  useDialog(panelRef, { onClose: closeIfIdle });
   const initialMode = (entry.mode ?? 0o755) & 0o777;
   const [mode, setMode] = useState(initialMode);
   const [tab, setTab] = useState<Tab>("general");
@@ -38,52 +44,56 @@ export function PropertiesModal({ entry, sessionId, onClose, onApplied, onOpenCo
     setMode(Number.isFinite(parsed) ? parsed : 0);
   };
   const bit = (m: number) => Boolean(mode & m);
-  const toggle = (m: number) => setMode((v) => v ^ m);
+  const toggle = (m: number) => { if (!operationRef.current) setMode((v) => v ^ m); };
   const canApplyPermissions =
-    Boolean(sessionId) &&
+    Boolean(sessionId) && canChmod &&
     entry.mode != null &&
-    (mode !== initialMode || (recursive && isDir));
+    (mode !== initialMode || (recursive && isDir && canRecursiveChmod));
 
   const apply = async () => {
-    if (!sessionId || entry.mode == null || !canApplyPermissions) return;
+    if (!sessionId || entry.mode == null || !canApplyPermissions || operationRef.current) return;
+    operationRef.current = true;
     setBusy(true); setError(null);
     try {
       if (recursive && isDir) {
-        if (!fs.chmodRecursive) throw new Error("Recursive permissions are not supported by this backend.");
+        if (!canRecursiveChmod || !fs.chmodRecursive) throw new Error("Recursive permissions are not supported by this backend.");
         await fs.chmodRecursive(sessionId, entry.path, mode);
       } else {
         await fs.chmod(sessionId, entry.path, mode);
       }
       onApplied?.(); onClose();
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    } catch (e) { setError(errorText(e)); }
+    finally { operationRef.current = false; setBusy(false); }
   };
   const copyPath = async () => {
     setError(null);
     try {
       await navigator.clipboard.writeText(entry.path);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't copy the file path.");
+      setError(errorText(e));
     }
   };
   const duplicate = async () => {
-    if (!sessionId || !fs.duplicate) return;
+    if (!sessionId || !canDuplicate || !fs.duplicate || operationRef.current) return;
+    operationRef.current = true;
     setBusy(true); setError(null);
     try { await fs.duplicate(sessionId, entry.path, entry.kind); onApplied?.(); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    catch (e) { setError(errorText(e)); }
+    finally { operationRef.current = false; setBusy(false); }
   };
   const calculateChecksum = async () => {
-    if (!sessionId || isDir || !fs.checksum) return;
+    if (!sessionId || isDir || !fs.checksum || operationRef.current) return;
+    operationRef.current = true;
+    setChecksum(null);
     setChecksumBusy(true); setError(null);
     try { setChecksum(await fs.checksum(sessionId, entry.path)); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setChecksumBusy(false); }
+    catch (e) { setError(errorText(e)); }
+    finally { operationRef.current = false; setChecksumBusy(false); }
   };
 
   return <div className="ghost-transient-overlay fixed inset-0 z-modal flex items-center justify-center bg-black/70 p-2">
     <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={titleId} className="ghost-properties-dialog flex flex-col overflow-hidden rounded-xl border border-accent/70 bg-[#061a2d] shadow-elev-3">
-      <div className="flex h-[54px] shrink-0 items-center gap-3 border-b border-border px-4"><div className="ghost-dialog-icon"><FileCode2 size={21}/></div><div id={titleId} className="text-[16px] font-semibold">File Properties &amp; Permissions</div><div className="flex-1"/><button onClick={onClose} className="ghost-icon-close"><X size={18}/></button></div>
+      <div className="flex h-[54px] shrink-0 items-center gap-3 border-b border-border px-4"><div className="ghost-dialog-icon"><FileCode2 size={21}/></div><div id={titleId} className="text-[16px] font-semibold">File Properties &amp; Permissions</div><div className="flex-1"/><button onClick={closeIfIdle} disabled={busy || checksumBusy} aria-label="Close" className="ghost-icon-close"><X size={18}/></button></div>
       <div className="flex h-[43px] shrink-0 items-end gap-2 border-b border-border px-3">
         <button className={`h-[33px] rounded-t-md border px-6 text-[12px] ${tab === "general" ? "border-accent bg-accent/15 text-white" : "border-transparent text-text-muted"}`} onClick={() => setTab("general")}>General</button>
         <button className={`h-[33px] rounded-t-md border px-6 text-[12px] ${tab === "checksums" ? "border-accent bg-accent/15 text-white" : "border-transparent text-text-muted"}`} onClick={() => setTab("checksums")}>Checksums</button>
@@ -95,24 +105,24 @@ export function PropertiesModal({ entry, sessionId, onClose, onApplied, onOpenCo
           <div className="mt-3 grid grid-cols-[92px_1fr] gap-y-2 text-[12px]"><span className="text-text-muted">Size:</span><span>{isDir ? "—" : `${fmtSize(entry.size)} (${entry.size.toLocaleString()} bytes)`}</span><span className="text-text-muted">Created:</span><span>—</span><span className="text-text-muted">Modified:</span><span>{fmtMtime(entry.modified) || "—"}</span><span className="text-text-muted">Accessed:</span><span>—</span></div>
           <div className="my-4 border-t border-border"/>
           <div className="grid grid-cols-[92px_1fr] gap-y-2 text-[12px]"><span className="text-text-muted">Owner:</span><span>—</span><span className="text-text-muted">Group:</span><span>—</span></div>
-          {entry.mode != null && <div className="mt-4 border-t border-border pt-4"><div className="mb-3 flex items-center"><strong>Permissions</strong><div className="flex-1"/><span className="mr-2 text-[11px] text-text-muted">Numeric (chmod):</span><input className="ghost-ref-input h-8 w-20" value={octal} onChange={(e) => setOctal(e.target.value)}/></div><div className="grid grid-cols-[1fr_66px_66px_66px] items-center gap-y-2 text-[12px]"><span/><span>Read</span><span>Write</span><span>Execute</span><PermRow label="Owner" bits={[256,128,64]} bit={bit} toggle={toggle}/><PermRow label="Group" bits={[32,16,8]} bit={bit} toggle={toggle}/><PermRow label="Others" bits={[4,2,1]} bit={bit} toggle={toggle}/></div></div>}
+          {canChmod && entry.mode != null && <div className="mt-4 border-t border-border pt-4"><div className="mb-3 flex items-center"><strong>Permissions</strong><div className="flex-1"/><span className="mr-2 text-[11px] text-text-muted">Numeric (chmod):</span><input className="ghost-ref-input h-8 w-20" aria-label="Octal permissions" disabled={busy || checksumBusy} value={octal} onChange={(e) => setOctal(e.target.value)}/></div><div className="grid grid-cols-[1fr_66px_66px_66px] items-center gap-y-2 text-[12px]"><span/><span>Read</span><span>Write</span><span>Execute</span><PermRow label="Owner" bits={[256,128,64]} bit={bit} toggle={toggle}/><PermRow label="Group" bits={[32,16,8]} bit={bit} toggle={toggle}/><PermRow label="Others" bits={[4,2,1]} bit={bit} toggle={toggle}/></div></div>}
           <div className="mt-4 border-t border-border pt-3">
             <div className="mb-2 text-[12px] font-semibold text-text-muted">Advanced</div>
             {isDir && (
               <CheckRow
-                label="Apply permissions recursively to all files and folders"
+                label={canRecursiveChmod ? "Apply permissions recursively (stops on unsafe entries or errors)" : "Recursive permissions unavailable on this connection"}
                 checked={recursive}
                 onChange={setRecursive}
-                disabled={!fs.chmodRecursive}
+                disabled={!canRecursiveChmod || !canChmod || entry.mode == null || !fs.chmodRecursive || busy || checksumBusy}
               />
             )}
             <StatusRow label="Transfer timestamps" value="Controlled by the transfer backend" />
             <StatusRow label="Synchronization" value="Configure inclusion in Sync settings" />
           </div>
-        </> : <div className="min-h-[360px]"><div className="mb-4 flex items-center gap-3"><div className="ghost-dialog-icon"><Hash size={20}/></div><div><div className="font-semibold">SHA-256</div><div className="text-[11px] text-text-muted">Calculate a cryptographic digest without inventing unsupported results.</div></div></div>{isDir ? <div className="rounded-md border border-border bg-[#051929] p-4 text-[12px] text-text-muted">Checksums are available for files only.</div> : <><button className="ghost-primary-button" disabled={checksumBusy || !fs.checksum} onClick={() => void calculateChecksum()}>{checksumBusy ? "Calculating…" : "Calculate SHA-256"}</button>{checksum && <div className="mt-4 break-all rounded-md border border-border bg-[#041522] p-3 font-mono text-[11px] text-success">{checksum}</div>}{!fs.checksum && <div className="mt-3 text-[11px] text-text-muted">This backend does not provide checksums.</div>}</>}</div>}
-        {error && <div className="mt-4 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] text-danger">{error}</div>}
+        </> : <div className="min-h-[360px]"><div className="mb-4 flex items-center gap-3"><div className="ghost-dialog-icon"><Hash size={20}/></div><div><div className="font-semibold">SHA-256</div><div className="text-[11px] text-text-muted">Calculate and display the file’s SHA-256 checksum.</div></div></div>{isDir ? <div className="rounded-md border border-border bg-[#051929] p-4 text-[12px] text-text-muted">Checksums are available for files only.</div> : <><button className="ghost-primary-button" disabled={busy || checksumBusy || !sessionId || !fs.checksum} onClick={() => void calculateChecksum()}>{checksumBusy ? "Calculating…" : "Calculate SHA-256"}</button>{checksum && <div className="mt-4 break-all rounded-md border border-border bg-[#041522] p-3 font-mono text-[11px] text-success">{checksum}</div>}{!fs.checksum && <div className="mt-3 text-[11px] text-text-muted">This backend does not provide checksums.</div>}</>}</div>}
+        {error && <div role="alert" className="mt-4 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] text-danger">{error}</div>}
       </div>
-      <div className="flex min-h-[62px] shrink-0 items-center border-t border-border bg-[#051929] px-3 py-3"><button className="ghost-mini-button" disabled={!onOpenContainingFolder} onClick={onOpenContainingFolder}><FolderOpen size={14}/> Open Containing Folder</button><button className="ghost-mini-button ml-2" disabled={!fs.duplicate || busy} onClick={() => void duplicate()}><CopyPlus size={14}/> Duplicate</button><div className="flex-1"/><button className="ghost-primary-button" disabled={busy || !canApplyPermissions} onClick={() => void apply()}>{busy ? "Applying…" : "Apply"}</button><button className="ghost-mini-button ml-2" onClick={onClose}>Cancel</button></div>
+      <div className="flex min-h-[62px] shrink-0 items-center border-t border-border bg-[#051929] px-3 py-3"><button className="ghost-mini-button" disabled={busy || checksumBusy || !onOpenContainingFolder} onClick={onOpenContainingFolder}><FolderOpen size={14}/> Open Containing Folder</button><button className="ghost-mini-button ml-2" disabled={!sessionId || !canDuplicate || !fs.duplicate || busy || checksumBusy} onClick={() => void duplicate()}><CopyPlus size={14}/> Duplicate</button><div className="flex-1"/><button className="ghost-primary-button" disabled={busy || checksumBusy || !canApplyPermissions} onClick={() => void apply()}>{busy ? "Applying…" : "Apply"}</button><button className="ghost-mini-button ml-2" disabled={busy || checksumBusy} onClick={closeIfIdle}>Cancel</button></div>
     </div>
   </div>;
 }
