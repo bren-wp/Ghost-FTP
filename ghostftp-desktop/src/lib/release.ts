@@ -1,10 +1,10 @@
 // Ghost FTP by Brendigo
 export const PRODUCT_NAME = "Ghost FTP";
-export const PRODUCT_VERSION = "0.99.95";
-export const PRODUCT_VERSION_DISPLAY = "0.99.95";
-export const PRODUCT_VERSION_BADGE = "0.99.95";
-export const PRODUCT_BUILD = "2026.11.30.03";
-export const PRODUCT_RELEASE_DATE = "30 November 2026";
+export const PRODUCT_VERSION = "0.99.96";
+export const PRODUCT_VERSION_DISPLAY = "0.99.96";
+export const PRODUCT_VERSION_BADGE = "0.99.96";
+export const PRODUCT_BUILD = "2026.12.01.01";
+export const PRODUCT_RELEASE_DATE = "1 December 2026";
 export const PRODUCT_SITE = "https://ghostftp.com";
 // Verified published Ghost FTP website routes; the in-app updater remains separate.
 export const PRODUCT_SUPPORT_URL = `${PRODUCT_SITE}/hr/support`;

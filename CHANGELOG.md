@@ -1,5 +1,11 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.96 — 1 December 2026 (development candidate)
+
+- Serialize per-session disconnect requests, invalidate stale health probes and suppress new probes during teardown.
+- Wait for native teardown before reconnecting; do not report a successful disconnect when native IPC rejects.
+- Add production-store regression tests and an initial functional option audit matrix. Native acceptance remains pending.
+
 ## 0.99.95 — 30 November 2026 (development candidate)
 
 - Bound v1 backup input reads and add explicit persistent native witness pin enrollment and fail-closed verification. Native admission, replay protection, streaming AEAD and transactional restore remain outstanding.
