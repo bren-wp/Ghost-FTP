@@ -43,6 +43,8 @@ let profileLoadSerial = 0;
 // Only the latest request for a live session can update its health indicator.
 const healthCheckSerial = new Map<SessionId, number>();
 const pendingConnections = new Map<string, Promise<void>>();
+// Zatvaranje sesije mora biti jedinstveno, čak i pri višestrukim klikovima.
+const pendingDisconnections = new Map<SessionId, Promise<void>>();
 
 function trackConnection(
   key: string,
@@ -175,6 +177,9 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
     const intent = ++focusIntentSerial;
     return trackConnection(`saved:${profileId}`, set, async () => {
       // Already connected to this profile? Just focus its tab.
+      const closing = get().sessions.find((session) => session.profileId === profileId);
+      const teardown = closing && pendingDisconnections.get(closing.sessionId);
+      if (teardown) await teardown;
       const existing = get().sessions.find((session) => session.profileId === profileId);
       if (existing) {
         get().setActiveSession(existing.sessionId);
@@ -228,6 +233,9 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   connectTemporary: (profile) => {
     const intent = ++focusIntentSerial;
     return trackConnection(`temporary:${profile.id}`, set, async () => {
+      const closing = get().sessions.find((session) => session.profileId === profile.id);
+      const teardown = closing && pendingDisconnections.get(closing.sessionId);
+      if (teardown) await teardown;
       const existing = get().sessions.find(
         (session) => session.profileId === profile.id
       );
@@ -285,7 +293,7 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
 
   checkHealth: async (sessionId) => {
     const sid = sessionId ?? get().activeSessionId;
-    if (!sid) return false;
+    if (!sid || pendingDisconnections.has(sid)) return false;
 
     const target = get().sessions.find((session) => session.sessionId === sid);
     if (!target) return false;
@@ -325,41 +333,54 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
     }
   },
 
-  disconnect: async (sessionId) => {
+  disconnect: (sessionId) => {
     const sid = sessionId ?? get().activeSessionId;
-    if (!sid) return;
-    const target = get().sessions.find((s) => s.sessionId === sid);
-    if (!target) return;
+    if (!sid) return Promise.resolve();
+    const pending = pendingDisconnections.get(sid);
+    if (pending) return pending;
+    const target = get().sessions.find((session) => session.sessionId === sid);
+    if (!target) return Promise.resolve();
     if (get().activeSessionId === sid) ++focusIntentSerial;
     healthCheckSerial.delete(sid);
-    const profile = get().profiles.find((p) => p.id === target.profileId);
-    try {
-      await ipc.disconnect(sid);
-    } catch (error) {
-      // A dropped/broken transport may make the backend disconnect fail even
-      // though the UI still has to forget the dead session. Surface the real
-      // backend error, then continue the local cleanup instead of failing
-      // silently or leaving a stale Connected state behind.
-      toastError(error, profile ? `Couldn't cleanly disconnect from ${profile.name}` : "Disconnect failed");
-    }
-    useTerminals.getState().dropSessionTabs(sid);
-    set((s) => {
-      const sessions = s.sessions.filter((x) => x.sessionId !== sid);
-      const profiles = target?.ephemeral && !sessions.some((x) => x.profileId === target.profileId)
-        ? s.profiles.filter((p) => p.id !== target.profileId)
-        : s.profiles;
-      // If we closed the focused session, fall back to the most recent one.
-      let activeSessionId = s.activeSessionId;
-      let activeProfileId = s.activeProfileId;
-      if (s.activeSessionId === sid) {
-        const next = sessions[sessions.length - 1] ?? null;
-        activeSessionId = next?.sessionId ?? null;
-        activeProfileId = next?.profileId ?? null;
+
+    // Odgoda do mikroreda omogućuje registraciju zaključavanja prije IPC-a.
+    const operation = Promise.resolve().then(async () => {
+      const profile = get().profiles.find((p) => p.id === target.profileId);
+      let confirmed = false;
+      try {
+        await ipc.disconnect(sid);
+        confirmed = true;
+      } catch (error) {
+        // A dropped/broken transport may make the backend disconnect fail even
+        // though the UI still has to forget the dead session. Surface the real
+        // backend error, then continue the local cleanup instead of failing
+        // silently or leaving a stale Connected state behind.
+        toastError(error, profile ? `Couldn't cleanly disconnect from ${profile.name}` : "Disconnect failed");
       }
-      return { profiles, sessions, activeSessionId, activeProfileId };
+      useTerminals.getState().dropSessionTabs(sid);
+      set((s) => {
+        const sessions = s.sessions.filter((x) => x.sessionId !== sid);
+        const profiles = target?.ephemeral && !sessions.some((x) => x.profileId === target.profileId)
+          ? s.profiles.filter((p) => p.id !== target.profileId)
+          : s.profiles;
+        // If we closed the focused session, fall back to the most recent one.
+        let activeSessionId = s.activeSessionId;
+        let activeProfileId = s.activeProfileId;
+        if (s.activeSessionId === sid) {
+          const next = sessions[sessions.length - 1] ?? null;
+          activeSessionId = next?.sessionId ?? null;
+          activeProfileId = next?.profileId ?? null;
+        }
+        return { profiles, sessions, activeSessionId, activeProfileId };
+      });
+      syncBridgeActiveSession(get().activeSessionId);
+      // Lokalno čišćenje nije dokaz da je nativni IPC zatvorio transport.
+      if (confirmed) toast.info("Disconnected", profile?.name);
+    }).finally(() => {
+      pendingDisconnections.delete(sid);
     });
-    syncBridgeActiveSession(get().activeSessionId);
-    toast.info("Disconnected", profile?.name);
+    pendingDisconnections.set(sid, operation);
+    return operation;
   },
 
   setActiveSession: (sessionId) => {
