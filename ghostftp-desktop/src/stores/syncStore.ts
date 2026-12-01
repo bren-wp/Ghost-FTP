@@ -28,6 +28,13 @@ function enqueueSync<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+function enqueueMutation(operation: () => Promise<void>): Promise<void> {
+  // A refresh requested after this mutation belongs after it, not to an
+  // earlier queued read. Only adjacent, not-yet-started reads may coalesce.
+  queuedRefresh = null;
+  return enqueueSync(operation);
+}
+
 export const useSync = create<SyncStoreState>((set, get) => ({
   pairs: [],
   loaded: false,
@@ -50,7 +57,7 @@ export const useSync = create<SyncStoreState>((set, get) => ({
   refresh: () => {
     if (queuedRefresh) return queuedRefresh;
     const pending = enqueueSync(async () => {
-      queuedRefresh = null;
+      if (queuedRefresh === pending) queuedRefresh = null;
       try {
         set({ pairs: await ipc.folderSyncList(), loaded: true });
       } catch (error) {
@@ -65,19 +72,19 @@ export const useSync = create<SyncStoreState>((set, get) => ({
     return pending;
   },
 
-  upsert: (pair) => enqueueSync(async () => {
+  upsert: (pair) => enqueueMutation(async () => {
     const pairs = await ipc.folderSyncUpsert(pair);
     set({ pairs, loaded: true });
     toast.success(pair.id ? "Sync pair updated" : "Sync pair created", pair.name);
   }),
 
-  remove: (id) => enqueueSync(async () => {
+  remove: (id) => enqueueMutation(async () => {
     set({ pairs: await ipc.folderSyncRemove(id), loaded: true });
   }),
 
   setEnabled: async (id, enabled) => {
     try {
-      await enqueueSync(async () => {
+      await enqueueMutation(async () => {
         set({ pairs: await ipc.folderSyncSetEnabled(id, enabled), loaded: true });
       });
     } catch (error) {
@@ -86,7 +93,7 @@ export const useSync = create<SyncStoreState>((set, get) => ({
     }
   },
 
-  syncNow: (id) => enqueueSync(async () => {
+  syncNow: (id) => enqueueMutation(async () => {
     set({ pairs: await ipc.folderSyncSyncNow(id), loaded: true });
   }),
 }));

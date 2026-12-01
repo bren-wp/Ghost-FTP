@@ -136,3 +136,26 @@ test("failed toggle propagates and refreshes the actual native state", async () 
   assert.equal(useSync.getState().pairs[0].enabled, true);
   assert.deepEqual(errors, []);
 });
+
+test("refreshes on opposite sides of a queued mutation never coalesce", async () => {
+  const before = deferred();
+  const changed = deferred();
+  const after = deferred();
+  const first = useSync.getState().refresh();
+  const mutation = useSync.getState().remove("b");
+  const second = useSync.getState().refresh();
+  assert.notEqual(first, second);
+  await tick();
+  assert.deepEqual(calls.splice(0), [["list"]]);
+  before.resolve([{id:"b"}]);
+  await first;
+  await tick();
+  assert.deepEqual(calls.splice(0), [["remove", "b"]]);
+  changed.resolve([]);
+  await mutation;
+  await tick();
+  assert.deepEqual(calls.splice(0), [["list"]]);
+  after.resolve([{id:"new"}]);
+  await second;
+  assert.deepEqual(useSync.getState().pairs, [{id:"new"}]);
+});
