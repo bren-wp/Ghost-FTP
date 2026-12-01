@@ -322,8 +322,13 @@ pub(crate) fn chmod_local_recursive(path: &str, mode: u32) -> anyhow::Result<()>
     }
 
     fn visit(file: &File, mode: u32, depth: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(depth <= 128, "recursive permissions exceeded safe traversal depth");
-        let meta = file.metadata().context("inspect pinned permission target")?;
+        anyhow::ensure!(
+            depth <= 128,
+            "recursive permissions exceeded safe traversal depth"
+        );
+        let meta = file
+            .metadata()
+            .context("inspect pinned permission target")?;
         anyhow::ensure!(
             meta.is_file() || meta.is_dir(),
             "recursive permissions refuse symbolic links and special filesystem nodes"
