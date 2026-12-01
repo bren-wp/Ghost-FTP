@@ -10,6 +10,7 @@ interface Props {
   sessionId: SessionId | null;
   onClose: () => void;
   canChmod?: boolean;
+  canRecursiveChmod?: boolean;
   canDuplicate?: boolean;
   onApplied?: () => void;
   onOpenContainingFolder?: () => void;
@@ -17,7 +18,7 @@ interface Props {
 
 type Tab = "general" | "checksums";
 
-export function PropertiesModal({ entry, sessionId, canChmod = false, canDuplicate = false, onClose, onApplied, onOpenContainingFolder }: Props) {
+export function PropertiesModal({ entry, sessionId, canChmod = false, canRecursiveChmod = false, canDuplicate = false, onClose, onApplied, onOpenContainingFolder }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const { fs, formatError } = useFileUi();
@@ -47,7 +48,7 @@ export function PropertiesModal({ entry, sessionId, canChmod = false, canDuplica
   const canApplyPermissions =
     Boolean(sessionId) && canChmod &&
     entry.mode != null &&
-    (mode !== initialMode || (recursive && isDir));
+    (mode !== initialMode || (recursive && isDir && canRecursiveChmod));
 
   const apply = async () => {
     if (!sessionId || entry.mode == null || !canApplyPermissions || operationRef.current) return;
@@ -55,7 +56,7 @@ export function PropertiesModal({ entry, sessionId, canChmod = false, canDuplica
     setBusy(true); setError(null);
     try {
       if (recursive && isDir) {
-        if (!fs.chmodRecursive) throw new Error("Recursive permissions are not supported by this backend.");
+        if (!canRecursiveChmod || !fs.chmodRecursive) throw new Error("Recursive permissions are not supported by this backend.");
         await fs.chmodRecursive(sessionId, entry.path, mode);
       } else {
         await fs.chmod(sessionId, entry.path, mode);
@@ -109,10 +110,10 @@ export function PropertiesModal({ entry, sessionId, canChmod = false, canDuplica
             <div className="mb-2 text-[12px] font-semibold text-text-muted">Advanced</div>
             {isDir && (
               <CheckRow
-                label="Apply permissions recursively to all files and folders"
+                label={canRecursiveChmod ? "Apply permissions recursively (stops on unsafe entries or errors)" : "Recursive permissions unavailable on this connection"}
                 checked={recursive}
                 onChange={setRecursive}
-                disabled={!canChmod || entry.mode == null || !fs.chmodRecursive || busy || checksumBusy}
+                disabled={!canRecursiveChmod || !canChmod || entry.mode == null || !fs.chmodRecursive || busy || checksumBusy}
               />
             )}
             <StatusRow label="Transfer timestamps" value="Controlled by the transfer backend" />

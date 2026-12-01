@@ -1690,101 +1690,35 @@ pub async fn chmod_path(
     fs.chmod(&path, mode).await.map_err(GhostFTPError::from)
 }
 
-/// Apply chmod recursively when the backend can guarantee safe recursive
-/// semantics. Local paths use walkdir; SSH/SFTP uses the remote chmod command.
-/// Other protocols return an explicit unsupported error instead of pretending
-/// the recursive option succeeded.
+/// Recursive permissions require a backend with confined native traversal.
+/// Remote shell recursion is not admitted without equivalent guarantees.
 #[tauri::command]
 pub async fn chmod_path_recursive(
     session_id: String,
     path: String,
     mode: u32,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || matches!(trimmed, "." | "..") || mode > 0o777 {
+    if path.trim().is_empty() || matches!(path.trim(), "." | "..") || mode > 0o777 {
         return Err(
             "Recursive permissions require a named path and a POSIX mode between 000 and 777"
                 .into(),
         );
     }
-    if session_id == LOCAL_SESSION {
-        let path_for_task = path.clone();
-        return tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let root = Path::new(&path_for_task);
-            if root.parent().is_none() && root.has_root() {
-                return Err("Recursive permissions refuse the local filesystem root".into());
-            }
-            if !root.exists() {
-                return Err(format!("{path_for_task} does not exist"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let apply = |candidate: &Path| -> Result<(), String> {
-                    let mut permissions = std::fs::metadata(candidate).map_err(err)?.permissions();
-                    permissions.set_mode(mode);
-                    std::fs::set_permissions(candidate, permissions).map_err(err)
-                };
-                fn recurse(
-                    path: &Path,
-                    apply: &dyn Fn(&Path) -> Result<(), String>,
-                ) -> Result<(), String> {
-                    apply(path)?;
-                    if path.is_dir() {
-                        for child in std::fs::read_dir(path).map_err(err)? {
-                            let child = child.map_err(err)?;
-                            let child_path = child.path();
-                            if child.file_type().map_err(err)?.is_symlink() {
-                                apply(&child_path)?;
-                            } else {
-                                recurse(&child_path, apply)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                recurse(root, &apply)
-            }
-            #[cfg(not(unix))]
-            {
-                Err("Recursive POSIX permissions are not supported on this local platform".into())
-            }
+    if session_id != LOCAL_SESSION {
+        return Err("Secure recursive permissions are not supported by this remote backend".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::remotefs::local::chmod_local_recursive(&path, mode).map_err(err)
         })
         .await
-        .map_err(err)?;
+        .map_err(err)?
     }
-
-    let session = state
-        .sessions
-        .get(&session_id)
-        .await
-        .ok_or_else(|| format!("session {session_id} not found"))?;
-    match &*session {
-        Session::Ssh(ssh) => {
-            let out = ssh
-                .exec(&format!(
-                    "chmod -R {:o} -- {}",
-                    mode & 0o777,
-                    sh_quote(&path)
-                ))
-                .await
-                .map_err(err)?;
-            if out.exit_code == Some(0) {
-                Ok(())
-            } else {
-                let message = out.stderr.trim();
-                Err(if message.is_empty() {
-                    "recursive chmod failed".into()
-                } else {
-                    message.into()
-                })
-            }
-        }
-        _ => Err(
-            "Recursive permissions are supported only for local files and SFTP/SSH connections"
-                .into(),
-        ),
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Recursive POSIX permissions are not supported on this local platform".into())
     }
 }
 

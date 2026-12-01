@@ -45,3 +45,7 @@ Native acceptance, all 24 development phases, 24 localizations and 19 package ty
 - Properties: capability-gated permissions/duplicate, immediate operation lock, error formatter, old checksum clearing; native acceptance NOT RUN.
 - Multi-delete: stop at first failure or changed scope, count completed operations, refresh real contents and require fresh selection; four isolated tests added (NOT RUN).
 - Recursive chmod backend requires separate native security audit, including symlink handling. No claim of full security acceptance.
+
+## Native recursive permissions — confined Linux candidate
+
+The previous local recursive path followed links and applied parent permissions before children. New Linux implementation opens every root component without symlinks, uses pinned child descriptors and openat2 with NO_XDEV/NO_SYMLINKS/BENEATH, rejects special nodes and multiply-linked files, and applies directory permissions postorder. On an unsafe entry, unavailable kernel primitive, or OS failure, recursion returns an error; prior successful changes are not rolled back. Concurrent external namespace changes and hard-link creation remain limitations; this is not transactional. Remote recursion is explicitly unavailable until equivalent guarantees exist; ordinary chmod remains supported by existing backends. Three native regression tests added; NOT RUN pending CI. Windows/Linux end-to-end UI acceptance remains NOT RUN.

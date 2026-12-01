@@ -1326,6 +1326,7 @@ export function FilePane({
           entry={modal.entry}
           sessionId={sessionId}
           canChmod={caps?.canChmod === true}
+          canRecursiveChmod={sessionId === LOCAL_SESSION && caps?.canChmod === true}
           canDuplicate={sessionId === LOCAL_SESSION || caps?.hasShell === true}
           onApplied={() => void load(path)}
           onOpenContainingFolder={() => {
