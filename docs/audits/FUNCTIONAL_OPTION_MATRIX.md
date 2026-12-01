@@ -34,7 +34,7 @@ The original v0.99.96 session-store regressions passed in Quality CI run [467472
 | Retry | transfersStore | transferRetry | commands::transfer_retry → recovery profile / transfers | NOT RUN: stale credentials, reconnect |
 | Scheduled retry | transferScheduleStore | transferRetry | commands::transfer_retry | FAIL baseline: old pending occurrence may disarm edited schedule; revision guard added in work branch; tests NOT RUN |
 | External / built-in editor | fileUiAdapter / editorStore | startEdit / stopEdit | native editor commands (full lifecycle audit pending) | PARTIAL: frontend mapping confirmed; crash draft and remote conflict NOT RUN |
-| Sync pair CRUD / run | syncStore | folderSyncList / Upsert / Remove / SetEnabled / SyncNow | foldersync command surface (full backend audit pending) | NOT RUN: delayed response ordering, restart, conflict |
+| Sync pair CRUD / run | syncStore | folderSyncList / Upsert / Remove / SetEnabled / SyncNow | foldersync command surface (full backend audit pending) | FAIL baseline: overlapping whole-list snapshots can restore stale pairs; serialized operations, queued refresh coalescing and startup subscription added; four regression tests pending |
 | View modes and sort | FileUiBridge / settingsStore | settings persistence (full route audit pending) | native DB settings (full route audit pending) | NOT RUN: persistence, narrow window, keyboard |
 | Remaining UI, cloud, security, updater, terminal, accessibility, localization | inventory pending | inventory pending | inventory pending | NOT RUN |
 

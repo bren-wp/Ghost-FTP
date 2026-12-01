@@ -16,53 +16,77 @@ interface SyncStoreState {
   syncNow: (id: string) => Promise<void>;
 }
 
+// All commands return complete snapshots, not individual pair patches.
+// Apply reads and mutations in request order; a rejected operation must not
+// block subsequent work. Coalesce only refreshes that have not started yet.
+let syncTail: Promise<void> = Promise.resolve();
+let queuedRefresh: Promise<void> | null = null;
+
+function enqueueSync<T>(operation: () => Promise<T>): Promise<T> {
+  const result = syncTail.then(operation);
+  syncTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 export const useSync = create<SyncStoreState>((set, get) => ({
   pairs: [],
   loaded: false,
 
   init: async () => {
-    if (!get().loaded) {
-      try {
-        set({ pairs: await ipc.folderSyncList(), loaded: true });
-      } catch (error) {
-        set({ loaded: false });
-        toastError(error, "Couldn't load Sync & Backup");
-      }
-    }
+    // Subscribe before reading the initial snapshot so events that arrive
+    // during startup cannot be missed. Refresh again after a remount.
     const un = await onFolderSyncChanged(() => {
       void get().refresh();
     });
-    return un;
-  },
-
-  refresh: async () => {
     try {
-      set({ pairs: await ipc.folderSyncList(), loaded: true });
+      await get().refresh();
+      return un;
     } catch (error) {
-      toastError(error, "Couldn't refresh Sync & Backup");
+      un();
+      throw error;
     }
   },
 
-  upsert: async (pair) => {
-    const pairs = await ipc.folderSyncUpsert(pair);
-    set({ pairs });
-    toast.success(pair.id ? "Sync pair updated" : "Sync pair created", pair.name);
+  refresh: () => {
+    if (queuedRefresh) return queuedRefresh;
+    const pending = enqueueSync(async () => {
+      queuedRefresh = null;
+      try {
+        set({ pairs: await ipc.folderSyncList(), loaded: true });
+      } catch (error) {
+        if (!get().loaded) {
+          toastError(error, "Couldn't load Sync & Backup");
+        } else {
+          toastError(error, "Couldn't refresh Sync & Backup");
+        }
+      }
+    });
+    queuedRefresh = pending;
+    return pending;
   },
 
-  remove: async (id) => {
-    set({ pairs: await ipc.folderSyncRemove(id) });
-  },
+  upsert: (pair) => enqueueSync(async () => {
+    const pairs = await ipc.folderSyncUpsert(pair);
+    set({ pairs, loaded: true });
+    toast.success(pair.id ? "Sync pair updated" : "Sync pair created", pair.name);
+  }),
+
+  remove: (id) => enqueueSync(async () => {
+    set({ pairs: await ipc.folderSyncRemove(id), loaded: true });
+  }),
 
   setEnabled: async (id, enabled) => {
     try {
-      set({ pairs: await ipc.folderSyncSetEnabled(id, enabled) });
+      await enqueueSync(async () => {
+        set({ pairs: await ipc.folderSyncSetEnabled(id, enabled), loaded: true });
+      });
     } catch (error) {
       void get().refresh();
       throw error;
     }
   },
 
-  syncNow: async (id) => {
-    set({ pairs: await ipc.folderSyncSyncNow(id) });
-  },
+  syncNow: (id) => enqueueSync(async () => {
+    set({ pairs: await ipc.folderSyncSyncNow(id), loaded: true });
+  }),
 }));
