@@ -21,7 +21,7 @@ The original v0.99.96 session-store regressions passed in Quality CI run [467472
 | List / refresh directory | FilePane / fileUiAdapter | listDirectory | commands::list_directory → fs.list_dir | NOT RUN: navigation, errors, 10k entries |
 | Capability gating | FilePane / fileUiAdapter | capabilities | commands::capabilities → fs.capabilities | NOT RUN: per-protocol capability matrix |
 | Rename | FilePane / fileUiAdapter | renamePath | commands::rename_path → fs.rename | FAIL baseline: relative paths could become absolute; sibling resolver and leaf validation added; native no-overwrite/case-only acceptance NOT RUN |
-| Delete | FilePane / fileUiAdapter | deletePath | commands::delete_path → fs.delete | NOT RUN: recursive, multi-select, symlink |
+| Delete | FilePane / fileUiAdapter | deletePath | commands::delete_path → fs.delete | FAIL baseline: partial batch failure left stale rows and original retry selection; sequential fail-stop/count + refresh and session scope guard added; native symlink and multi-select acceptance NOT RUN |
 | New directory | FilePane / fileUiAdapter | createDirectory | commands::create_directory → fs.create_dir | FAIL baseline: arbitrary path fragments accepted by UI; leaf validation added; native permission errors NOT RUN |
 | Permissions | FilePane / fileUiAdapter | chmodPath / chmodPathRecursive | commands::chmod_path / chmod_path_recursive | FAIL baseline: partial octal input accepted and mode zero displayed as 644; strict parser and zero handling added; native protocol support NOT RUN |
 | Checksum | fileUiAdapter | checksumPath | commands::checksum_path | NOT RUN: known SHA-256, unsupported provider |
@@ -39,3 +39,9 @@ The original v0.99.96 session-store regressions passed in Quality CI run [467472
 | Remaining UI, cloud, security, updater, terminal, accessibility, localization | inventory pending | inventory pending | inventory pending | NOT RUN |
 
 Native acceptance, all 24 development phases, 24 localizations and 19 package types remain mandatory. No claims of complete functionality or production readiness are made.
+
+## File Properties and destructive actions — v0.99.97 candidate
+
+- Properties: capability-gated permissions/duplicate, immediate operation lock, error formatter, old checksum clearing; native acceptance NOT RUN.
+- Multi-delete: stop at first failure or changed scope, count completed operations, refresh real contents and require fresh selection; four isolated tests added (NOT RUN).
+- Recursive chmod backend requires separate native security audit, including symlink handling. No claim of full security acceptance.

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { useEffect, useMemo, useState, useCallback, useRef, useLayoutEffect } from "react";
 import {
   ArrowUp,
   ArrowLeft,
@@ -55,6 +55,7 @@ import { FileListSkeleton } from "./Skeleton";
 import { EmptyState } from "./EmptyState";
 import { Thumbnail } from "./Thumbnail";
 import { childPath, isWindowsPath, parsePermissionMode, siblingPath } from "../lib/fileOperationPaths";
+import { deleteBatch } from "../lib/deleteBatch";
 
 const DRAG_MIME = "application/x-ghostftp";
 
@@ -189,6 +190,16 @@ export function FilePane({
   // Latest listing request owns this pane. A slower result from an earlier
   // directory, connection or refresh may not replace newer visible files.
   const listingRequestId = useRef(0);
+  const scope = useMemo(() => ({ sessionId, path, fs }), [sessionId, path, fs]);
+  const activeScope = useRef<typeof scope | null>(scope);
+  useLayoutEffect(() => {
+    activeScope.current = scope;
+    setMenu(null);
+    setModal(null);
+    return () => { activeScope.current = null; };
+  }, [scope]);
+  const isCurrentScope = () => activeScope.current === scope;
+  const closeModal = () => { if (isCurrentScope()) setModal(null); };
 
   const history = usePathHistory(path, onPathChange);
 
@@ -208,6 +219,7 @@ export function FilePane({
 
   const load = useCallback(
     async (p: string) => {
+      if (activeScope.current !== scope) return;
       const requestId = ++listingRequestId.current;
       // Never keep rows/actions from the previous directory visible while a
       // different listing is being resolved (or after it fails).
@@ -233,7 +245,7 @@ export function FilePane({
         }
       }
     },
-    [sessionId, fs]
+    [sessionId, fs, scope]
   );
 
   useEffect(() => {
@@ -252,6 +264,7 @@ export function FilePane({
       setCaps(null);
       return;
     }
+    setCaps(null);
     let cancelled = false;
     fs.capabilities(sessionId).then(
       (c) => {
@@ -873,32 +886,33 @@ export function FilePane({
   // --- File op handlers ---
 
   const doRename = async (entry: DirEntry, newName: string) => {
-    if (!sessionId) return;
+    if (!sessionId || !isCurrentScope()) throw new Error("The active location changed.");
     try {
       const to = siblingPath(entry.path, newName);
       await fs.rename(sessionId, entry.path, to);
       await load(path);
     } catch (e) {
-      setError(errorText(e));
+      if (isCurrentScope()) setError(errorText(e));
       throw e;
     }
   };
 
   const doDelete = async (items: DirEntry[]) => {
-    if (!sessionId) return;
-    try {
-      for (const it of items) {
-        await fs.remove(sessionId, it.path, it.kind === "directory");
-      }
-      await load(path);
-    } catch (e) {
-      setError(errorText(e));
-      throw e;
+    if (!sessionId || !isCurrentScope()) throw new Error("The active location changed.");
+    const result = await deleteBatch(items, (it) =>
+      fs.remove(sessionId, it.path, it.kind === "directory"), isCurrentScope);
+    if (!isCurrentScope()) return;
+    // A partially successful batch is never retried against the original
+    // selection. Refresh actual directory contents and require fresh selection.
+    closeModal();
+    await load(path);
+    if (result.failure && isCurrentScope()) {
+      setError(`Deleted ${result.deleted} of ${items.length} items. ${errorText(result.failure.error)}`);
     }
   };
 
   const doDuplicate = async (entry: DirEntry) => {
-    if (!sessionId || !fs.duplicate) return;
+    if (!sessionId || !fs.duplicate || !isCurrentScope()) return;
     try {
       await fs.duplicate(sessionId, entry.path, entry.kind);
       await load(path);
@@ -908,18 +922,18 @@ export function FilePane({
   };
 
   const doMkdir = async (name: string) => {
-    if (!sessionId) return;
+    if (!sessionId || !isCurrentScope()) throw new Error("The active location changed.");
     try {
       await fs.mkdir(sessionId, childPath(path, name));
       await load(path);
     } catch (e) {
-      setError(errorText(e));
+      if (isCurrentScope()) setError(errorText(e));
       throw e;
     }
   };
 
   const doChmod = async (entry: DirEntry, modeText: string) => {
-    if (!sessionId) return;
+    if (!sessionId || !isCurrentScope()) throw new Error("The active location changed.");
     const mode = parsePermissionMode(modeText);
     if (mode === null) {
       const error = new Error(`invalid mode "${modeText}" — use octal like 755`);
@@ -930,7 +944,7 @@ export function FilePane({
       await fs.chmod(sessionId, entry.path, mode);
       await load(path);
     } catch (e) {
-      setError(errorText(e));
+      if (isCurrentScope()) setError(errorText(e));
       throw e;
     }
   };
@@ -1279,7 +1293,7 @@ export function FilePane({
           label="New name"
           initialValue={modal.entry.name}
           okLabel="Rename"
-          onClose={() => setModal(null)}
+          onClose={closeModal}
           onSubmit={(v) => doRename(modal.entry, v)}
         />
       )}
@@ -1289,7 +1303,7 @@ export function FilePane({
           label={`In ${path}`}
           initialValue=""
           okLabel="Create"
-          onClose={() => setModal(null)}
+          onClose={closeModal}
           onSubmit={(v) => doMkdir(v)}
         />
       )}
@@ -1303,7 +1317,7 @@ export function FilePane({
               : "644"
           }
           okLabel="Apply"
-          onClose={() => setModal(null)}
+          onClose={closeModal}
           onSubmit={(v) => doChmod(modal.entry, v)}
         />
       )}
@@ -1311,6 +1325,8 @@ export function FilePane({
         <PropertiesModal
           entry={modal.entry}
           sessionId={sessionId}
+          canChmod={caps?.canChmod === true}
+          canDuplicate={sessionId === LOCAL_SESSION || caps?.hasShell === true}
           onApplied={() => void load(path)}
           onOpenContainingFolder={() => {
             const normalized = modal.entry.path.replace(/[\\/]+$/, "");
@@ -1319,7 +1335,7 @@ export function FilePane({
             onPathChange(parent);
             setModal(null);
           }}
-          onClose={() => setModal(null)}
+          onClose={closeModal}
         />
       )}
       {modal?.type === "delete" && (
@@ -1346,7 +1362,7 @@ export function FilePane({
           }
           destructive
           confirmLabel="Delete"
-          onClose={() => setModal(null)}
+          onClose={closeModal}
           onConfirm={() => doDelete(modal.entries)}
         />
       )}
