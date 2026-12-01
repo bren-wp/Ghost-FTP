@@ -11,6 +11,7 @@ import { useSettings } from "@/stores/settingsStore";
 import { toast } from "@/stores/toastStore";
 import { LOCAL_SESSION, type DirEntry } from "@/lib/types";
 import { toastError } from "@/lib/errors";
+import { resolveDownloadDestination } from "@/lib/downloadDestination";
 
 // Single-pane file browser: the active server is the main view. Uploads go
 // through a native OS picker (Upload button); downloads land in the Downloads
@@ -70,18 +71,12 @@ export function FileBrowser() {
 
   // Download destination: the setting if present, else the OS Downloads dir.
   const downloadsRef = useRef<string | null>(null);
-  const resolveDest = async (): Promise<string | null> => {
-    if (defaultDownloadFolder) return defaultDownloadFolder;
-    if (downloadsRef.current == null) {
-      try {
-        downloadsRef.current = await downloadDir();
-      } catch (error) {
-        downloadsRef.current = "";
-        toastError(error, "Couldn't resolve the Downloads folder");
-      }
-    }
-    return downloadsRef.current || null;
-  };
+  const resolveDest = () => resolveDownloadDestination(
+    defaultDownloadFolder,
+    downloadsRef,
+    downloadDir,
+    (error) => toastError(error, "Couldn't resolve the Downloads folder"),
+  );
 
   // What the single pane shows: the local filesystem, or the active server.
   const target = browseLocal ? LOCAL_SESSION : serverSid;
