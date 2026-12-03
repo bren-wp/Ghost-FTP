@@ -62,3 +62,5 @@ New explicit wire operation, capability defaults false for older agents, both gl
 ## Native background retry scheduler — v0.99.98 candidate
 
 New Rust scheduler uses SQLite compare-and-set records, native local calendar, durable occurrence claim before transfer retry, update admission gate and conditional outcome publication. No replay of an already claimed occurrence after restart. Supports failed/canceled transfer retries only; no OS service when desktop process is closed. Native calendar and CAS tests added (NOT RUN). Full real-protocol scheduled transfer acceptance remains pending.
+
+- Unknown claimed outcome blocks subsequent automatic occurrences until explicit user action; stale UI polling cannot replace a newer persisted revision. Existing protocol E2E and full native regression acceptance must be repeated at the new HEAD.

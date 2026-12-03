@@ -146,7 +146,7 @@ export function initTransferScheduler() {
     try {
       const record = await ipc.transferScheduleGet();
       const state = useTransferSchedule.getState();
-      if (!stopped && !state.saving && record && record.revision !== state.revision) adopt(record);
+      if (!stopped && !state.saving && record && (state.revision === null || record.revision > state.revision)) adopt(record);
     } catch (error) {
       console.warn("Could not refresh the transfer schedule", messageOf(error));
     } finally { polling = false; }

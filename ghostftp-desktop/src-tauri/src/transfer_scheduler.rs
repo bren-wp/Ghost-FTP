@@ -129,7 +129,11 @@ pub async fn transfer_schedule_save(
     config.calendar().map_err(|e| e.to_string())?;
     if config.armed {
         let id = config.transfer_id.as_deref().ok_or("Missing transfer")?;
-        let target = state.transfers.get(id).await.ok_or("Transfer no longer exists")?;
+        let target = state
+            .transfers
+            .get(id)
+            .await
+            .ok_or("Transfer no longer exists")?;
         if !matches!(target.status, TransferStatus::Error | TransferStatus::Canceled) {
             return Err("Only failed or canceled transfers can be scheduled for retry".into());
         }
@@ -143,8 +147,12 @@ pub async fn transfer_schedule_save(
         revision: next_revision(expected_revision.unwrap_or(0)).map_err(|e| e.to_string())?,
         outcome: "saved".into(),
     };
-    if !write_record(&state.db, prior.as_ref().map(|(raw, _)| raw.as_str()), &record)
-        .map_err(|_| "Could not persist the native transfer schedule")?
+    if !write_record(
+        &state.db,
+        prior.as_ref().map(|(raw, _)| raw.as_str()),
+        &record,
+    )
+    .map_err(|_| "Could not persist the native transfer schedule")?
     {
         return Err("The schedule changed; reload it before saving".into());
     }
@@ -156,6 +164,10 @@ async fn tick(app: &AppHandle) -> Result<()> {
     let Some((raw, mut record)) = read_record(&state.db)? else {
         return Ok(());
     };
+    // Nepoznat ishod nakon pada zahtijeva izričitu korisničku odluku.
+    if record.outcome == "claimed" {
+        return Ok(());
+    }
     let Some(due) = record.config.due(Local::now())? else {
         return Ok(());
     };

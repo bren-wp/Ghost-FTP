@@ -831,7 +831,7 @@ export function TransferCenterDialog({ onClose }: Props) {
             {scheduleOutcome && scheduleOutcome !== "saved" && (
               <div role="status" className="mt-2 text-[10.5px] text-text-muted">
                 {({
-                  claimed: "Previous attempt outcome is unknown. Check the transfer before retrying.",
+                  claimed: "Retry admission is in progress or its outcome is unknown. Check the transfer before retrying.",
                   queued: "Scheduled retry admitted to the transfer queue.",
                   failed: "Scheduled retry failed to start. Check the transfer.",
                   alreadyActive: "Transfer was already active.",
