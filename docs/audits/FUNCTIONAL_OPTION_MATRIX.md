@@ -68,3 +68,5 @@ New Rust scheduler uses SQLite compare-and-set records, native local calendar, d
 - Candidate CI failure: old static UI contract referenced the retired frontend scheduler control and rustfmt rejected formatting. Updated contract to require native arm/disarm and eligibility guards, applied reported formatting, and added real on-disk SQLite reopen regression for durable claims (NOT RUN).
 
 - Secure completed-transfer recurrence candidate: explicit Schedule & Replace, original overwrite permission and same live session identity required, refresh source size and clear old progress/delta, no reconnect for recurrence, refuse unfinished prior worker, stop recurrence on admission failure. Retry of failed/canceled transfers retains separate behavior. Real recurring protocol E2E NOT RUN; restart requires a new schedule with original transfer session, multi-job and OS service remain open.
+
+- Repeat schedules persist the exact ephemeral connection ID, not only the editable saved profile ID. A changed/recreated session requires a fresh schedule, and no new session is created automatically for this repeat path.

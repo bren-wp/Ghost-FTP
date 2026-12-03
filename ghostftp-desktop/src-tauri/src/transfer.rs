@@ -1925,7 +1925,7 @@ impl TransferManager {
         &self,
         id: &str,
         sessions: &crate::session::SessionManager,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let info = self
             .retry
             .lock()
@@ -1946,15 +1946,10 @@ impl TransferManager {
             } => (session, *allow_replace),
         };
         anyhow::ensure!(allow_replace, "Original transfer did not authorize overwrite");
-        let live = sessions
-            .get_by_profile_id(&original.profile().id)
+        sessions
+            .live_session_id(original)
             .await
-            .context("Original connection is not active")?;
-        anyhow::ensure!(
-            Arc::ptr_eq(original, &live),
-            "Original connection changed; create a new schedule"
-        );
-        Ok(())
+            .context("Original connection is not active")
     }
 
     pub(crate) async fn scheduled_repeat(
@@ -1962,15 +1957,16 @@ impl TransferManager {
         id: &str,
         app: &AppHandle,
         sessions: &crate::session::SessionManager,
+        session_id: &str,
     ) -> Result<()> {
-        self.retry_inner(id, app, Some(sessions)).await
+        self.retry_inner(id, app, Some((sessions, session_id))).await
     }
 
     async fn retry_inner(
         self: &Arc<Self>,
         id: &str,
         app: &AppHandle,
-        repeat: Option<&crate::session::SessionManager>,
+        repeat: Option<(&crate::session::SessionManager, &str)>,
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
         let _retry = self.retry_serial.lock().await;
@@ -1986,8 +1982,11 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
-        let repeat_size = if let Some(sessions) = repeat {
-            self.validate_scheduled_repeat(id, sessions).await?;
+        let repeat_size = if let Some((sessions, session_id)) = repeat {
+            anyhow::ensure!(
+                self.validate_scheduled_repeat(id, sessions).await? == session_id,
+                "Original connection changed; create a new schedule"
+            );
             // Pričekaj sljedeći korisnički odobren pokušaj ako prethodni
             // radnik još dovršava čišćenje. Ne prekidamo ga radi rasporeda.
             anyhow::ensure!(
@@ -2006,7 +2005,10 @@ impl TransferManager {
                     metadata.len()
                 }
             };
-            self.validate_scheduled_repeat(id, sessions).await?;
+            anyhow::ensure!(
+                self.validate_scheduled_repeat(id, sessions).await? == session_id,
+                "Original connection changed during preparation"
+            );
             Some(size)
         } else {
             None

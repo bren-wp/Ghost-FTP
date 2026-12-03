@@ -26,6 +26,8 @@ pub struct Record {
     config: Schedule,
     revision: u64,
     outcome: String,
+    #[serde(default)]
+    bound_session: Option<String>,
 }
 
 impl Schedule {
@@ -131,6 +133,7 @@ pub async fn transfer_schedule_save(
     state: State<'_, AppState>,
 ) -> Result<Record, String> {
     config.calendar().map_err(|e| e.to_string())?;
+    let mut bound_session = None;
     if config.armed {
         let id = config.transfer_id.as_deref().ok_or("Missing transfer")?;
         let target = state
@@ -145,11 +148,13 @@ pub async fn transfer_schedule_save(
             ) {
                 return Err("Only terminal transfers can be scheduled for repetition".into());
             }
-            state
-                .transfers
-                .validate_scheduled_repeat(id, &state.sessions)
-                .await
-                .map_err(|e| e.to_string())?;
+            bound_session = Some(
+                state
+                    .transfers
+                    .validate_scheduled_repeat(id, &state.sessions)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
         } else if !matches!(
             target.status,
             TransferStatus::Error | TransferStatus::Canceled
@@ -165,6 +170,7 @@ pub async fn transfer_schedule_save(
         config,
         revision: next_revision(expected_revision.unwrap_or(0)).map_err(|e| e.to_string())?,
         outcome: "saved".into(),
+        bound_session,
     };
     if !write_record(
         &state.db,
@@ -229,11 +235,15 @@ async fn tick(app: &AppHandle) -> Result<()> {
     }
     let claimed = serde_json::to_string(&record)?;
     let result = if record.config.repeat_completed {
-        state
-            .transfers
-            .scheduled_repeat(&id, app, &state.sessions)
-            .await
-            .map_err(|e| e.to_string())
+        if let Some(session_id) = record.bound_session.as_deref() {
+            state
+                .transfers
+                .scheduled_repeat(&id, app, &state.sessions, session_id)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Err("Original connection binding is missing".into())
+        }
     } else {
         crate::commands::transfer_retry(id, app.clone(), app.state::<AppState>()).await
     };
@@ -307,6 +317,7 @@ mod tests {
             config: schedule("daily"),
             revision: 1,
             outcome: "saved".into(),
+            bound_session: None,
         };
         assert!(write_record(&db, None, &first).unwrap());
         assert!(!write_record(&db, None, &first).unwrap());
@@ -331,6 +342,7 @@ mod tests {
                 config: schedule("daily"),
                 revision: 1,
                 outcome: "saved".into(),
+                bound_session: None,
             };
             assert!(write_record(&db, None, &record).unwrap());
             prior = read_record(&db).unwrap().unwrap().0;

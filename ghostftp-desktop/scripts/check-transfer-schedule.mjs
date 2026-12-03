@@ -109,7 +109,8 @@ test("native scheduler owns transfer dispatch and durable occurrence admission",
   assert.ok(native.indexOf("write_record(&state.db, Some(&raw), &record)") < native.indexOf("crate::commands::transfer_retry"));
   assert.ok(native.includes("Some(&claimed)"));
   assert.ok(native.includes("validate_scheduled_repeat"));
-  assert.ok(native.includes("scheduled_repeat(&id, app, &state.sessions)"));
+  assert.ok(native.includes("scheduled_repeat(&id, app, &state.sessions, session_id)"));
+  assert.ok(native.includes("bound_session"));
   assert.ok(frontend.includes("ipc.transferScheduleGet()"));
   assert.ok(!frontend.includes("transfers.retry("));
 });
