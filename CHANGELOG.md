@@ -1,5 +1,11 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.98 — 3 December 2026 (development candidate)
+
+- Preserve legacy transfer schedules if migration persistence fails and retain the loaded configuration if cleanup fails.
+- Refuse unsupported Agent permissions instead of returning success without changing files.
+- Confine Linux Agent single-target permissions to pinned, non-link filesystem objects.
+
 ## 0.99.97 — 1 December 2026 (development candidate)
 
 - Preserve edited transfer schedules during pending retries; retry transient Downloads resolution errors.

@@ -49,3 +49,8 @@ Native acceptance, all 24 development phases, 24 localizations and 19 package ty
 ## Native recursive permissions — confined Linux candidate
 
 The previous local recursive path followed links and applied parent permissions before children. New Linux implementation opens every root component without symlinks, uses pinned child descriptors and openat2 with NO_XDEV/NO_SYMLINKS/BENEATH, rejects special nodes and multiply-linked files, and applies directory permissions postorder. On an unsafe entry, unavailable kernel primitive, or OS failure, recursion returns an error; prior successful changes are not rolled back. Concurrent external namespace changes and hard-link creation remain limitations; this is not transactional. Remote recursion is explicitly unavailable until equivalent guarantees exist; ordinary chmod remains supported by existing backends. Three native regression tests added; NOT RUN pending CI. Windows/Linux end-to-end UI acceptance remains NOT RUN.
+
+## v0.99.98 — scheduler migration and Agent permissions
+
+- FAIL baseline: failed v2 scheduler storage write could delete v1; legacy removal is conditional on successful persistence and cleanup failure no longer discards loaded data. Two regression tests added (NOT RUN).
+- FAIL baseline: non-POSIX Agent chmod reported success without mutation; Linux now validates the mode and target, opens each component without following symlinks, rejects special nodes/hard links and applies permissions to the pinned inode. Unsupported platforms return an error. Two platform-specific native test cases added (NOT RUN). Concurrent external rename/link creation and older agents remain limitations. Remote recursive permissions remain unavailable; no fabricated success.

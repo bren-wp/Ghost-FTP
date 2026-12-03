@@ -49,8 +49,14 @@ function loadSchedule(): TransferScheduleData {
       if (!legacy) return DEFAULTS;
       const parsed = JSON.parse(legacy) as Partial<TransferScheduleData>;
       const migrated = normalize(parsed);
-      persistSchedule(migrated);
-      localStorage.removeItem("ghostftp.transferSchedule.v1");
+      // Stari zapis brišemo tek nakon uspješnog spremanja novog.
+      if (persistSchedule(migrated)) {
+        try {
+          localStorage.removeItem("ghostftp.transferSchedule.v1");
+        } catch (error) {
+          console.warn("Couldn\u0027t remove the migrated transfer schedule", error);
+        }
+      }
       return migrated;
     }
     return normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
@@ -89,9 +95,11 @@ function normalize(input: Partial<TransferScheduleData>): TransferScheduleData {
   };
 }
 
-function persistSchedule(data: TransferScheduleData) {
+function persistSchedule(data: TransferScheduleData): boolean {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    schedulePersistenceWarningShown = false;
+    return true;
   } catch (error) {
     console.warn("Couldn't persist the transfer schedule", error);
     if (!schedulePersistenceWarningShown) {
@@ -101,6 +109,7 @@ function persistSchedule(data: TransferScheduleData) {
         "Ghost FTP couldn't save this schedule, so it may be lost after restart."
       );
     }
+    return false;
   }
 }
 

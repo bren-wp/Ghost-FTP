@@ -137,7 +137,7 @@ impl RemoteFs for AgentFs {
         // — and Android's emulated storage ignores modes, so it's excluded too.
         let os = self.session.system_info.os.as_str();
         Capabilities {
-            can_chmod: os != "windows" && os != "android",
+            can_chmod: os == "linux",
             can_symlink: false,
             can_rename: true,
             has_directories: true,

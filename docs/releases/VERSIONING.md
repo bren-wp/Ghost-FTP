@@ -1,8 +1,8 @@
-> **Ghost FTP v0.99.97 Stable candidate. Previous public release: v0.99.96. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Ghost FTP v0.99.98 Stable candidate. Previous public release: v0.99.97. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP Versioning
 
-Current development edition: **0.99.97 Stable**. Previous published canonical release: **v0.99.96**.
+Current development edition: **0.99.98 Stable**. Previous published canonical release: **v0.99.97**.
 
 Ghost FTP uses semantic versioning with a pre-1.0 development train.
 
@@ -29,9 +29,9 @@ Ghost FTP uses semantic versioning with a pre-1.0 development train.
 
 ## Current cycle
 
-- Active source/release cycle: **0.99.97**
-- Previous canonical release: **0.99.96**
-- Previous source version: **0.99.96** (verified public predecessor).
+- Active source/release cycle: **0.99.98**
+- Previous canonical release: **0.99.97**
+- Previous source version: **0.99.97** (verified public predecessor).
 - Historical versions **0.30.11** and **0.30.12** had merged-but-unpublished source transitions; their provenance remains in the release history.
 - Live publication state: GitHub Releases is authoritative.
 

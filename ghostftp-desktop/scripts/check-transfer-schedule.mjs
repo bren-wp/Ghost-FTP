@@ -136,7 +136,23 @@ const create = initializer => {
   state = initializer(set, get);
   return { getState: get, setState: set };
 };
-const localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const persisted = new Map();
+let failWrite = false;
+let failRemove = false;
+const localStorage = {
+  getItem: key => persisted.get(key) ?? null,
+  setItem: (key, value) => { if (failWrite) throw Error("quota"); persisted.set(key, value); },
+  removeItem: key => { if (failRemove) throw Error("cleanup"); persisted.delete(key); },
+};
+export function seedMigration({writeFails=false, removeFails=false} = {}) {
+  persisted.clear();
+  persisted.set("ghostftp.transferSchedule.v1", JSON.stringify({
+    mode:"daily", date:"2026-01-01", time:"13:00", transferId:"old", armed:true, lastRunAt:123,
+  }));
+  failWrite = writeFails;
+  failRemove = removeFails;
+  return { persisted, retryWrite: () => {failWrite = false;}, clear: () => {persisted.clear(); failWrite=false; failRemove=false;} };
+}
 const toast = { warning: () => {}, success: () => {}, error: () => {} };
 const messageOf = String;
 const useUpdater = { getState: () => ({ status: "idle" }) };
@@ -158,12 +174,12 @@ export function resetScheduler() {
   return { store: useTransferSchedule, calls, retry };
 }
 `;
-const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { runScheduleTick };", {
+const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { runScheduleTick, loadSchedule };", {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   reportDiagnostics: true,
 });
 assert.deepEqual(schedulerModule.diagnostics ?? [], []);
-const { resetScheduler, runScheduleTick } = await import(
+const { resetScheduler, runScheduleTick, loadSchedule, seedMigration } = await import(
   "data:text/javascript;base64," + Buffer.from(schedulerModule.outputText).toString("base64")
 );
 
@@ -204,4 +220,27 @@ test("unchanged one-shot schedule still consumes the occurrence once", async () 
   assert.ok(store.getState().lastRunAt > 0);
   await runScheduleTick();
   assert.deepEqual(calls, ["old"]);
+});
+
+test("failed migration write preserves the legacy schedule for the next startup", () => {
+  const {persisted, retryWrite, clear} = seedMigration({writeFails:true});
+  try {
+    assert.equal(loadSchedule().transferId, "old");
+    assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+    assert.equal(persisted.has("ghostftp.transferSchedule.v2"), false);
+    retryWrite();
+    assert.equal(loadSchedule().lastRunAt, 123);
+    assert.ok(persisted.has("ghostftp.transferSchedule.v2"));
+    assert.equal(persisted.has("ghostftp.transferSchedule.v1"), false);
+  } finally {clear();}
+});
+
+test("cleanup failure after migration does not replace the loaded schedule with defaults", () => {
+  const {persisted, clear} = seedMigration({removeFails:true});
+  try {
+    assert.equal(loadSchedule().armed, true);
+    assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+    assert.ok(persisted.has("ghostftp.transferSchedule.v2"));
+    assert.equal(loadSchedule().transferId, "old");
+  } finally {clear();}
 });

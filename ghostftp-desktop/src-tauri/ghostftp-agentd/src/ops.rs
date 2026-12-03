@@ -523,20 +523,72 @@ async fn rename(from: &str, to: &str) -> Response {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn chmod(path: &str, mode: u32) -> Response {
-    use std::os::unix::fs::PermissionsExt;
-    match tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await {
-        Ok(()) => Response::Ok,
-        Err(e) => Response::error(format!("chmod {path}: {e}")),
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || chmod_pinned(&path, mode)).await {
+        Ok(Ok(())) => Response::Ok,
+        Ok(Err(e)) => Response::error(format!("chmod: {e}")),
+        Err(e) => Response::error(format!("chmod worker: {e}")),
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "linux")]
+fn chmod_pinned(path: &str, mode: u32) -> anyhow::Result<()> {
+    use std::ffi::CString;
+    use std::fs::{File, Permissions};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Component;
+
+    anyhow::ensure!(mode <= 0o777, "invalid POSIX mode");
+    let path = Path::new(path);
+    anyhow::ensure!(
+        path.components().any(|c| matches!(c, Component::Normal(_)))
+            && !path.components().any(|c| c == Component::ParentDir),
+        "chmod refuses root, empty targets and parent traversal"
+    );
+    let mut current = File::open(if path.is_absolute() { "/" } else { "." })?;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            let name = CString::new(name.as_bytes())?;
+            // Otvaramo svaku komponentu bez praćenja simboličkih poveznica.
+            let fd = unsafe {
+                libc::openat(
+                    current.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: openat je vratio novi deskriptor u našem vlasništvu.
+            current = unsafe { File::from_raw_fd(fd) };
+            let metadata = current.metadata()?;
+            anyhow::ensure!(
+                metadata.is_dir() || metadata.is_file(),
+                "chmod refuses symbolic links and special filesystem nodes"
+            );
+        }
+    }
+    let metadata = current.metadata()?;
+    anyhow::ensure!(
+        !metadata.is_file() || metadata.nlink() == 1,
+        "chmod refuses multiply-linked files"
+    );
+    // O_PATH ne podržava fchmod; procfs referencira otvoreni inode.
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", current.as_raw_fd()),
+        Permissions::from_mode(mode),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn chmod(_path: &str, _mode: u32) -> Response {
-    // Windows has no POSIX mode bits; treat as a no-op success so the UI's
-    // chmod affordance (hidden anyway via capabilities) doesn't hard-error.
-    Response::Ok
+    Response::error("Secure POSIX permissions are not supported on this agent platform")
 }
 
 // ---- exec ----
@@ -608,6 +660,42 @@ pub(crate) fn build_command(command: &str) -> tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn agent_chmod_updates_real_files_and_refuses_aliases() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"private").unwrap();
+        assert!(matches!(
+            chmod(file.to_str().unwrap(), 0o600).await,
+            Response::Ok
+        ));
+        let link = dir.path().join("link");
+        symlink(&file, &link).unwrap();
+        assert!(matches!(
+            chmod(link.to_str().unwrap(), 0o777).await,
+            Response::Error { .. }
+        ));
+        std::fs::hard_link(&file, dir.path().join("alias")).unwrap();
+        assert!(matches!(
+            chmod(file.to_str().unwrap(), 0o777).await,
+            Response::Error { .. }
+        ));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn unsupported_agent_chmod_never_reports_success() {
+        assert!(matches!(chmod("unused", 0o644).await, Response::Error { .. }));
+    }
+
 
     #[tokio::test]
     async fn agent_read_file_reports_truncation_only_when_bytes_are_missing() {
