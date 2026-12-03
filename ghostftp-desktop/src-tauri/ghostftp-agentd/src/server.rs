@@ -281,7 +281,8 @@ fn permitted(req: &Request, grant: PeerPermissions) -> bool {
         | Request::DeltaAssemble { .. }
         | Request::CreateDir { .. }
         | Request::Rename { .. }
-        | Request::Chmod { .. } => grant.write,
+        | Request::Chmod { .. }
+        | Request::ChmodRecursive { .. } => grant.write,
         Request::Exec { .. }
         | Request::ExecStart { .. }
         | Request::ExecPoll { .. }
@@ -443,6 +444,7 @@ fn describe(req: &Request) -> &'static str {
         Request::CreateDir { .. } => "mkdir",
         Request::Rename { .. } => "rename",
         Request::Chmod { .. } => "chmod",
+        Request::ChmodRecursive { .. } => "chmod-recursive",
         Request::Exec { .. } => "exec",
         Request::ExecStart { .. } => "exec-start",
         Request::ExecPoll { .. } => "exec-poll",

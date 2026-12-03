@@ -54,3 +54,7 @@ The previous local recursive path followed links and applied parent permissions 
 
 - FAIL baseline: failed v2 scheduler storage write could delete v1; legacy removal is conditional on successful persistence and cleanup failure no longer discards loaded data. Two regression tests added (NOT RUN).
 - FAIL baseline: non-POSIX Agent chmod reported success without mutation; Linux now validates the mode and target, opens each component without following symlinks, rejects special nodes/hard links and applies permissions to the pinned inode. Unsupported platforms return an error. Two platform-specific native test cases added (NOT RUN). Concurrent external rename/link creation and older agents remain limitations. Remote recursive permissions remain unavailable; no fabricated success.
+
+## Remote recursive permissions — native Agent candidate
+
+New explicit wire operation, capability defaults false for older agents, both global and peer write grants required, shared Linux pinned-descriptor engine, no SSH shell fallback. Controller sends at most once and reports unknown/partial result on transport failure. Real encrypted Agent integration tests now exercise success, symlink rejection and read-only denial (NOT RUN). SFTP/FTP and non-Linux agents remain unsupported; partial changes and concurrent external namespace changes remain limitations.

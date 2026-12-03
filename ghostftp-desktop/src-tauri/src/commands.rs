@@ -1038,13 +1038,33 @@ pub async fn list_directory(
     fs.list_dir(&path).await.map_err(err)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCapabilities {
+    #[serde(flatten)]
+    capabilities: Capabilities,
+    can_recursive_chmod: bool,
+}
+
 #[tauri::command]
 pub async fn capabilities(
     session_id: String,
     state: State<'_, AppState>,
-) -> Result<Capabilities, String> {
+) -> Result<FileCapabilities, String> {
     let fs = fs_for(&session_id, &state).await?;
-    Ok(fs.capabilities())
+    let can_recursive_chmod = if session_id == LOCAL_SESSION {
+        cfg!(target_os = "linux")
+    } else {
+        state
+            .sessions
+            .get_agent(&session_id)
+            .await
+            .is_some_and(|agent| agent.system_info.secure_recursive_chmod)
+    };
+    Ok(FileCapabilities {
+        capabilities: fs.capabilities(),
+        can_recursive_chmod,
+    })
 }
 
 /// Largest local file we'll slurp for an image thumbnail. Beyond this the grid
@@ -1691,13 +1711,13 @@ pub async fn chmod_path(
 }
 
 /// Recursive permissions require a backend with confined native traversal.
-/// Remote shell recursion is not admitted without equivalent guarantees.
+/// Udaljeni Agent koristi isti ograničeni nativni obilazak, bez shell fallbacka.
 #[tauri::command]
 pub async fn chmod_path_recursive(
     session_id: String,
     path: String,
     mode: u32,
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     if path.trim().is_empty() || matches!(path.trim(), "." | "..") || mode > 0o777 {
         return Err(
@@ -1706,7 +1726,25 @@ pub async fn chmod_path_recursive(
         );
     }
     if session_id != LOCAL_SESSION {
-        return Err("Secure recursive permissions are not supported by this remote backend".into());
+        use ghostftp_agent_proto::msg::{Request, Response};
+
+        let agent = state
+            .sessions
+            .get_agent(&session_id)
+            .await
+            .filter(|agent| agent.system_info.secure_recursive_chmod)
+            .ok_or_else(|| {
+                "Secure recursive permissions are not supported by this remote backend".to_string()
+            })?;
+        let response = agent
+            .request_once(Request::ChmodRecursive { path, mode })
+            .await
+            .map_err(err)?;
+        return match response {
+            Response::Ok => Ok(()),
+            Response::Error { message, .. } => Err(message),
+            _ => Err("Unexpected recursive permissions response".into()),
+        };
     }
     #[cfg(target_os = "linux")]
     {

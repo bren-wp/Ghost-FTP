@@ -42,6 +42,7 @@ pub async fn handle(req: Request, policy: Policy, jobs: &JobStore) -> Response {
         | Request::CreateDir { .. }
         | Request::Rename { .. }
         | Request::Chmod { .. }
+        | Request::ChmodRecursive { .. }
             if !policy.allow_write =>
         {
             Response::denied("this machine is read-only for remote agents (writes disabled)")
@@ -64,6 +65,7 @@ pub async fn handle(req: Request, policy: Policy, jobs: &JobStore) -> Response {
         Request::CreateDir { path } => create_dir(&path).await,
         Request::Rename { from, to } => rename(&from, &to).await,
         Request::Chmod { path, mode } => chmod(&path, mode).await,
+        Request::ChmodRecursive { path, mode } => chmod_recursive(&path, mode).await,
 
         // --- exec (gated) ---
         Request::Exec { .. } if !policy.allow_exec => {
@@ -148,6 +150,7 @@ pub fn system_info() -> SystemInfo {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
         agentd_version: env!("CARGO_PKG_VERSION").to_string(),
+        secure_recursive_chmod: cfg!(target_os = "linux"),
     }
 }
 
@@ -589,6 +592,27 @@ fn chmod_pinned(path: &str, mode: u32) -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 async fn chmod(_path: &str, _mode: u32) -> Response {
     Response::error("Secure POSIX permissions are not supported on this agent platform")
+}
+
+#[cfg(target_os = "linux")]
+#[path = "../../shared/native_permissions.rs"]
+mod native_permissions;
+
+#[cfg(target_os = "linux")]
+async fn chmod_recursive(path: &str, mode: u32) -> Response {
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || native_permissions::chmod_recursive(&path, mode))
+        .await
+    {
+        Ok(Ok(())) => Response::Ok,
+        Ok(Err(e)) => Response::error(format!("recursive chmod: {e}")),
+        Err(e) => Response::error(format!("recursive chmod worker: {e}")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn chmod_recursive(_path: &str, _mode: u32) -> Response {
+    Response::error("Secure recursive permissions are not supported on this agent platform")
 }
 
 // ---- exec ----
