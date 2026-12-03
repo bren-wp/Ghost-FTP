@@ -823,7 +823,9 @@ impl Db {
         use rusqlite::OptionalExtension;
         let conn = self.conn.lock().unwrap();
         Ok(conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
             .optional()?)
     }
 

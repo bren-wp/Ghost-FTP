@@ -110,7 +110,9 @@ fn write_record(db: &Db, prior: Option<&str>, record: &Record) -> Result<bool> {
 }
 
 fn next_revision(revision: u64) -> Result<u64> {
-    revision.checked_add(1).context("schedule revision exhausted")
+    revision
+        .checked_add(1)
+        .context("schedule revision exhausted")
 }
 
 #[tauri::command]
@@ -134,7 +136,10 @@ pub async fn transfer_schedule_save(
             .get(id)
             .await
             .ok_or("Transfer no longer exists")?;
-        if !matches!(target.status, TransferStatus::Error | TransferStatus::Canceled) {
+        if !matches!(
+            target.status,
+            TransferStatus::Error | TransferStatus::Canceled
+        ) {
             return Err("Only failed or canceled transfers can be scheduled for retry".into());
         }
     }
@@ -175,9 +180,16 @@ async fn tick(app: &AppHandle) -> Result<()> {
     let Ok(_admission) = state.transfers.background_admission() else {
         return Ok(());
     };
-    let id = record.config.transfer_id.clone().context("missing target")?;
+    let id = record
+        .config
+        .transfer_id
+        .clone()
+        .context("missing target")?;
     let status = state.transfers.get(&id).await.map(|row| row.status);
-    let retryable = matches!(status, Some(TransferStatus::Error | TransferStatus::Canceled));
+    let retryable = matches!(
+        status,
+        Some(TransferStatus::Error | TransferStatus::Canceled)
+    );
     let active = matches!(
         status,
         Some(TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused)
@@ -278,5 +290,39 @@ mod tests {
         assert!(write_record(&db, Some(&raw), &first).unwrap());
         assert!(!write_record(&db, Some(&raw), &first).unwrap());
         assert_eq!(read_record(&db).unwrap().unwrap().1.outcome, "claimed");
+    }
+
+    #[test]
+    fn persisted_claim_survives_database_reopen_and_blocks_stale_writer() {
+        let directory = std::env::temp_dir().join(format!(
+            "ghostftp-scheduler-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("ghostftp.db");
+        let prior;
+        {
+            let db = Db::open(&path).unwrap();
+            let mut record = Record {
+                config: schedule("daily"),
+                revision: 1,
+                outcome: "saved".into(),
+            };
+            assert!(write_record(&db, None, &record).unwrap());
+            prior = read_record(&db).unwrap().unwrap().0;
+            record.revision = 2;
+            record.config.last_run_at = 1_798_000_000_000;
+            record.outcome = "claimed".into();
+            assert!(write_record(&db, Some(&prior), &record).unwrap());
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let (_, record) = read_record(&db).unwrap().unwrap();
+            assert_eq!(record.revision, 2);
+            assert_eq!(record.outcome, "claimed");
+            assert_eq!(record.config.last_run_at, 1_798_000_000_000);
+            assert!(!write_record(&db, Some(&prior), &record).unwrap());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
