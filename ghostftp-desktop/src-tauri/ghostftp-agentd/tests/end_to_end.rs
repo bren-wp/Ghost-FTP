@@ -150,8 +150,50 @@ async fn pair_then_exec_and_transfer() {
         Response::SystemInfo(info) => {
             assert!(!info.hostname.is_empty());
             assert!(!info.os.is_empty());
+            assert_eq!(info.secure_recursive_chmod, cfg!(target_os = "linux"));
         }
         other => panic!("expected system info, got {other:?}"),
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let tree = fixture.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let file = tree.join("file");
+        std::fs::write(&file, b"private").unwrap();
+        ch.send(&Request::ChmodRecursive {
+            path: tree.to_string_lossy().into_owned(),
+            mode: 0o700,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ch.recv::<Response>().await.unwrap(), Response::Ok));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let outside = fixture.path().join("outside");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, tree.join("escape")).unwrap();
+        ch.send(&Request::ChmodRecursive {
+            path: tree.to_string_lossy().into_owned(),
+            mode: 0o777,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            ch.recv::<Response>().await.unwrap(),
+            Response::Error { .. }
+        ));
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     // Exec — a command that prints a known token on every platform.
@@ -276,6 +318,17 @@ async fn read_only_policy_denies_exec_and_writes() {
         Response::Error { denied, .. } => assert!(denied, "write should be policy-denied"),
         other => panic!("expected denial, got {other:?}"),
     }
+
+    ch.send(&Request::ChmodRecursive {
+        path: "/tmp/should-not-happen".into(),
+        mode: 0o777,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ch.recv::<Response>().await.unwrap(),
+        Response::Error { denied: true, .. }
+    ));
 
     // Reads still allowed
     ch.send(&Request::SystemInfo).await.unwrap();

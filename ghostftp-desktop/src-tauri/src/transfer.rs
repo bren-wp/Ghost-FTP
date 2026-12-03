@@ -1250,7 +1250,7 @@ impl TransferManager {
         v
     }
 
-    async fn get(&self, id: &str) -> Option<Transfer> {
+    pub(crate) async fn get(&self, id: &str) -> Option<Transfer> {
         self.transfers.lock().await.get(id).cloned()
     }
 
@@ -1286,6 +1286,10 @@ impl TransferManager {
     /// Only explicit user Retry may requeue a canceled/failed transfer. The
     /// status check and reset are atomic with respect to other state updates.
     async fn reset_for_retry(&self, id: &str) -> Result<()> {
+        self.reset_for_new_run(id, None).await
+    }
+
+    async fn reset_for_new_run(&self, id: &str, repeat_size: Option<u64>) -> Result<()> {
         let _ledger = self.ledger_serial.lock().await;
         let snapshot = {
             let mut transfers = self.transfers.lock().await;
@@ -1296,9 +1300,14 @@ impl TransferManager {
                 matches!(
                     transfer.status,
                     TransferStatus::Error | TransferStatus::Canceled
-                ),
-                "only failed or canceled transfers can be retried"
+                ) || (repeat_size.is_some() && transfer.status == TransferStatus::Done),
+                "transfer is not eligible for this retry"
             );
+            if let Some(size) = repeat_size {
+                transfer.size = size;
+                transfer.started_at = now_ts();
+            }
+            transfer.delta = None;
             transfer.status = TransferStatus::Queued;
             transfer.transferred = 0;
             transfer.error = None;
@@ -1907,11 +1916,68 @@ impl TransferManager {
     /// policy-resolved) source/destination. Same id — the panel row resets
     /// in place.
     pub async fn retry(self: &Arc<Self>, id: &str, app: &AppHandle) -> Result<()> {
+        self.retry_inner(id, app, None).await
+    }
+
+    // Automatsko ponavljanje ne smije koristiti izmijenjeni profil ili
+    // povećati prethodno odobrene ovlasti prepisivanja.
+    pub(crate) async fn validate_scheduled_repeat(
+        &self,
+        id: &str,
+        sessions: &crate::session::SessionManager,
+    ) -> Result<String> {
+        let info = self
+            .retry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Original transfer session is unavailable")?;
+        let (original, allow_replace) = match &info {
+            RetryInfo::Download {
+                session,
+                allow_replace,
+                ..
+            }
+            | RetryInfo::Upload {
+                session,
+                allow_replace,
+                ..
+            } => (session, *allow_replace),
+        };
+        anyhow::ensure!(
+            allow_replace,
+            "Original transfer did not authorize overwrite"
+        );
+        sessions
+            .live_session_id(original)
+            .await
+            .context("Original connection is not active")
+    }
+
+    pub(crate) async fn scheduled_repeat(
+        self: &Arc<Self>,
+        id: &str,
+        app: &AppHandle,
+        sessions: &crate::session::SessionManager,
+        session_id: &str,
+    ) -> Result<()> {
+        self.retry_inner(id, app, Some((sessions, session_id)))
+            .await
+    }
+
+    async fn retry_inner(
+        self: &Arc<Self>,
+        id: &str,
+        app: &AppHandle,
+        repeat: Option<(&crate::session::SessionManager, &str)>,
+    ) -> Result<()> {
         let _admission = self.transfer_admission()?;
         let _retry = self.retry_serial.lock().await;
         match self.get(id).await.map(|t| t.status) {
             Some(TransferStatus::Error) | Some(TransferStatus::Canceled) => {}
-            _ => anyhow::bail!("only failed or canceled transfers can be retried"),
+            Some(TransferStatus::Done) if repeat.is_some() => {}
+            _ => anyhow::bail!("transfer is not eligible for this retry"),
         }
         let info = self
             .retry
@@ -1920,6 +1986,37 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
+        let repeat_size = if let Some((sessions, session_id)) = repeat {
+            anyhow::ensure!(
+                self.validate_scheduled_repeat(id, sessions).await? == session_id,
+                "Original connection changed; create a new schedule"
+            );
+            // Pričekaj sljedeći korisnički odobren pokušaj ako prethodni
+            // radnik još dovršava čišćenje. Ne prekidamo ga radi rasporeda.
+            anyhow::ensure!(
+                !self.tasks.lock().await.contains_key(id),
+                "Previous transfer worker is still finishing"
+            );
+            let size = match &info {
+                RetryInfo::Download {
+                    session,
+                    remote_path,
+                    ..
+                } => remote_size(session, remote_path).await?,
+                RetryInfo::Upload { local, .. } => {
+                    let metadata = tokio::fs::symlink_metadata(local).await?;
+                    anyhow::ensure!(metadata.is_file(), "Upload source is not a regular file");
+                    metadata.len()
+                }
+            };
+            anyhow::ensure!(
+                self.validate_scheduled_repeat(id, sessions).await? == session_id,
+                "Original connection changed during preparation"
+            );
+            Some(size)
+        } else {
+            None
+        };
         if let Some(h) = self.tasks.lock().await.remove(id) {
             self.canceled_worker.store(true, Ordering::Release);
             h.abort();
@@ -1946,7 +2043,11 @@ impl TransferManager {
         // backend-specific immutable identity/change signal, always restart the
         // first recovered retry from zero rather than risk a hybrid file.
         self.recovered_retry.lock().await.remove(id);
-        self.reset_for_retry(id).await?;
+        if repeat_size.is_some() {
+            self.reset_for_new_run(id, repeat_size).await?;
+        } else {
+            self.reset_for_retry(id).await?;
+        }
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }

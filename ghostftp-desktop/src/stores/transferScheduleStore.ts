@@ -1,261 +1,190 @@
+// Ghost FTP by Brendigo
 import { create } from "zustand";
-import { useTransfers } from "./transfersStore";
-import { useUpdater } from "./updaterStore";
+import { ipc } from "@/lib/ipc";
 import { toast } from "./toastStore";
 import { messageOf } from "@/lib/errors";
-import { localDateInputValue, validClock, validDateInput, mostRecentOccurrence } from "@/lib/scheduleTime";
+import { localDateInputValue, validClock, validDateInput, parseLocalOccurrence } from "@/lib/scheduleTime";
 
 export type TransferScheduleMode = "off" | "once" | "daily" | "weekly";
 
-interface TransferScheduleData {
+export interface TransferScheduleData {
   mode: TransferScheduleMode;
   date: string;
   time: string;
   transferId: string | null;
   armed: boolean;
-  /** Epoch milliseconds of the scheduled occurrence most recently attempted. */
   lastRunAt: number;
+  repeatCompleted: boolean;
+}
+
+export interface NativeScheduleRecord {
+  id: string;
+  config: TransferScheduleData;
+  revision: number;
+  outcome: string;
 }
 
 interface TransferScheduleState extends TransferScheduleData {
+  ready: boolean;
+  saving: boolean;
+  revision: number | null;
+  jobId: string | null;
+  jobs: NativeScheduleRecord[];
+  selectJob: (id: string | null) => void;
+  outcome: string | null;
   setMode: (mode: TransferScheduleMode) => void;
   setDate: (date: string) => void;
   setTime: (time: string) => void;
-  setTarget: (transferId: string | null) => void;
-  setArmed: (armed: boolean) => void;
-  markRun: (scheduledAt: number) => void;
+  arm: (transferId: string, repeatCompleted?: boolean) => Promise<void>;
+  disarm: () => Promise<void>;
 }
 
 const STORAGE_KEY = "ghostftp.transferSchedule.v2";
-let schedulePersistenceWarningShown = false;
-// Svaka promjena rasporeda poništava dovršetak starije asinkrone operacije.
-let scheduleRevision = 0;
-
-const DEFAULTS: TransferScheduleData = {
-  mode: "off",
-  date: localDateInputValue(),
-  time: "13:00",
-  transferId: null,
-  armed: false,
-  lastRunAt: 0,
-};
-
-function loadSchedule(): TransferScheduleData {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      // One-time migration from the RC13 v1 scheduler shape.
-      const legacy = localStorage.getItem("ghostftp.transferSchedule.v1");
-      if (!legacy) return DEFAULTS;
-      const parsed = JSON.parse(legacy) as Partial<TransferScheduleData>;
-      const migrated = normalize(parsed);
-      persistSchedule(migrated);
-      localStorage.removeItem("ghostftp.transferSchedule.v1");
-      return migrated;
-    }
-    return normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
-  } catch (error) {
-    console.warn("Couldn't read the saved transfer schedule; using defaults", error);
-    return DEFAULTS;
-  }
-}
+const LEGACY_KEY = "ghostftp.transferSchedule.v1";
+const defaults = (): TransferScheduleData => ({
+  mode: "off", date: localDateInputValue(), time: "13:00",
+  transferId: null, armed: false, lastRunAt: 0, repeatCompleted: false,
+});
 
 function normalize(input: Partial<TransferScheduleData>): TransferScheduleData {
-  const mode: TransferScheduleMode =
-    input.mode === "once" ||
-    input.mode === "daily" ||
-    input.mode === "weekly" ||
-    input.mode === "off"
-      ? input.mode
-      : "off";
-  const date = validDateInput(input.date)
-    ? input.date
-    : localDateInputValue();
-  const time = validClock(input.time) ? input.time : "13:00";
-  const transferId =
-    typeof input.transferId === "string" && input.transferId
-      ? input.transferId
-      : null;
+  const mode = input.mode === "once" || input.mode === "daily" ||
+    input.mode === "weekly" || input.mode === "off" ? input.mode : "off";
+  const transferId = typeof input.transferId === "string" && input.transferId ? input.transferId : null;
   return {
     mode,
-    date,
-    time,
+    date: validDateInput(input.date) ? input.date : localDateInputValue(),
+    time: validClock(input.time) ? input.time : "13:00",
     transferId,
     armed: Boolean(input.armed && mode !== "off" && transferId),
-    lastRunAt:
-      typeof input.lastRunAt === "number" && Number.isFinite(input.lastRunAt)
-        ? Math.max(0, input.lastRunAt)
-        : 0,
+    repeatCompleted: false,
+    lastRunAt: typeof input.lastRunAt === "number" && Number.isSafeInteger(input.lastRunAt)
+      ? Math.max(0, input.lastRunAt) : 0,
   };
-}
-
-function persistSchedule(data: TransferScheduleData) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch (error) {
-    console.warn("Couldn't persist the transfer schedule", error);
-    if (!schedulePersistenceWarningShown) {
-      schedulePersistenceWarningShown = true;
-      toast.warning(
-        "Transfer schedule is session-only",
-        "Ghost FTP couldn't save this schedule, so it may be lost after restart."
-      );
-    }
-  }
 }
 
 function dataFromState(state: TransferScheduleState): TransferScheduleData {
   return {
-    mode: state.mode,
-    date: state.date,
-    time: state.time,
-    transferId: state.transferId,
-    armed: state.armed,
-    lastRunAt: state.lastRunAt,
+    mode: state.mode, date: state.date, time: state.time,
+    transferId: state.transferId, armed: state.armed, lastRunAt: state.lastRunAt,
+    repeatCompleted: state.repeatCompleted,
   };
 }
 
-function update(
-  set: (partial: Partial<TransferScheduleState>) => void,
-  get: () => TransferScheduleState,
-  patch: Partial<TransferScheduleData>
-) {
-  const current = dataFromState(get());
-  const next = normalize({ ...current, ...patch });
-  scheduleRevision++;
-  persistSchedule(next);
-  set(next);
+function adopt(record: NativeScheduleRecord, jobs?: NativeScheduleRecord[]) {
+  const prior = useTransferSchedule.getState().jobs;
+  useTransferSchedule.setState({
+    ...record.config, repeatCompleted: record.config.repeatCompleted === true,
+    jobId: record.id,
+    jobs: jobs ?? [...prior.filter(job => job.id !== record.id), record],
+    revision: record.revision, outcome: record.outcome, ready: true,
+  });
+}
+
+let saveGeneration = 0;
+
+// Uvoz samo kada nativni zapis još ne postoji; stari zapis ostaje netaknut
+// dok SQLite spremanje nije potvrđeno.
+async function initializeNativeSchedule() {
+  const current = await ipc.transferScheduleGet();
+  if (current.length) { adopt(current[0], current); return; }
+  const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
+  if (!raw) { useTransferSchedule.setState({ready: true}); return; }
+  const config = normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
+  // Nakon nadogradnje tražimo novu potvrdu prije bilo kojeg automatskog
+  // prijenosa. Sačuvani cilj, datum, vrijeme i marker ostaju dostupni.
+  const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null, null);
+  adopt(migrated);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_KEY);
+  } catch (error) {
+    console.warn("Could not remove migrated transfer schedule", messageOf(error));
+  }
+}
+
+async function save(config: TransferScheduleData) {
+  const state = useTransferSchedule.getState();
+  if (!state.ready || state.saving) return;
+  saveGeneration++;
+  useTransferSchedule.setState({saving: true});
+  try {
+    adopt(await ipc.transferScheduleSave(config, state.revision, state.jobId));
+  } catch (error) {
+    toast.error("Transfer schedule was not saved", messageOf(error));
+    try {
+      const current = await ipc.transferScheduleGet();
+      const selected = current.find(job => job.id === state.jobId);
+      if (selected) adopt(selected, current);
+      else useTransferSchedule.setState({jobs: current});
+    } catch (refreshError) {
+      console.warn("Could not refresh the transfer schedule", messageOf(refreshError));
+    }
+  } finally {
+    saveGeneration++;
+    useTransferSchedule.setState({saving: false});
+  }
 }
 
 export const useTransferSchedule = create<TransferScheduleState>((set, get) => ({
-  ...loadSchedule(),
-  setMode: (mode) =>
-    update(set, get, mode === "off" ? { mode, armed: false } : { mode, lastRunAt: Date.now() }),
-  setDate: (date) => update(set, get, { date, lastRunAt: Date.now() }),
-  setTime: (time) => update(set, get, { time, lastRunAt: Date.now() }),
-  setTarget: (transferId) =>
-    update(set, get, {
-      transferId,
-      armed: transferId ? get().armed : false,
-      lastRunAt: Date.now(),
-    }),
-  setArmed: (armed) =>
-    update(
-      set,
-      get,
-      armed
-        ? { armed: true, lastRunAt: Date.now() }
-        : { armed: false }
-    ),
-  markRun: (scheduledAt) => update(set, get, { lastRunAt: scheduledAt }),
+  ...defaults(), ready: false, saving: false, revision: null, outcome: null,
+  jobId: null, jobs: [],
+  selectJob: (id) => {
+    if (get().saving) return;
+    if (id === null) {
+      set({...defaults(), jobId: null, revision: null, outcome: null});
+      return;
+    }
+    const record = get().jobs.find(job => job.id === id);
+    if (record) adopt(record, get().jobs);
+  },
+  setMode: (mode) => { if (!get().armed && !get().saving) set({mode}); },
+  setDate: (date) => { if (!get().armed && !get().saving && validDateInput(date)) set({date}); },
+  setTime: (time) => { if (!get().armed && !get().saving && validClock(time)) set({time}); },
+  arm: async (transferId, repeatCompleted = false) => {
+    const current = dataFromState(get());
+    if (current.mode === "off") return;
+    if (current.mode === "once") {
+      const due = parseLocalOccurrence(current.date, current.time);
+      if (!due || due.getTime() <= Date.now()) {
+        toast.warning("Choose a future schedule", "Select a valid future date and time.");
+        return;
+      }
+    }
+    await save({...current, transferId, armed: true, lastRunAt: Date.now(), repeatCompleted});
+  },
+  disarm: async () => { await save({...dataFromState(get()), armed: false}); },
 }));
 
-let tickBusy = false;
-
-async function runScheduleTick() {
-  if (tickBusy) return;
-  // Do not consume a due occurrence while an update is being installed or
-  // awaits restart. Retry on the next normal tick instead.
-  const updateStatus = useUpdater.getState().status;
-  if (updateStatus === "downloading" || updateStatus === "ready" || updateStatus === "recoveryRequired") return;
-  const schedule = dataFromState(useTransferSchedule.getState());
-  const revision = scheduleRevision;
-  if (
-    !schedule.armed ||
-    schedule.mode === "off" ||
-    !schedule.transferId
-  ) {
-    return;
-  }
-
-  const transfers = useTransfers.getState();
-  if (!transfers.initialized) return;
-
-  const target = transfers.byId[schedule.transferId];
-  if (!target) {
-    useTransferSchedule.getState().setArmed(false);
-    toast.warning(
-      "Transfer schedule disabled",
-      "The saved transfer no longer exists. Choose a transfer and set the schedule again."
-    );
-    return;
-  }
-
-  const due = mostRecentOccurrence(schedule, new Date());
-  if (!due || due.getTime() > Date.now() || due.getTime() <= schedule.lastRunAt) {
-    return;
-  }
-
-  // Never duplicate a transfer that is already queued/running/paused. Treat
-  // this occurrence as satisfied and wait for the next recurrence.
-  if (
-    target.status === "queued" ||
-    target.status === "transferring" ||
-    target.status === "paused"
-  ) {
-    useTransferSchedule.getState().markRun(due.getTime());
-    if (schedule.mode === "once") {
-      useTransferSchedule.getState().setArmed(false);
-    }
-    return;
-  }
-
-  tickBusy = true;
-  try {
-    await transfers.retry(schedule.transferId);
-    toast.success(
-      "Scheduled transfer started",
-      "The saved transfer retry is running."
-    );
-  } catch (error) {
-    toast.error("Scheduled transfer failed to start", messageOf(error));
-  } finally {
-    // Mark the occurrence even on failure so a broken/stale transfer id cannot
-    // hammer the native backend every few seconds.
-    try {
-      // Korisnik je tijekom retry IPC-a mogao promijeniti ili ponovno aktivirati
-      // raspored. Stari posao ne smije potrošiti ili deaktivirati novi raspored.
-      if (scheduleRevision === revision) {
-        useTransferSchedule.getState().markRun(due.getTime());
-        if (schedule.mode === "once") {
-          useTransferSchedule.getState().setArmed(false);
-        }
-      }
-    } finally {
-      tickBusy = false;
-    }
-  }
-}
-
-/**
- * Keep schedules alive independently of the Transfer Center screen. This means
- * switching back to File Manager, Preferences or About does not cancel a timer.
- * The schedule is local-only and never creates fake transfer rows or activity.
- */
+let initialization: Promise<void> | null = null;
 export function initTransferScheduler() {
-  const runSafely = () =>
-    void runScheduleTick().catch((error) =>
-      console.error("Unexpected transfer scheduler failure", messageOf(error))
-    );
-  // Use the normal low-overhead poll while the app is running, but do not
-  // wait up to another interval after laptop wake, restored connectivity or
-  // returning to a previously suspended native WebView.
-  // lastRunAt + tickBusy prevent duplicate retries from coincident events.
-  const onVisible = () => {
-    if (document.visibilityState === "visible") runSafely();
+  let stopped = false;
+  let polling = false;
+  if (!initialization) {
+    initialization = initializeNativeSchedule().catch((error) => {
+      toast.error("Transfer schedule unavailable", messageOf(error));
+      initialization = null;
+    });
+  }
+  // Samo prikaz nativnog stanja; ovaj timer nikada ne pokreće prijenos.
+  const refresh = async () => {
+    if (stopped || polling || !useTransferSchedule.getState().ready ||
+        useTransferSchedule.getState().saving) return;
+    polling = true;
+    try {
+      const generation = saveGeneration;
+      const records = await ipc.transferScheduleGet();
+      const state = useTransferSchedule.getState();
+      if (stopped || state.saving || generation !== saveGeneration) return;
+      const record = records.find(job => job.id === state.jobId);
+      if (record && (state.revision === null || record.revision > state.revision)) {
+        adopt(record, records);
+      } else {
+        useTransferSchedule.setState({jobs: records});
+      }
+    } catch (error) {
+      console.warn("Could not refresh the transfer schedule", messageOf(error));
+    } finally { polling = false; }
   };
-  runSafely();
-  const timer = window.setInterval(runSafely, 10_000);
-  document.addEventListener("visibilitychange", onVisible);
-  window.addEventListener("focus", runSafely);
-  window.addEventListener("online", runSafely);
-  window.addEventListener("pageshow", runSafely);
-
-  return () => {
-    window.clearInterval(timer);
-    document.removeEventListener("visibilitychange", onVisible);
-    window.removeEventListener("focus", runSafely);
-    window.removeEventListener("online", runSafely);
-    window.removeEventListener("pageshow", runSafely);
-  };
+  const timer = window.setInterval(() => void refresh(), 2_000);
+  return () => { stopped = true; window.clearInterval(timer); };
 }

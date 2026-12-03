@@ -93,6 +93,7 @@ pub async fn agent_pair(host: &str, port: u16, code: &str) -> Result<PairOutcome
         username: String::new(),
         home_dir: String::new(),
         agentd_version: String::new(),
+        secure_recursive_chmod: false,
     });
 
     Ok(PairOutcome {
@@ -254,8 +255,23 @@ impl AgentSession {
                 username: "test".into(),
                 home_dir: String::new(),
                 agentd_version: "test".into(),
+                secure_recursive_chmod: false,
             },
         }
+    }
+
+    // Destruktivni zahtjev šaljemo najviše jednom. Nakon prekida veze
+    // rezultat je nepoznat; korisnik mora provjeriti stvarno stanje.
+    pub async fn request_once(&self, req: Request) -> Result<Response> {
+        let mut guard = self.channel.lock().await;
+        if guard.is_none() {
+            *guard = Some(Self::dial(&self.profile, &self.server_key).await?);
+        }
+        let result = Self::exchange(guard.as_mut().expect("connected channel"), &req).await;
+        if result.is_err() {
+            *guard = None;
+        }
+        result.context("Agent response unavailable; operation outcome may be partial or unknown")
     }
 
     // ---- typed helpers used by AgentFs / transfer / bridge ----

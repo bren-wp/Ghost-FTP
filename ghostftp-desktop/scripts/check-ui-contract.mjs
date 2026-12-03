@@ -348,18 +348,18 @@ const transferSchedule = read("src/stores/transferScheduleStore.ts");
 const scheduleTime = read("src/lib/scheduleTime.ts");
 for (const required of [
   "validDateInput",
-  "mostRecentOccurrence",
+  "parseLocalOccurrence",
   "lastRunAt: Date.now()",
-  "if (!transfers.initialized) return;",
-  "Transfer schedule disabled",
-  'target.status === "queued"',
-  'target.status === "transferring"',
-  'target.status === "paused"',
+  "ipc.transferScheduleGet()",
+  "ipc.transferScheduleSave(",
   "messageOf(error)",
 ]) {
   if (!transferSchedule.includes(required)) {
-    failures.push(`Transfer scheduler missing start-date/stale-target safety: ${required}`);
+    failures.push(`Native transfer scheduler missing migration or calendar safety: ${required}`);
   }
+}
+if (transferSchedule.includes("transfers.retry(")) {
+  failures.push("Frontend must not dispatch scheduled retries");
 }
 for (const required of [
   "parseLocalOccurrence",
@@ -879,7 +879,7 @@ for (const forbidden of ["ReferenceMenuTitlebar", "ReferenceActionRow", 'grid-co
 const transferCenter = read("src/components/TransferCenterDialog.tsx");
 for (const required of [
   'aria-label={scheduleMode === "once" ? "Run date" : "Start date"}',
-  'disabled={scheduleMode === "off"}',
+  'disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}',
   'scheduleMode === "once" ? " on " : " from "',
   "liveTransferRate",
   "rate={liveTransferRate(transfer, rateById[transfer.id])}",

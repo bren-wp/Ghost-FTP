@@ -2034,6 +2034,15 @@ impl SessionManager {
         self.sessions.lock().await.get(id).cloned()
     }
 
+    pub(crate) async fn live_session_id(&self, original: &Arc<Session>) -> Option<String> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .find(|(_, session)| Arc::ptr_eq(session, original))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Find an already-connected session by its persistent profile id. Session
     /// ids are per-connect, while transfer recovery stores only the profile id
     /// so no credentials or ephemeral session identifiers need to be persisted.

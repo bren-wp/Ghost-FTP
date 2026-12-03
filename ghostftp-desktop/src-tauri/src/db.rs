@@ -818,6 +818,37 @@ impl Db {
         Ok(v)
     }
 
+    // Stroga pohrana rasporeda: pogreška čitanja nije nepostojeći zapis.
+    pub(crate) fn scheduler_record(&self, key: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub(crate) fn scheduler_compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        next: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = match expected {
+            Some(previous) => conn.execute(
+                "UPDATE settings SET value = ?2, updated_ms = ?3 WHERE key = ?1 AND value = ?4",
+                rusqlite::params![key, next, now_ms(), previous],
+            )?,
+            None => conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![key, next, now_ms()],
+            )?,
+        };
+        Ok(changed == 1)
+    }
+
     /// Upsert one setting (`value` is a raw JSON string).
     pub fn settings_set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();

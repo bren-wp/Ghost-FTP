@@ -61,6 +61,8 @@ pub struct SystemInfo {
     pub username: String,
     pub home_dir: String,
     pub agentd_version: String,
+    #[serde(default)]
+    pub secure_recursive_chmod: bool,
 }
 
 /// Sent by the controller as the very first (post-handshake) message so the
@@ -135,6 +137,10 @@ pub enum Request {
         to: String,
     },
     Chmod {
+        path: String,
+        mode: u32,
+    },
+    ChmodRecursive {
         path: String,
         mode: u32,
     },

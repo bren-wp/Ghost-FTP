@@ -49,3 +49,28 @@ Native acceptance, all 24 development phases, 24 localizations and 19 package ty
 ## Native recursive permissions — confined Linux candidate
 
 The previous local recursive path followed links and applied parent permissions before children. New Linux implementation opens every root component without symlinks, uses pinned child descriptors and openat2 with NO_XDEV/NO_SYMLINKS/BENEATH, rejects special nodes and multiply-linked files, and applies directory permissions postorder. On an unsafe entry, unavailable kernel primitive, or OS failure, recursion returns an error; prior successful changes are not rolled back. Concurrent external namespace changes and hard-link creation remain limitations; this is not transactional. Remote recursion is explicitly unavailable until equivalent guarantees exist; ordinary chmod remains supported by existing backends. Three native regression tests added; NOT RUN pending CI. Windows/Linux end-to-end UI acceptance remains NOT RUN.
+
+## v0.99.98 — scheduler migration and Agent permissions
+
+- FAIL baseline: failed v2 scheduler storage write could delete v1; legacy removal is conditional on successful persistence and cleanup failure no longer discards loaded data. Two regression tests added (NOT RUN).
+- FAIL baseline: non-POSIX Agent chmod reported success without mutation; Linux now validates the mode and target, opens each component without following symlinks, rejects special nodes/hard links and applies permissions to the pinned inode. Unsupported platforms return an error. Two platform-specific native test cases added (NOT RUN). Concurrent external rename/link creation and older agents remain limitations. Remote recursive permissions remain unavailable; no fabricated success.
+
+## Remote recursive permissions — native Agent candidate
+
+New explicit wire operation, capability defaults false for older agents, both global and peer write grants required, shared Linux pinned-descriptor engine, no SSH shell fallback. Controller sends at most once and reports unknown/partial result on transport failure. Real encrypted Agent integration tests now exercise success, symlink rejection and read-only denial (NOT RUN). SFTP/FTP and non-Linux agents remain unsupported; partial changes and concurrent external namespace changes remain limitations.
+
+## Native background retry scheduler — v0.99.98 candidate
+
+New Rust scheduler uses SQLite compare-and-set records, native local calendar, durable occurrence claim before transfer retry, update admission gate and conditional outcome publication. No replay of an already claimed occurrence after restart. Supports failed/canceled transfer retries only; no OS service when desktop process is closed. Native calendar and CAS tests added (NOT RUN). Full real-protocol scheduled transfer acceptance remains pending.
+
+- Unknown claimed outcome blocks subsequent automatic occurrences until explicit user action; stale UI polling cannot replace a newer persisted revision. Existing protocol E2E and full native regression acceptance must be repeated at the new HEAD.
+
+- Candidate CI failure: old static UI contract referenced the retired frontend scheduler control and rustfmt rejected formatting. Updated contract to require native arm/disarm and eligibility guards, applied reported formatting, and added real on-disk SQLite reopen regression for durable claims (NOT RUN).
+
+- Secure completed-transfer recurrence candidate: explicit Schedule & Replace, original overwrite permission and same live session identity required, refresh source size and clear old progress/delta, no reconnect for recurrence, refuse unfinished prior worker, stop recurrence on admission failure. Retry of failed/canceled transfers retains separate behavior. Real recurring protocol E2E NOT RUN; restart requires a new schedule with original transfer session, multi-job and OS service remain open.
+
+- Repeat schedules persist the exact ephemeral connection ID, not only the editable saved profile ID. A changed/recreated session requires a fresh schedule, and no new session is created automatically for this repeat path.
+
+## Persistent multi-job scheduler candidate
+
+The existing native single-record format is read losslessly, then atomically upgraded to a bounded collection (128 jobs, one job per transfer). Independent job revision CAS preserves concurrent changes to other jobs; scheduler claims each job independently before dispatch. Transfer Center supports selecting, creating, and disarming jobs. Reserved schedule state excluded from generic settings reads. Added native legacy-on-disk migration, multi-job revision and duplicate-target regression plus frontend job lifecycle test (NOT RUN). OS service and safe cross-restart successful recurrence remain open.

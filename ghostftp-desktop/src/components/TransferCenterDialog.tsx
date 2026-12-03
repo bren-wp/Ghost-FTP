@@ -90,8 +90,14 @@ export function TransferCenterDialog({ onClose }: Props) {
   const setScheduleMode = useTransferSchedule((state) => state.setMode);
   const setScheduleDate = useTransferSchedule((state) => state.setDate);
   const setScheduleTime = useTransferSchedule((state) => state.setTime);
-  const setScheduledTransferId = useTransferSchedule((state) => state.setTarget);
-  const setScheduleArmed = useTransferSchedule((state) => state.setArmed);
+  const scheduleReady = useTransferSchedule((state) => state.ready);
+  const scheduleSaving = useTransferSchedule((state) => state.saving);
+  const scheduleOutcome = useTransferSchedule((state) => state.outcome);
+  const scheduleJobs = useTransferSchedule((state) => state.jobs);
+  const scheduleJobId = useTransferSchedule((state) => state.jobId);
+  const selectScheduleJob = useTransferSchedule((state) => state.selectJob);
+  const armSchedule = useTransferSchedule((state) => state.arm);
+  const disarmSchedule = useTransferSchedule((state) => state.disarm);
   const [logClearedAt, setLogClearedAt] = useState(0);
   const [bandwidthHistory, setBandwidthHistory] = useState<BandwidthSample[]>([]);
   const backendActionInFlight = useRef(new Set<string>());
@@ -769,18 +775,34 @@ export function TransferCenterDialog({ onClose }: Props) {
               <strong>Transfer Scheduler</strong>
             </div>
             <div className="mb-3 text-[10.5px] text-text-muted">
-              Schedule the selected transfer for later or recurring retry.
+              Schedule a retry or repeat a completed transfer with its original connection and overwrite authorization while Ghost FTP is running.
             </div>
+            <select
+              aria-label="Scheduled jobs"
+              className="ghost-ref-input mb-2 h-9 w-full"
+              disabled={!scheduleReady || scheduleSaving}
+              value={scheduleJobId ?? ""}
+              onChange={(event) => selectScheduleJob(event.target.value || null)}
+            >
+              <option value="">New schedule</option>
+              {scheduleJobs.map(job => {
+                const target = job.config.transferId ? byId[job.config.transferId] : undefined;
+                const name = target ? baseName(target.source) : job.config.transferId ?? "No target";
+                return (
+                  <option key={job.id} value={job.id}>
+                    {name} — {job.config.mode} — {job.config.armed ? "Active" : "Inactive"}
+                  </option>
+                );
+              })}
+            </select>
             <div className="grid grid-cols-4 gap-1 rounded-md border border-border bg-[#051929] p-1">
               {(["off","once","daily","weekly"] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
                   className={`h-8 rounded text-[11px] capitalize ${scheduleMode === mode ? "bg-accent-strong text-white" : "text-text-muted hover:bg-bg-hover"}`}
-                  onClick={() => {
-                    setScheduleMode(mode);
-                    if (mode === "off") setScheduleArmed(false);
-                  }}
+                  disabled={!scheduleReady || scheduleSaving || scheduleArmed}
+                  onClick={() => setScheduleMode(mode)}
                 >
                   {mode}
                 </button>
@@ -793,38 +815,58 @@ export function TransferCenterDialog({ onClose }: Props) {
                 value={scheduleDate}
                 aria-label={scheduleMode === "once" ? "Run date" : "Start date"}
                 title={scheduleMode === "once" ? "Run date" : "Recurring schedule start date"}
-                disabled={scheduleMode === "off"}
+                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}
                 onChange={(event) => setScheduleDate(event.target.value)}
               />
               <input
                 type="time"
                 className="ghost-ref-input h-9"
                 value={scheduleTime}
-                disabled={scheduleMode === "off"}
+                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}
                 onChange={(event) => setScheduleTime(event.target.value)}
               />
             </div>
             <div className="mt-3 flex items-center gap-2">
               <div className="min-w-0 flex-1 truncate text-[10.5px] text-text-muted">
-                {selected
-                  ? `Target: ${baseName(selected.source)}`
-                  : scheduledTransferId
-                    ? "Scheduled target retained"
-                    : "Select a transfer first"}
+                {scheduleArmed && scheduledTransferId
+                  ? `Target: ${byId[scheduledTransferId] ? baseName(byId[scheduledTransferId].source) : scheduledTransferId}`
+                  : selected
+                    ? `Target: ${baseName(selected.source)}`
+                    : scheduledTransferId
+                      ? "Scheduled target retained"
+                      : "Select a transfer first"}
               </div>
               <button
                 type="button"
                 className="ghost-primary-button"
-                disabled={scheduleMode === "off" || !selected}
+                disabled={!scheduleReady || scheduleSaving || (!scheduleArmed &&
+                  (scheduleMode === "off" || !selected ||
+                    (selected.status !== "error" && selected.status !== "canceled" && selected.status !== "done")))}
                 onClick={() => {
-                  if (!selected) return;
-                  setScheduledTransferId(selected.id);
-                  setScheduleArmed(true);
+                  if (scheduleArmed) void disarmSchedule();
+                  else if (selected) void armSchedule(selected.id, selected.status === "done");
                 }}
               >
-                Set Schedule
+                {scheduleSaving ? "Saving…" : scheduleArmed ? "Cancel Schedule" : selected?.status === "done" ? "Schedule & Replace" : "Set Schedule"}
               </button>
             </div>
+            {!scheduleArmed && selected?.status === "done" && (
+              <div className="mt-2 text-[10.5px] text-text-muted">
+                Repeats may replace the original destination. Only previously authorized overwrite transfers with the original live connection are eligible.
+              </div>
+            )}
+            {!scheduleReady && <div role="status" className="mt-2 text-[10.5px] text-text-muted">Native schedule unavailable or loading.</div>}
+            {scheduleOutcome && scheduleOutcome !== "saved" && (
+              <div role="status" className="mt-2 text-[10.5px] text-text-muted">
+                {({
+                  claimed: "Retry admission is in progress or its outcome is unknown. Check the transfer before retrying.",
+                  queued: "Scheduled retry admitted to the transfer queue.",
+                  failed: "Scheduled retry failed to start. Check the transfer.",
+                  alreadyActive: "Transfer was already active.",
+                  notRetryable: "Schedule stopped: transfer is no longer retryable.",
+                } as Record<string, string>)[scheduleOutcome] ?? "Schedule status unavailable."}
+              </div>
+            )}
             {scheduleArmed && scheduleMode !== "off" && (
               <div className="mt-2 rounded-md border border-success/25 bg-success/10 px-2.5 py-1.5 text-[10.5px] text-success">
                 Schedule active — {scheduleMode}

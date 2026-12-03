@@ -18,6 +18,7 @@ export interface DirEntry {
 
 export interface Capabilities {
   canChmod: boolean;
+  canRecursiveChmod?: boolean;
   canSymlink: boolean;
   canRename: boolean;
   hasDirectories: boolean; // false for object stores (S3/Azure)

@@ -33,6 +33,7 @@ pub mod session;
 pub mod sync;
 mod terminal;
 mod transfer;
+mod transfer_scheduler;
 mod virtualfs;
 mod windows_process;
 pub mod witness_receipt;
@@ -405,6 +406,9 @@ original user data and staged restore were preserved for repair"
                 }
             }
 
+            let scheduler_handle = app.handle().clone();
+            tauri::async_runtime::spawn(transfer_scheduler::run(scheduler_handle));
+
             // Bring the Agent Bridge back up if the user left its master switch
             // on, so the integrated agent bridge resumes after application restart.
             // Spawned off the async runtime so the sync setup() returns at once.
@@ -557,6 +561,8 @@ original user data and staged restore were preserved for repair"
             commands::transfer_pause,
             commands::transfer_resume,
             commands::transfer_retry,
+            transfer_scheduler::transfer_schedule_get,
+            transfer_scheduler::transfer_schedule_save,
             commands::transfer_pause_all,
             commands::transfer_resume_all,
             commands::transfer_set_concurrency,
