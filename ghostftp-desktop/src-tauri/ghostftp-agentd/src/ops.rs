@@ -693,9 +693,11 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn unsupported_agent_chmod_never_reports_success() {
-        assert!(matches!(chmod("unused", 0o644).await, Response::Error { .. }));
+        assert!(matches!(
+            chmod("unused", 0o644).await,
+            Response::Error { .. }
+        ));
     }
-
 
     #[tokio::test]
     async fn agent_read_file_reports_truncation_only_when_bytes_are_missing() {
