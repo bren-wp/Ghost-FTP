@@ -16,6 +16,8 @@ pub struct Schedule {
     transfer_id: Option<String>,
     armed: bool,
     last_run_at: i64,
+    #[serde(default)]
+    repeat_completed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,7 +138,19 @@ pub async fn transfer_schedule_save(
             .get(id)
             .await
             .ok_or("Transfer no longer exists")?;
-        if !matches!(
+        if config.repeat_completed {
+            if !matches!(
+                target.status,
+                TransferStatus::Done | TransferStatus::Error | TransferStatus::Canceled
+            ) {
+                return Err("Only terminal transfers can be scheduled for repetition".into());
+            }
+            state
+                .transfers
+                .validate_scheduled_repeat(id, &state.sessions)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if !matches!(
             target.status,
             TransferStatus::Error | TransferStatus::Canceled
         ) {
@@ -189,7 +203,7 @@ async fn tick(app: &AppHandle) -> Result<()> {
     let retryable = matches!(
         status,
         Some(TransferStatus::Error | TransferStatus::Canceled)
-    );
+    ) || (record.config.repeat_completed && status == Some(TransferStatus::Done));
     let active = matches!(
         status,
         Some(TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused)
@@ -214,7 +228,18 @@ async fn tick(app: &AppHandle) -> Result<()> {
         return Ok(());
     }
     let claimed = serde_json::to_string(&record)?;
-    let result = crate::commands::transfer_retry(id, app.clone(), app.state::<AppState>()).await;
+    let result = if record.config.repeat_completed {
+        state
+            .transfers
+            .scheduled_repeat(&id, app, &state.sessions)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        crate::commands::transfer_retry(id, app.clone(), app.state::<AppState>()).await
+    };
+    if result.is_err() && record.config.repeat_completed {
+        record.config.armed = false;
+    }
     record.revision = next_revision(record.revision)?;
     record.outcome = if result.is_ok() { "queued" } else { "failed" }.into();
     // Noviji korisnički unos ne smije biti prepisan starim dovršetkom.
@@ -246,6 +271,7 @@ mod tests {
             transfer_id: Some("saved-transfer".into()),
             armed: true,
             last_run_at: 0,
+            repeat_completed: false,
         }
     }
 
@@ -294,10 +320,8 @@ mod tests {
 
     #[test]
     fn persisted_claim_survives_database_reopen_and_blocks_stale_writer() {
-        let directory = std::env::temp_dir().join(format!(
-            "ghostftp-scheduler-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("ghostftp-scheduler-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("ghostftp.db");
         let prior;

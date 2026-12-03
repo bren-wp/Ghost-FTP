@@ -14,6 +14,7 @@ export interface TransferScheduleData {
   transferId: string | null;
   armed: boolean;
   lastRunAt: number;
+  repeatCompleted: boolean;
 }
 
 export interface NativeScheduleRecord {
@@ -30,7 +31,7 @@ interface TransferScheduleState extends TransferScheduleData {
   setMode: (mode: TransferScheduleMode) => void;
   setDate: (date: string) => void;
   setTime: (time: string) => void;
-  arm: (transferId: string) => Promise<void>;
+  arm: (transferId: string, repeatCompleted?: boolean) => Promise<void>;
   disarm: () => Promise<void>;
 }
 
@@ -38,7 +39,7 @@ const STORAGE_KEY = "ghostftp.transferSchedule.v2";
 const LEGACY_KEY = "ghostftp.transferSchedule.v1";
 const defaults = (): TransferScheduleData => ({
   mode: "off", date: localDateInputValue(), time: "13:00",
-  transferId: null, armed: false, lastRunAt: 0,
+  transferId: null, armed: false, lastRunAt: 0, repeatCompleted: false,
 });
 
 function normalize(input: Partial<TransferScheduleData>): TransferScheduleData {
@@ -51,6 +52,7 @@ function normalize(input: Partial<TransferScheduleData>): TransferScheduleData {
     time: validClock(input.time) ? input.time : "13:00",
     transferId,
     armed: Boolean(input.armed && mode !== "off" && transferId),
+    repeatCompleted: false,
     lastRunAt: typeof input.lastRunAt === "number" && Number.isSafeInteger(input.lastRunAt)
       ? Math.max(0, input.lastRunAt) : 0,
   };
@@ -60,12 +62,14 @@ function dataFromState(state: TransferScheduleState): TransferScheduleData {
   return {
     mode: state.mode, date: state.date, time: state.time,
     transferId: state.transferId, armed: state.armed, lastRunAt: state.lastRunAt,
+    repeatCompleted: state.repeatCompleted,
   };
 }
 
 function adopt(record: NativeScheduleRecord) {
   useTransferSchedule.setState({
-    ...record.config, revision: record.revision, outcome: record.outcome, ready: true,
+    ...record.config, repeatCompleted: record.config.repeatCompleted === true,
+    revision: record.revision, outcome: record.outcome, ready: true,
   });
 }
 
@@ -113,7 +117,7 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
   setMode: (mode) => { if (!get().armed && !get().saving) set({mode}); },
   setDate: (date) => { if (!get().armed && !get().saving && validDateInput(date)) set({date}); },
   setTime: (time) => { if (!get().armed && !get().saving && validClock(time)) set({time}); },
-  arm: async (transferId) => {
+  arm: async (transferId, repeatCompleted = false) => {
     const current = dataFromState(get());
     if (current.mode === "off") return;
     if (current.mode === "once") {
@@ -123,7 +127,7 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
         return;
       }
     }
-    await save({...current, transferId, armed: true, lastRunAt: Date.now()});
+    await save({...current, transferId, armed: true, lastRunAt: Date.now(), repeatCompleted});
   },
   disarm: async () => { await save({...dataFromState(get()), armed: false}); },
 }));

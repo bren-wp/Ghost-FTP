@@ -66,3 +66,5 @@ New Rust scheduler uses SQLite compare-and-set records, native local calendar, d
 - Unknown claimed outcome blocks subsequent automatic occurrences until explicit user action; stale UI polling cannot replace a newer persisted revision. Existing protocol E2E and full native regression acceptance must be repeated at the new HEAD.
 
 - Candidate CI failure: old static UI contract referenced the retired frontend scheduler control and rustfmt rejected formatting. Updated contract to require native arm/disarm and eligibility guards, applied reported formatting, and added real on-disk SQLite reopen regression for durable claims (NOT RUN).
+
+- Secure completed-transfer recurrence candidate: explicit Schedule & Replace, original overwrite permission and same live session identity required, refresh source size and clear old progress/delta, no reconnect for recurrence, refuse unfinished prior worker, stop recurrence on admission failure. Retry of failed/canceled transfers retains separate behavior. Real recurring protocol E2E NOT RUN; restart requires a new schedule with original transfer session, multi-job and OS service remain open.

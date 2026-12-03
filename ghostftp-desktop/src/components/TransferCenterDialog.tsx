@@ -772,7 +772,7 @@ export function TransferCenterDialog({ onClose }: Props) {
               <strong>Transfer Scheduler</strong>
             </div>
             <div className="mb-3 text-[10.5px] text-text-muted">
-              Schedule a failed or canceled transfer for retry while Ghost FTP is running.
+              Schedule a retry or repeat a completed transfer with its original connection and overwrite authorization while Ghost FTP is running.
             </div>
             <div className="grid grid-cols-4 gap-1 rounded-md border border-border bg-[#051929] p-1">
               {(["off","once","daily","weekly"] as const).map((mode) => (
@@ -818,15 +818,20 @@ export function TransferCenterDialog({ onClose }: Props) {
                 className="ghost-primary-button"
                 disabled={!scheduleReady || scheduleSaving || (!scheduleArmed &&
                   (scheduleMode === "off" || !selected ||
-                    (selected.status !== "error" && selected.status !== "canceled")))}
+                    (selected.status !== "error" && selected.status !== "canceled" && selected.status !== "done")))}
                 onClick={() => {
                   if (scheduleArmed) void disarmSchedule();
-                  else if (selected) void armSchedule(selected.id);
+                  else if (selected) void armSchedule(selected.id, selected.status === "done");
                 }}
               >
-                {scheduleSaving ? "Saving…" : scheduleArmed ? "Cancel Schedule" : "Set Schedule"}
+                {scheduleSaving ? "Saving…" : scheduleArmed ? "Cancel Schedule" : selected?.status === "done" ? "Schedule & Replace" : "Set Schedule"}
               </button>
             </div>
+            {!scheduleArmed && selected?.status === "done" && (
+              <div className="mt-2 text-[10.5px] text-text-muted">
+                Repeats may replace the original destination. Only previously authorized overwrite transfers with the original live connection are eligible.
+              </div>
+            )}
             {!scheduleReady && <div role="status" className="mt-2 text-[10.5px] text-text-muted">Native schedule unavailable or loading.</div>}
             {scheduleOutcome && scheduleOutcome !== "saved" && (
               <div role="status" className="mt-2 text-[10.5px] text-text-muted">
