@@ -93,6 +93,9 @@ export function TransferCenterDialog({ onClose }: Props) {
   const scheduleReady = useTransferSchedule((state) => state.ready);
   const scheduleSaving = useTransferSchedule((state) => state.saving);
   const scheduleOutcome = useTransferSchedule((state) => state.outcome);
+  const scheduleJobs = useTransferSchedule((state) => state.jobs);
+  const scheduleJobId = useTransferSchedule((state) => state.jobId);
+  const selectScheduleJob = useTransferSchedule((state) => state.selectJob);
   const armSchedule = useTransferSchedule((state) => state.arm);
   const disarmSchedule = useTransferSchedule((state) => state.disarm);
   const [logClearedAt, setLogClearedAt] = useState(0);
@@ -774,6 +777,24 @@ export function TransferCenterDialog({ onClose }: Props) {
             <div className="mb-3 text-[10.5px] text-text-muted">
               Schedule a retry or repeat a completed transfer with its original connection and overwrite authorization while Ghost FTP is running.
             </div>
+            <select
+              aria-label="Scheduled jobs"
+              className="ghost-ref-input mb-2 h-9 w-full"
+              disabled={!scheduleReady || scheduleSaving}
+              value={scheduleJobId ?? ""}
+              onChange={(event) => selectScheduleJob(event.target.value || null)}
+            >
+              <option value="">New schedule</option>
+              {scheduleJobs.map(job => {
+                const target = job.config.transferId ? byId[job.config.transferId] : undefined;
+                const name = target ? baseName(target.source) : job.config.transferId ?? "No target";
+                return (
+                  <option key={job.id} value={job.id}>
+                    {name} — {job.config.mode} — {job.config.armed ? "Active" : "Inactive"}
+                  </option>
+                );
+              })}
+            </select>
             <div className="grid grid-cols-4 gap-1 rounded-md border border-border bg-[#051929] p-1">
               {(["off","once","daily","weekly"] as const).map((mode) => (
                 <button
@@ -807,11 +828,13 @@ export function TransferCenterDialog({ onClose }: Props) {
             </div>
             <div className="mt-3 flex items-center gap-2">
               <div className="min-w-0 flex-1 truncate text-[10.5px] text-text-muted">
-                {selected
-                  ? `Target: ${baseName(selected.source)}`
-                  : scheduledTransferId
-                    ? "Scheduled target retained"
-                    : "Select a transfer first"}
+                {scheduleArmed && scheduledTransferId
+                  ? `Target: ${byId[scheduledTransferId] ? baseName(byId[scheduledTransferId].source) : scheduledTransferId}`
+                  : selected
+                    ? `Target: ${baseName(selected.source)}`
+                    : scheduledTransferId
+                      ? "Scheduled target retained"
+                      : "Select a transfer first"}
               </div>
               <button
                 type="button"

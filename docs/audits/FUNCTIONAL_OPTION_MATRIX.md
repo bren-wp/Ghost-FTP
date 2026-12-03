@@ -70,3 +70,7 @@ New Rust scheduler uses SQLite compare-and-set records, native local calendar, d
 - Secure completed-transfer recurrence candidate: explicit Schedule & Replace, original overwrite permission and same live session identity required, refresh source size and clear old progress/delta, no reconnect for recurrence, refuse unfinished prior worker, stop recurrence on admission failure. Retry of failed/canceled transfers retains separate behavior. Real recurring protocol E2E NOT RUN; restart requires a new schedule with original transfer session, multi-job and OS service remain open.
 
 - Repeat schedules persist the exact ephemeral connection ID, not only the editable saved profile ID. A changed/recreated session requires a fresh schedule, and no new session is created automatically for this repeat path.
+
+## Persistent multi-job scheduler candidate
+
+The existing native single-record format is read losslessly, then atomically upgraded to a bounded collection (128 jobs, one job per transfer). Independent job revision CAS preserves concurrent changes to other jobs; scheduler claims each job independently before dispatch. Transfer Center supports selecting, creating, and disarming jobs. Reserved schedule state excluded from generic settings reads. Added native legacy-on-disk migration, multi-job revision and duplicate-target regression plus frontend job lifecycle test (NOT RUN). OS service and safe cross-restart successful recurrence remain open.

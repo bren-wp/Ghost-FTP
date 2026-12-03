@@ -18,6 +18,7 @@ export interface TransferScheduleData {
 }
 
 export interface NativeScheduleRecord {
+  id: string;
   config: TransferScheduleData;
   revision: number;
   outcome: string;
@@ -27,6 +28,9 @@ interface TransferScheduleState extends TransferScheduleData {
   ready: boolean;
   saving: boolean;
   revision: number | null;
+  jobId: string | null;
+  jobs: NativeScheduleRecord[];
+  selectJob: (id: string | null) => void;
   outcome: string | null;
   setMode: (mode: TransferScheduleMode) => void;
   setDate: (date: string) => void;
@@ -66,24 +70,29 @@ function dataFromState(state: TransferScheduleState): TransferScheduleData {
   };
 }
 
-function adopt(record: NativeScheduleRecord) {
+function adopt(record: NativeScheduleRecord, jobs?: NativeScheduleRecord[]) {
+  const prior = useTransferSchedule.getState().jobs;
   useTransferSchedule.setState({
     ...record.config, repeatCompleted: record.config.repeatCompleted === true,
+    jobId: record.id,
+    jobs: jobs ?? [...prior.filter(job => job.id !== record.id), record],
     revision: record.revision, outcome: record.outcome, ready: true,
   });
 }
+
+let saveGeneration = 0;
 
 // Uvoz samo kada nativni zapis još ne postoji; stari zapis ostaje netaknut
 // dok SQLite spremanje nije potvrđeno.
 async function initializeNativeSchedule() {
   const current = await ipc.transferScheduleGet();
-  if (current) { adopt(current); return; }
+  if (current.length) { adopt(current[0], current); return; }
   const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
   if (!raw) { useTransferSchedule.setState({ready: true}); return; }
   const config = normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
   // Nakon nadogradnje tražimo novu potvrdu prije bilo kojeg automatskog
   // prijenosa. Sačuvani cilj, datum, vrijeme i marker ostaju dostupni.
-  const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null);
+  const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null, null);
   adopt(migrated);
   try {
     localStorage.removeItem(STORAGE_KEY);
@@ -96,24 +105,38 @@ async function initializeNativeSchedule() {
 async function save(config: TransferScheduleData) {
   const state = useTransferSchedule.getState();
   if (!state.ready || state.saving) return;
+  saveGeneration++;
   useTransferSchedule.setState({saving: true});
   try {
-    adopt(await ipc.transferScheduleSave(config, state.revision));
+    adopt(await ipc.transferScheduleSave(config, state.revision, state.jobId));
   } catch (error) {
     toast.error("Transfer schedule was not saved", messageOf(error));
     try {
       const current = await ipc.transferScheduleGet();
-      if (current) adopt(current);
+      const selected = current.find(job => job.id === state.jobId);
+      if (selected) adopt(selected, current);
+      else useTransferSchedule.setState({jobs: current});
     } catch (refreshError) {
       console.warn("Could not refresh the transfer schedule", messageOf(refreshError));
     }
   } finally {
+    saveGeneration++;
     useTransferSchedule.setState({saving: false});
   }
 }
 
 export const useTransferSchedule = create<TransferScheduleState>((set, get) => ({
   ...defaults(), ready: false, saving: false, revision: null, outcome: null,
+  jobId: null, jobs: [],
+  selectJob: (id) => {
+    if (get().saving) return;
+    if (id === null) {
+      set({...defaults(), jobId: null, revision: null, outcome: null});
+      return;
+    }
+    const record = get().jobs.find(job => job.id === id);
+    if (record) adopt(record, get().jobs);
+  },
   setMode: (mode) => { if (!get().armed && !get().saving) set({mode}); },
   setDate: (date) => { if (!get().armed && !get().saving && validDateInput(date)) set({date}); },
   setTime: (time) => { if (!get().armed && !get().saving && validClock(time)) set({time}); },
@@ -148,9 +171,16 @@ export function initTransferScheduler() {
         useTransferSchedule.getState().saving) return;
     polling = true;
     try {
-      const record = await ipc.transferScheduleGet();
+      const generation = saveGeneration;
+      const records = await ipc.transferScheduleGet();
       const state = useTransferSchedule.getState();
-      if (!stopped && !state.saving && record && (state.revision === null || record.revision > state.revision)) adopt(record);
+      if (stopped || state.saving || generation !== saveGeneration) return;
+      const record = records.find(job => job.id === state.jobId);
+      if (record && (state.revision === null || record.revision > state.revision)) {
+        adopt(record, records);
+      } else {
+        useTransferSchedule.setState({jobs: records});
+      }
     } catch (error) {
       console.warn("Could not refresh the transfer schedule", messageOf(error));
     } finally { polling = false; }

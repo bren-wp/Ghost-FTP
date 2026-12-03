@@ -1945,7 +1945,10 @@ impl TransferManager {
                 ..
             } => (session, *allow_replace),
         };
-        anyhow::ensure!(allow_replace, "Original transfer did not authorize overwrite");
+        anyhow::ensure!(
+            allow_replace,
+            "Original transfer did not authorize overwrite"
+        );
         sessions
             .live_session_id(original)
             .await
@@ -1959,7 +1962,8 @@ impl TransferManager {
         sessions: &crate::session::SessionManager,
         session_id: &str,
     ) -> Result<()> {
-        self.retry_inner(id, app, Some((sessions, session_id))).await
+        self.retry_inner(id, app, Some((sessions, session_id)))
+            .await
     }
 
     async fn retry_inner(

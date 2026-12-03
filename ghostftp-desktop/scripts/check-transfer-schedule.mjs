@@ -106,8 +106,10 @@ test("native scheduler owns transfer dispatch and durable occurrence admission",
   const native = readFileSync(new URL("../src-tauri/src/transfer_scheduler.rs", import.meta.url), "utf8");
   const frontend = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
   assert.ok(native.includes("background_admission()"));
-  assert.ok(native.indexOf("write_record(&state.db, Some(&raw), &record)") < native.indexOf("crate::commands::transfer_retry"));
-  assert.ok(native.includes("Some(&claimed)"));
+  assert.ok(native.indexOf("write_record(&state.db, Some(previous_revision), &record)") < native.indexOf("crate::commands::transfer_retry"));
+  assert.ok(native.includes("Some(claimed_revision)"));
+  assert.ok(native.includes("duplicate scheduled transfer"));
+  assert.ok(native.includes("StoredSchedules::Single"));
   assert.ok(native.includes("validate_scheduled_repeat"));
   assert.ok(native.includes("scheduled_repeat(&id, app, &state.sessions, session_id)"));
   assert.ok(native.includes("bound_session"));
@@ -127,7 +129,7 @@ const create = initializer => {
   return { getState: get, setState: set };
 };
 const persisted = new Map();
-let native = null;
+let native = [];
 let failWrite = false;
 let failRemove = false;
 const localStorage = {
@@ -138,23 +140,26 @@ const toast = { warning: () => {}, error: () => {} };
 const messageOf = String;
 const ipc = {
   transferScheduleGet: async () => native,
-  transferScheduleSave: async (config, revision) => {
+  transferScheduleSave: async (config, revision, jobId) => {
     if (failWrite) throw Error("quota");
-    if ((native?.revision ?? null) !== revision) throw Error("stale revision");
-    native = { config, revision: (revision ?? 0) + 1, outcome: "saved" };
-    return native;
+    const previous = native.find(job => job.id === jobId);
+    if ((previous?.revision ?? null) !== revision) throw Error("stale revision");
+    if (native.some(job => job.id !== jobId && job.config.transferId === config.transferId)) throw Error("duplicate target");
+    const saved = { id: jobId ?? "job-" + native.length, config, revision: (revision ?? 0) + 1, outcome: "saved" };
+    native = [...native.filter(job => job.id !== saved.id), saved];
+    return saved;
   },
 };
 export function seedMigration({writeFails=false, removeFails=false} = {}) {
   persisted.clear();
-  native = null;
+  native = [];
   persisted.set("ghostftp.transferSchedule.v1", JSON.stringify({
     mode:"daily", date:"2026-01-01", time:"13:00", transferId:"old", armed:true, lastRunAt:123,
   }));
   failWrite = writeFails;
   failRemove = removeFails;
-  useTransferSchedule.setState({ ready: false, revision: null, saving: false });
-  return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native };
+  useTransferSchedule.setState({ ready: false, revision: null, saving: false, jobs: [], jobId: null });
+  return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native[0] ?? null, getJobs: () => native };
 }
 `;
 const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { initializeNativeSchedule };", {
@@ -193,5 +198,21 @@ test("native state wins over leftover legacy data", async () => {
   persisted.set("ghostftp.transferSchedule.v1", '{"transferId":"stale"}');
   await initializeNativeSchedule();
   assert.equal(getNative(), prior);
+  assert.equal(useTransferSchedule.getState().transferId, "old");
+});
+
+test("creating and cancelling a second job preserves the first independent schedule", async () => {
+  const { getJobs } = seedMigration();
+  await initializeNativeSchedule();
+  const firstId = getJobs()[0].id;
+  useTransferSchedule.getState().selectJob(null);
+  useTransferSchedule.getState().setMode("daily");
+  await useTransferSchedule.getState().arm("second");
+  assert.equal(getJobs().length, 2);
+  assert.equal(getJobs().find(job => job.id === firstId).config.transferId, "old");
+  assert.equal(useTransferSchedule.getState().armed, true);
+  await useTransferSchedule.getState().disarm();
+  assert.equal(getJobs().find(job => job.config.transferId === "second").config.armed, false);
+  useTransferSchedule.getState().selectJob(firstId);
   assert.equal(useTransferSchedule.getState().transferId, "old");
 });

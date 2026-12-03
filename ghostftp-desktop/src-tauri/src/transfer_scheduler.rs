@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) const KEY: &str = "nativeTransferScheduleV1";
+const MAX_JOBS: usize = 128;
+
+fn legacy_job_id() -> String {
+    "legacy".into()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -23,6 +28,8 @@ pub struct Schedule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
+    #[serde(default = "legacy_job_id")]
+    id: String,
     config: Schedule,
     revision: u64,
     outcome: String,
@@ -99,18 +106,70 @@ impl Schedule {
     }
 }
 
-fn read_record(db: &Db) -> Result<Option<(String, Record)>> {
-    db.scheduler_record(KEY)?
-        .map(|raw| {
-            let record: Record = serde_json::from_str(&raw)?;
-            record.config.calendar()?;
-            Ok((raw, record))
-        })
-        .transpose()
+// Stari pojedinačni zapis učitavamo bez gubitka podataka. Prvi uspješni
+// CAS zapis pretvara ga u kolekciju, bez dodatne migracijske transakcije.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredSchedules {
+    Single(Record),
+    Multiple(Vec<Record>),
 }
 
-fn write_record(db: &Db, prior: Option<&str>, record: &Record) -> Result<bool> {
-    db.scheduler_compare_and_set(KEY, prior, &serde_json::to_string(record)?)
+fn read_records(db: &Db) -> Result<(Option<String>, Vec<Record>)> {
+    let raw = db.scheduler_record(KEY)?;
+    let records = match raw.as_deref() {
+        Some(value) => match serde_json::from_str::<StoredSchedules>(value)? {
+            StoredSchedules::Single(record) => vec![record],
+            StoredSchedules::Multiple(records) => records,
+        },
+        None => Vec::new(),
+    };
+    anyhow::ensure!(records.len() <= MAX_JOBS, "schedule limit exceeded");
+    let mut ids = std::collections::HashSet::new();
+    let mut targets = std::collections::HashSet::new();
+    for record in &records {
+        record.config.calendar()?;
+        anyhow::ensure!(
+            !record.id.is_empty() && ids.insert(&record.id),
+            "invalid or duplicate schedule id"
+        );
+        if let Some(target) = &record.config.transfer_id {
+            anyhow::ensure!(targets.insert(target), "duplicate scheduled transfer");
+        }
+    }
+    Ok((raw, records))
+}
+
+// Svaki posao ima svoju reviziju. Promjene drugih poslova ne poništavaju
+// dovršetak ovog posla; ponavljamo samo SQLite CAS, nikada mrežnu operaciju.
+fn write_record(db: &Db, prior: Option<u64>, record: &Record) -> Result<bool> {
+    for _ in 0..8 {
+        let (raw, mut records) = read_records(db)?;
+        let index = records.iter().position(|row| row.id == record.id);
+        if index.map(|i| records[i].revision) != prior {
+            return Ok(false);
+        }
+        if let Some(target) = &record.config.transfer_id {
+            anyhow::ensure!(
+                !records.iter().any(|row| {
+                    row.id != record.id && row.config.transfer_id.as_ref() == Some(target)
+                }),
+                "This transfer already has a schedule; select the existing job"
+            );
+        }
+        match index {
+            Some(i) => records[i] = record.clone(),
+            None => {
+                anyhow::ensure!(records.len() < MAX_JOBS, "schedule limit reached");
+                records.push(record.clone());
+            }
+        }
+        let next = serde_json::to_string(&records)?;
+        if db.scheduler_compare_and_set(KEY, raw.as_deref(), &next)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn next_revision(revision: u64) -> Result<u64> {
@@ -120,16 +179,17 @@ fn next_revision(revision: u64) -> Result<u64> {
 }
 
 #[tauri::command]
-pub async fn transfer_schedule_get(state: State<'_, AppState>) -> Result<Option<Record>, String> {
-    read_record(&state.db)
-        .map(|value| value.map(|(_, record)| record))
-        .map_err(|_| "Could not read the native transfer schedule".into())
+pub async fn transfer_schedule_get(state: State<'_, AppState>) -> Result<Vec<Record>, String> {
+    read_records(&state.db)
+        .map(|(_, records)| records)
+        .map_err(|_| "Could not read the native transfer schedules".into())
 }
 
 #[tauri::command]
 pub async fn transfer_schedule_save(
     config: Schedule,
     expected_revision: Option<u64>,
+    job_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Record, String> {
     config.calendar().map_err(|e| e.to_string())?;
@@ -162,33 +222,24 @@ pub async fn transfer_schedule_save(
             return Err("Only failed or canceled transfers can be scheduled for retry".into());
         }
     }
-    let prior = read_record(&state.db).map_err(|_| "Could not read the saved schedule")?;
-    if prior.as_ref().map(|(_, record)| record.revision) != expected_revision {
-        return Err("The schedule changed; reload it before saving".into());
+    if job_id.is_some() != expected_revision.is_some() {
+        return Err("Invalid schedule revision".into());
     }
     let record = Record {
+        id: job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         config,
         revision: next_revision(expected_revision.unwrap_or(0)).map_err(|e| e.to_string())?,
         outcome: "saved".into(),
         bound_session,
     };
-    if !write_record(
-        &state.db,
-        prior.as_ref().map(|(raw, _)| raw.as_str()),
-        &record,
-    )
-    .map_err(|_| "Could not persist the native transfer schedule")?
-    {
+    if !write_record(&state.db, expected_revision, &record).map_err(|e| e.to_string())? {
         return Err("The schedule changed; reload it before saving".into());
     }
     Ok(record)
 }
 
-async fn tick(app: &AppHandle) -> Result<()> {
+async fn tick_job(app: &AppHandle, mut record: Record) -> Result<()> {
     let state = app.state::<AppState>();
-    let Some((raw, mut record)) = read_record(&state.db)? else {
-        return Ok(());
-    };
     // Nepoznat ishod nakon pada zahtijeva izričitu korisničku odluku.
     if record.outcome == "claimed" {
         return Ok(());
@@ -217,7 +268,8 @@ async fn tick(app: &AppHandle) -> Result<()> {
 
     // Prvo trajno bilježimo pokušaj, zatim šaljemo zahtjev. Prekid procesa
     // između ta dva koraka ostavlja nepoznat ishod, nikad automatski replay.
-    record.revision = next_revision(record.revision)?;
+    let previous_revision = record.revision;
+    record.revision = next_revision(previous_revision)?;
     record.config.last_run_at = due;
     if record.config.mode == "once" || (!retryable && !active) {
         record.config.armed = false;
@@ -230,10 +282,10 @@ async fn tick(app: &AppHandle) -> Result<()> {
         "notRetryable"
     }
     .into();
-    if !write_record(&state.db, Some(&raw), &record)? || !retryable {
+    if !write_record(&state.db, Some(previous_revision), &record)? || !retryable {
         return Ok(());
     }
-    let claimed = serde_json::to_string(&record)?;
+    let claimed_revision = record.revision;
     let result = if record.config.repeat_completed {
         if let Some(session_id) = record.bound_session.as_deref() {
             state
@@ -253,7 +305,7 @@ async fn tick(app: &AppHandle) -> Result<()> {
     record.revision = next_revision(record.revision)?;
     record.outcome = if result.is_ok() { "queued" } else { "failed" }.into();
     // Noviji korisnički unos ne smije biti prepisan starim dovršetkom.
-    let _ = write_record(&state.db, Some(&claimed), &record)?;
+    let _ = write_record(&state.db, Some(claimed_revision), &record)?;
     Ok(())
 }
 
@@ -262,8 +314,16 @@ pub async fn run(app: AppHandle) {
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
-        if tick(&app).await.is_err() {
-            tracing::warn!("Native transfer schedule could not be processed");
+        let state = app.state::<AppState>();
+        match read_records(&state.db) {
+            Ok((_, records)) => {
+                for record in records {
+                    if tick_job(&app, record).await.is_err() {
+                        tracing::warn!("Native transfer schedule could not be processed");
+                    }
+                }
+            }
+            Err(_) => tracing::warn!("Native transfer schedules could not be loaded"),
         }
     }
 }
@@ -310,23 +370,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stale_schedule_claim_cannot_overwrite_newer_record() {
-        let db = Db::open_in_memory().unwrap();
-        let mut first = Record {
-            config: schedule("daily"),
+    fn job(id: &str, target: &str) -> Record {
+        let mut config = schedule("daily");
+        config.transfer_id = Some(target.into());
+        Record {
+            id: id.into(),
+            config,
             revision: 1,
             outcome: "saved".into(),
             bound_session: None,
-        };
+        }
+    }
+
+    #[test]
+    fn stale_schedule_claim_cannot_overwrite_newer_record() {
+        let db = Db::open_in_memory().unwrap();
+        let mut first = job("first", "transfer-a");
         assert!(write_record(&db, None, &first).unwrap());
         assert!(!write_record(&db, None, &first).unwrap());
-        let (raw, _) = read_record(&db).unwrap().unwrap();
         first.revision = 2;
         first.outcome = "claimed".into();
-        assert!(write_record(&db, Some(&raw), &first).unwrap());
-        assert!(!write_record(&db, Some(&raw), &first).unwrap());
-        assert_eq!(read_record(&db).unwrap().unwrap().1.outcome, "claimed");
+        assert!(write_record(&db, Some(1), &first).unwrap());
+        assert!(!write_record(&db, Some(1), &first).unwrap());
+        assert_eq!(read_records(&db).unwrap().1[0].outcome, "claimed");
+    }
+
+    #[test]
+    fn jobs_have_independent_revisions_and_reject_duplicate_targets() {
+        let db = Db::open_in_memory().unwrap();
+        let mut first = job("first", "transfer-a");
+        let mut second = job("second", "transfer-b");
+        assert!(write_record(&db, None, &first).unwrap());
+        assert!(write_record(&db, None, &second).unwrap());
+        assert!(write_record(&db, None, &job("duplicate", "transfer-a")).is_err());
+        first.revision = 2;
+        first.outcome = "claimed".into();
+        assert!(write_record(&db, Some(1), &first).unwrap());
+        second.revision = 2;
+        second.config.armed = false;
+        assert!(write_record(&db, Some(1), &second).unwrap());
+        first.revision = 3;
+        first.outcome = "queued".into();
+        assert!(write_record(&db, Some(2), &first).unwrap());
+        let (_, records) = read_records(&db).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].outcome, "queued");
+        assert!(!records[1].config.armed);
     }
 
     #[test]
@@ -335,29 +424,30 @@ mod tests {
             std::env::temp_dir().join(format!("ghostftp-scheduler-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("ghostftp.db");
-        let prior;
         {
             let db = Db::open(&path).unwrap();
-            let mut record = Record {
-                config: schedule("daily"),
-                revision: 1,
-                outcome: "saved".into(),
-                bound_session: None,
-            };
-            assert!(write_record(&db, None, &record).unwrap());
-            prior = read_record(&db).unwrap().unwrap().0;
+            let mut legacy = serde_json::to_value(job("legacy", "transfer-a")).unwrap();
+            legacy.as_object_mut().unwrap().remove("id");
+            db.settings_set(KEY, &legacy.to_string()).unwrap();
+            let (_, records) = read_records(&db).unwrap();
+            assert_eq!(records[0].id, "legacy");
+            let mut record = records[0].clone();
             record.revision = 2;
             record.config.last_run_at = 1_798_000_000_000;
             record.outcome = "claimed".into();
-            assert!(write_record(&db, Some(&prior), &record).unwrap());
+            assert!(write_record(&db, Some(1), &record).unwrap());
+            assert!(write_record(&db, None, &job("second", "transfer-b")).unwrap());
         }
         {
             let db = Db::open(&path).unwrap();
-            let (_, record) = read_record(&db).unwrap().unwrap();
+            let (_, records) = read_records(&db).unwrap();
+            assert_eq!(records.len(), 2);
+            let record = &records[0];
             assert_eq!(record.revision, 2);
             assert_eq!(record.outcome, "claimed");
             assert_eq!(record.config.last_run_at, 1_798_000_000_000);
-            assert!(!write_record(&db, Some(&prior), &record).unwrap());
+            assert!(!write_record(&db, Some(1), record).unwrap());
+            assert_eq!(records[1].id, "second");
         }
         std::fs::remove_dir_all(directory).unwrap();
     }

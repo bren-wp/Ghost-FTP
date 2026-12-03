@@ -291,9 +291,9 @@ export const ipc = {
 
   transferRetry: (transferId: string) =>
     invoke<void>("transfer_retry", { transferId }),
-  transferScheduleGet: () => invoke<import("@/stores/transferScheduleStore").NativeScheduleRecord | null>("transfer_schedule_get"),
-  transferScheduleSave: (config: import("@/stores/transferScheduleStore").TransferScheduleData, expectedRevision: number | null) =>
-    invoke<import("@/stores/transferScheduleStore").NativeScheduleRecord>("transfer_schedule_save", { config, expectedRevision }),
+  transferScheduleGet: () => invoke<import("@/stores/transferScheduleStore").NativeScheduleRecord[]>("transfer_schedule_get"),
+  transferScheduleSave: (config: import("@/stores/transferScheduleStore").TransferScheduleData, expectedRevision: number | null, jobId: string | null) =>
+    invoke<import("@/stores/transferScheduleStore").NativeScheduleRecord>("transfer_schedule_save", { config, expectedRevision, jobId }),
 
   transferMove: (transferId: string, direction: "up" | "down" | "high" | "normal" | "low") =>
     invoke<void>("transfer_move", { transferId, direction }),
