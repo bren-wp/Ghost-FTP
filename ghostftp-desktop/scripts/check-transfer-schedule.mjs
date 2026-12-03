@@ -102,29 +102,16 @@ test("a missed schedule remains due after laptop sleep without generating a seco
     "multiple resume/focus/online events must resolve to the same deduplication key");
 });
 
-test("native-window wake triggers check transfers and remove every event listener on unmount", () => {
-  const store = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
-  for (const [target, event] of [
-    ["document", "visibilitychange"],
-    ["window", "focus"],
-    ["window", "online"],
-    ["window", "pageshow"],
-  ]) {
-    assert.ok(store.includes(target + '.addEventListener("' + event + '"'),
-      "wake listener missing: " + event);
-    assert.ok(store.includes(target + '.removeEventListener("' + event + '"'),
-      "unmount leak: wake listener not removed: " + event);
-  }
-  assert.ok(store.includes('document.visibilityState === "visible"'));
-  assert.ok(store.includes("const timer = window.setInterval(runSafely, 10_000)"));
-  assert.ok(store.includes("window.clearInterval(timer)"));
-  assert.ok(store.includes("if (tickBusy) return"), "duplicate concurrent retries must be blocked");
-  assert.ok(store.includes('if (updateStatus === "downloading" || updateStatus === "ready" || updateStatus === "recoveryRequired") return'), "due schedules must defer during update installation and restart");
-  assert.ok(store.includes("due.getTime() <= schedule.lastRunAt"), "each occurrence is handled once");
+test("native scheduler owns transfer dispatch and durable occurrence admission", () => {
+  const native = readFileSync(new URL("../src-tauri/src/transfer_scheduler.rs", import.meta.url), "utf8");
+  const frontend = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
+  assert.ok(native.includes("background_admission()"));
+  assert.ok(native.indexOf("write_record(&state.db, Some(&raw), &record)") < native.indexOf("crate::commands::transfer_retry"));
+  assert.ok(native.includes("Some(&claimed)"));
+  assert.ok(frontend.includes("ipc.transferScheduleGet()"));
+  assert.ok(!frontend.includes("transfers.retry("));
 });
 
-
-// Pokrećemo stvarni scheduler store uz kontrolirani IPC i lokalnu pohranu.
 const storeSource = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
 const storeBegin = storeSource.indexOf("export type TransferScheduleMode");
 assert.ok(storeBegin >= 0);
@@ -137,110 +124,71 @@ const create = initializer => {
   return { getState: get, setState: set };
 };
 const persisted = new Map();
+let native = null;
 let failWrite = false;
 let failRemove = false;
 const localStorage = {
   getItem: key => persisted.get(key) ?? null,
-  setItem: (key, value) => { if (failWrite) throw Error("quota"); persisted.set(key, value); },
   removeItem: key => { if (failRemove) throw Error("cleanup"); persisted.delete(key); },
+};
+const toast = { warning: () => {}, error: () => {} };
+const messageOf = String;
+const ipc = {
+  transferScheduleGet: async () => native,
+  transferScheduleSave: async (config, revision) => {
+    if (failWrite) throw Error("quota");
+    if ((native?.revision ?? null) !== revision) throw Error("stale revision");
+    native = { config, revision: (revision ?? 0) + 1, outcome: "saved" };
+    return native;
+  },
 };
 export function seedMigration({writeFails=false, removeFails=false} = {}) {
   persisted.clear();
+  native = null;
   persisted.set("ghostftp.transferSchedule.v1", JSON.stringify({
     mode:"daily", date:"2026-01-01", time:"13:00", transferId:"old", armed:true, lastRunAt:123,
   }));
   failWrite = writeFails;
   failRemove = removeFails;
-  return { persisted, retryWrite: () => {failWrite = false;}, clear: () => {persisted.clear(); failWrite=false; failRemove=false;} };
-}
-const toast = { warning: () => {}, success: () => {}, error: () => {} };
-const messageOf = String;
-const useUpdater = { getState: () => ({ status: "idle" }) };
-let retry;
-const calls = [];
-const useTransfers = { getState: () => ({
-  initialized: true, byId: { old: {status: "done"}, fresh: {status: "done"} },
-  retry: id => { calls.push(id); return retry.promise; },
-}) };
-export function resetScheduler() {
-  calls.length = 0;
-  let resolve, reject;
-  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
-  retry = {promise, resolve, reject};
-  useTransferSchedule.setState({
-    mode: "once", date: "2000-01-01", time: "12:00",
-    transferId: "old", armed: true, lastRunAt: 0,
-  });
-  return { store: useTransferSchedule, calls, retry };
+  useTransferSchedule.setState({ ready: false, revision: null, saving: false });
+  return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native };
 }
 `;
-const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { runScheduleTick, loadSchedule };", {
+const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { initializeNativeSchedule };", {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   reportDiagnostics: true,
 });
 assert.deepEqual(schedulerModule.diagnostics ?? [], []);
-const { resetScheduler, runScheduleTick, loadSchedule, seedMigration } = await import(
+const {seedMigration, initializeNativeSchedule, useTransferSchedule} = await import(
   "data:text/javascript;base64," + Buffer.from(schedulerModule.outputText).toString("base64")
 );
 
-test("old one-shot retry completion cannot disarm or consume an edited schedule", async () => {
-  const {store, calls, retry} = resetScheduler();
-  const running = runScheduleTick();
-  assert.deepEqual(calls, ["old"]);
-  store.getState().setTarget("fresh");
-  store.getState().setArmed(true);
-  const marker = store.getState().lastRunAt;
-  retry.resolve();
-  await running;
-  assert.equal(store.getState().transferId, "fresh");
-  assert.equal(store.getState().armed, true);
-  assert.equal(store.getState().lastRunAt, marker);
+test("failed migration write preserves legacy data and retry commits it before cleanup", async () => {
+  const {persisted, retryWrite, getNative} = seedMigration({writeFails:true});
+  await assert.rejects(initializeNativeSchedule());
+  assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+  assert.equal(getNative(), null);
+  retryWrite();
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.lastRunAt, 123);
+  assert.equal(getNative().config.armed, false);
+  assert.equal(persisted.has("ghostftp.transferSchedule.v1"), false);
 });
 
-test("old failed retry cannot overwrite a user's disarm and rearm", async () => {
-  const {store, retry} = resetScheduler();
-  const running = runScheduleTick();
-  store.getState().setArmed(false);
-  store.getState().setArmed(true);
-  const marker = store.getState().lastRunAt;
-  retry.reject(new Error("network unavailable"));
-  await running;
-  assert.equal(store.getState().armed, true);
-  assert.equal(store.getState().lastRunAt, marker);
+test("cleanup failure preserves the committed native record and loaded target", async () => {
+  const {persisted, getNative} = seedMigration({removeFails:true});
+  await initializeNativeSchedule();
+  assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+  assert.equal(getNative().config.transferId, "old");
+  assert.equal(useTransferSchedule.getState().transferId, "old");
 });
 
-test("unchanged one-shot schedule still consumes the occurrence once", async () => {
-  const {store, calls, retry} = resetScheduler();
-  const running = runScheduleTick();
-  await runScheduleTick();
-  assert.deepEqual(calls, ["old"]);
-  retry.resolve();
-  await running;
-  assert.equal(store.getState().armed, false);
-  assert.ok(store.getState().lastRunAt > 0);
-  await runScheduleTick();
-  assert.deepEqual(calls, ["old"]);
-});
-
-test("failed migration write preserves the legacy schedule for the next startup", () => {
-  const {persisted, retryWrite, clear} = seedMigration({writeFails:true});
-  try {
-    assert.equal(loadSchedule().transferId, "old");
-    assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
-    assert.equal(persisted.has("ghostftp.transferSchedule.v2"), false);
-    retryWrite();
-    assert.equal(loadSchedule().lastRunAt, 123);
-    assert.ok(persisted.has("ghostftp.transferSchedule.v2"));
-    assert.equal(persisted.has("ghostftp.transferSchedule.v1"), false);
-  } finally {clear();}
-});
-
-test("cleanup failure after migration does not replace the loaded schedule with defaults", () => {
-  const {persisted, clear} = seedMigration({removeFails:true});
-  try {
-    assert.equal(loadSchedule().armed, true);
-    assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
-    assert.ok(persisted.has("ghostftp.transferSchedule.v2"));
-    assert.equal(loadSchedule().transferId, "old");
-  } finally {clear();}
+test("native state wins over leftover legacy data", async () => {
+  const {persisted, getNative} = seedMigration({removeFails:true});
+  await initializeNativeSchedule();
+  const prior = getNative();
+  persisted.set("ghostftp.transferSchedule.v1", '{"transferId":"stale"}');
+  await initializeNativeSchedule();
+  assert.equal(getNative(), prior);
+  assert.equal(useTransferSchedule.getState().transferId, "old");
 });

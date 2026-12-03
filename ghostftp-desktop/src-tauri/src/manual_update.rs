@@ -88,6 +88,9 @@ pub async fn check_manual_update() -> Result<Option<String>, String> {
 pub(crate) const UPDATE_ATTEMPT_KEY: &str = "nativeUpdateAttemptV1";
 
 pub(crate) fn ensure_public_setting(key: &str) -> Result<(), String> {
+    if key == crate::transfer_scheduler::KEY {
+        return Err("Reserved native transfer schedule state".into());
+    }
     if key == UPDATE_ATTEMPT_KEY {
         return Err("Reserved native update state".into());
     }

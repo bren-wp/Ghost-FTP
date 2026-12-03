@@ -1250,7 +1250,7 @@ impl TransferManager {
         v
     }
 
-    async fn get(&self, id: &str) -> Option<Transfer> {
+    pub(crate) async fn get(&self, id: &str) -> Option<Transfer> {
         self.transfers.lock().await.get(id).cloned()
     }
 

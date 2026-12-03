@@ -58,3 +58,7 @@ The previous local recursive path followed links and applied parent permissions 
 ## Remote recursive permissions — native Agent candidate
 
 New explicit wire operation, capability defaults false for older agents, both global and peer write grants required, shared Linux pinned-descriptor engine, no SSH shell fallback. Controller sends at most once and reports unknown/partial result on transport failure. Real encrypted Agent integration tests now exercise success, symlink rejection and read-only denial (NOT RUN). SFTP/FTP and non-Linux agents remain unsupported; partial changes and concurrent external namespace changes remain limitations.
+
+## Native background retry scheduler — v0.99.98 candidate
+
+New Rust scheduler uses SQLite compare-and-set records, native local calendar, durable occurrence claim before transfer retry, update admission gate and conditional outcome publication. No replay of an already claimed occurrence after restart. Supports failed/canceled transfer retries only; no OS service when desktop process is closed. Native calendar and CAS tests added (NOT RUN). Full real-protocol scheduled transfer acceptance remains pending.
