@@ -136,7 +136,15 @@ const localStorage = {
   getItem: key => persisted.get(key) ?? null,
   removeItem: key => { if (failRemove) throw Error("cleanup"); persisted.delete(key); },
 };
-const toast = { warning: () => {}, error: () => {} };
+let notices = 0;
+const toast = { warning: () => {}, error: () => { notices++; } };
+let intervalCallback;
+const window = {
+  setInterval: callback => { intervalCallback = callback; return 1; },
+  clearInterval: () => { intervalCallback = undefined; },
+};
+export const schedulerTick = () => intervalCallback?.();
+export const notificationCount = () => notices;
 const messageOf = String;
 const ipc = {
   transferScheduleGet: async () => native,
@@ -158,6 +166,7 @@ export function seedMigration({writeFails=false, removeFails=false} = {}) {
   }));
   failWrite = writeFails;
   failRemove = removeFails;
+  notices = 0;
   useTransferSchedule.setState({ ready: false, revision: null, saving: false, jobs: [], jobId: null });
   return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native[0] ?? null, getJobs: () => native };
 }
@@ -167,7 +176,7 @@ const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" 
   reportDiagnostics: true,
 });
 assert.deepEqual(schedulerModule.diagnostics ?? [], []);
-const {seedMigration, initializeNativeSchedule, useTransferSchedule} = await import(
+const {seedMigration, initializeNativeSchedule, useTransferSchedule, initTransferScheduler, schedulerTick, notificationCount} = await import(
   "data:text/javascript;base64," + Buffer.from(schedulerModule.outputText).toString("base64")
 );
 
@@ -215,4 +224,26 @@ test("creating and cancelling a second job preserves the first independent sched
   assert.equal(getJobs().find(job => job.config.transferId === "second").config.armed, false);
   useTransferSchedule.getState().selectJob(firstId);
   assert.equal(useTransferSchedule.getState().transferId, "old");
+});
+
+test("initialization retries transient migration failure without repeated notifications", async () => {
+  const {persisted, retryWrite, getNative} = seedMigration({writeFails:true});
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const stop = initTransferScheduler();
+  try {
+    await settle();
+    assert.equal(useTransferSchedule.getState().ready, false);
+    assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+    assert.equal(notificationCount(), 1);
+    schedulerTick();
+    await settle();
+    assert.equal(notificationCount(), 1, "persistent errors must not flood notifications");
+    retryWrite();
+    schedulerTick();
+    await settle();
+    assert.equal(useTransferSchedule.getState().ready, true);
+    assert.equal(getNative().config.transferId, "old");
+    assert.equal(getNative().config.armed, false);
+    assert.equal(persisted.has("ghostftp.transferSchedule.v1"), false);
+  } finally { stop(); }
 });

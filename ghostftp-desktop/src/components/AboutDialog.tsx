@@ -27,9 +27,6 @@ import { APP_LOCALES, tr } from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import { useDialog } from "@/hooks/useDialog";
 
-// GitHub remains available only as a separately labelled source-code destination.
-const PROJECT_REPOSITORY_URL = "https://github.com/bren-wp/Ghost-FTP";
-
 type AboutTab = "about" | "updates" | "help" | "privacy";
 interface Props { onClose: () => void; initialTab?: Exclude<AboutTab, "privacy"> }
 
@@ -143,7 +140,6 @@ function AboutContent({ onNavigate }: { onNavigate: (tab: AboutTab) => void }) {
             <OfficialLinkRow icon={<ShieldCheck size={18}/>} title={tr("Privacy Policy")} subtitle={tr("Official privacy policy")} url={PRODUCT_PRIVACY_URL}/>
             <OfficialLinkRow icon={<FileText size={18}/>} title={tr("Terms of use / EULA")} subtitle={tr("Official terms of use")} url={PRODUCT_EULA_URL}/>
             <OfficialLinkRow icon={<LifeBuoy size={18}/>} title={tr("Contact")} subtitle={tr("Ask a question or report a problem")} url={PRODUCT_CONTACT_URL}/>
-            <OfficialLinkRow icon={<Globe2 size={18}/>} title={tr("Project repository")} subtitle={tr("Source code and verified releases")} url={PROJECT_REPOSITORY_URL}/>
             <LinkRow icon={<RefreshCw size={18}/>} title={tr("Updates")} subtitle="Check the update status" onClick={() => onNavigate("updates")}/>
           </div>
         </aside>

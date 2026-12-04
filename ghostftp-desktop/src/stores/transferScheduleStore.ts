@@ -156,19 +156,34 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
 }));
 
 let initialization: Promise<void> | null = null;
+let initializationFailureReported = false;
+
+function ensureInitialization() {
+  if (!initialization && !useTransferSchedule.getState().ready) {
+    initialization = initializeNativeSchedule()
+      .then(() => { initializationFailureReported = false; })
+      .catch((error) => {
+        if (!initializationFailureReported) {
+          toast.error("Transfer schedule unavailable", messageOf(error));
+          initializationFailureReported = true;
+        }
+      })
+      .finally(() => { initialization = null; });
+  }
+}
+
 export function initTransferScheduler() {
   let stopped = false;
   let polling = false;
-  if (!initialization) {
-    initialization = initializeNativeSchedule().catch((error) => {
-      toast.error("Transfer schedule unavailable", messageOf(error));
-      initialization = null;
-    });
-  }
+  ensureInitialization();
   // Samo prikaz nativnog stanja; ovaj timer nikada ne pokreće prijenos.
   const refresh = async () => {
-    if (stopped || polling || !useTransferSchedule.getState().ready ||
-        useTransferSchedule.getState().saving) return;
+    if (stopped || polling || useTransferSchedule.getState().saving) return;
+    // Privremeni kvar pri pokretanju ne smije trajno zaključati rasporede.
+    if (!useTransferSchedule.getState().ready) {
+      ensureInitialization();
+      return;
+    }
     polling = true;
     try {
       const generation = saveGeneration;

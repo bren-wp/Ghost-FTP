@@ -260,7 +260,7 @@ jobs:
           set -euo pipefail
           # The update-service endpoint remains separate from the in-app help links.
           grep -Fq 'PRODUCT_SITE = "https://ghostftp.com"' ghostftp-desktop/src/lib/release.ts
-          grep -Fq 'const PROJECT_REPOSITORY_URL = "https://github.com/bren-wp/Ghost-FTP";' ghostftp-desktop/src/components/AboutDialog.tsx
+          ! grep -Fiq 'github.com' ghostftp-desktop/src/components/AboutDialog.tsx ghostftp-desktop/src/lib/release.ts
           grep -Fq 'More Than Transfer. Total Control.' ghostftp-desktop/src/components/AboutDialog.tsx
           grep -Fq 'PRODUCT_SUPPORT_URL' ghostftp-desktop/src/components/AboutDialog.tsx
           grep -Fq 'PRODUCT_PRIVACY_URL' ghostftp-desktop/src/components/AboutDialog.tsx

@@ -847,13 +847,17 @@ for (const required of [
   "PRODUCT_DOCUMENTATION_URL",
   "PRODUCT_PRIVACY_URL",
   "PRODUCT_CONTACT_URL",
-  'tr("Project repository")',
-  "PROJECT_REPOSITORY_URL",
 ]) {
   if (!about.includes(required)) failures.push(`Help & About missing localized/official contract: ${required}`);
 }
 for (const forbidden of ["openOfficialUrl", "ReferenceWindowTitlebar", "Visit ghostftp.com"]) {
   if (about.includes(forbidden)) failures.push(`Help & About still escapes the single-window shell: ${forbidden}`);
+}
+
+for (const forbidden of ["github.com", "PROJECT_REPOSITORY_URL", 'tr("Project repository")', "Source code and verified releases"]) {
+  if (about.includes(forbidden) || read("src/lib/release.ts").includes(forbidden)) {
+    failures.push(`Product-facing Help & About must not expose repository links: ${forbidden}`);
+  }
 }
 
 const siteManager = read("src/components/SiteManagerDialog.tsx") + "\n" + read("src/components/SiteManagerEmptyState.tsx");
