@@ -138,6 +138,47 @@ updateJson("updates/latest.template.json", (j) => {
     `https://github.com/bren-wp/Ghost-FTP/releases/download/v${version}/GhostFTP-Linux-x86_64-v${version}.AppImage`;
 });
 
+// Synchronize the maintained version headers only; preserve historical audit
+// evidence, release notes, and provider/test acceptance statements.
+if (previousPublishedVersion) {
+  const label = config.channel === "stable" ? "Stable" : "Preview";
+  for (const rel of [
+    "docs/cloud/PROVIDERS.md",
+    "docs/qa/CLOUD_E2E.md",
+    "docs/qa/INSTALLER.md",
+    "docs/status/PRODUCTION_READINESS.md",
+  ]) {
+    let source = read(rel);
+    source = replaceRequired(
+      source,
+      /^(> \*\*Active development source:\*\* Ghost FTP )\d+\.\d+\.\d+ (?:Stable|Preview)/m,
+      (_, prefix) => prefix + version + " " + label,
+      rel,
+    );
+    // The publication date is historical evidence, not the current build date.
+    // If the predecessor changes, remove its old date rather than guessing.
+    source = replaceRequired(
+      source,
+      /^(> \*\*Previous canonical release:\*\* v)(\d+\.\d+\.\d+)([^\r\n]*)/m,
+      (_, prefix, old, suffix) => prefix + previousPublishedVersion + (old === previousPublishedVersion ? suffix : "."),
+      rel,
+    );
+    source = source.replace(
+      /^(> \*\*Active source:\*\* Ghost FTP v?)\d+\.\d+\.\d+ (?:Stable|Preview)/m,
+      (_, prefix) => prefix + version + " " + label,
+    );
+    source = source.replace(
+      /(\*\*Previous(?:ly published| canonical) release:\*\* v)(\d+\.\d+\.\d+)( \([^\r\n)]*\))?/g,
+      (_, prefix, old, date = "") => prefix + previousPublishedVersion + (old === previousPublishedVersion ? date : ""),
+    );
+    if (rel === "docs/status/PRODUCTION_READINESS.md") {
+      source = source.replace(/^# Ghost FTP \d+\.\d+\.\d+ — desktop production-readiness assessment$/m,
+        "# Ghost FTP " + version + " — desktop production-readiness assessment");
+    }
+    apply(rel, source);
+  }
+}
+
 // Documentation screenshots intentionally stay pinned to the newest published
 // release. Development version bumps must not relabel release-proven imagery
 // before that version is actually published.
