@@ -1,7 +1,7 @@
 {
   "name": "ghostftp-desktop",
   "private": true,
-  "version": "0.99.98",
+  "version": "0.99.99",
   "type": "module",
   "workspaces": [
     "packages/*"

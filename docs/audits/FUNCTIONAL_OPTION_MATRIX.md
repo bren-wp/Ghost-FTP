@@ -74,3 +74,9 @@ New Rust scheduler uses SQLite compare-and-set records, native local calendar, d
 ## Persistent multi-job scheduler candidate
 
 The existing native single-record format is read losslessly, then atomically upgraded to a bounded collection (128 jobs, one job per transfer). Independent job revision CAS preserves concurrent changes to other jobs; scheduler claims each job independently before dispatch. Transfer Center supports selecting, creating, and disarming jobs. Reserved schedule state excluded from generic settings reads. Added native legacy-on-disk migration, multi-job revision and duplicate-target regression plus frontend job lifecycle test (NOT RUN). OS service and safe cross-restart successful recurrence remain open.
+
+## v0.99.99 candidate — startup recovery and official product links
+
+- Static finding: failed scheduler initialization leaves `ready=false`, and the previous refresh loop returned without retrying. The candidate retries initialization through the existing timer, uses one in-flight request, preserves failed migration input, and reports one error per failure streak. Regression test added; exact-head CI and native acceptance pending.
+- Remove the Help & About repository row and unused frontend release URL; native external-link allowlist explicitly rejects the repository root and releases page. Retain the branded manual update center, official help and required third-party notices. Internal signed-update artifact validation is unchanged.
+- Full acceptance remains open: OS service, cross-restart successful recurrence, complete native UI action coverage, all supported protocol failure paths, credential-vault recovery and installed update safety.

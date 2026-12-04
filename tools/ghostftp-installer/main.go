@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "0.99.98"
+const version = "0.99.99"
 
 //go:embed site/* site/assets/* payload/GhostFTP.exe
 var bundle embed.FS

@@ -1,5 +1,11 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 0.99.99 — 4 December 2026 (development candidate)
+
+- Remove user-facing repository links and reject GitHub destinations in the product external-link command; retain official product support and signed-update verification.
+- Recover transfer scheduler initialization after transient storage or IPC failure without notification flooding; preserve legacy schedules until migration succeeds.
+- Add regression tests and source contracts. Native acceptance remains pending.
+
 ## 0.99.98 — 3 December 2026 (development candidate)
 
 - Preserve legacy transfer schedules if migration persistence fails and retain the loaded configuration if cleanup fails.
