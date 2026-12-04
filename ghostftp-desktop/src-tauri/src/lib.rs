@@ -557,6 +557,7 @@ original user data and staged restore were preserved for repair"
             commands::transfer_retry,
             transfer_scheduler::transfer_schedule_get,
             transfer_scheduler::transfer_schedule_save,
+            transfer_scheduler::transfer_schedule_delete,
             commands::transfer_pause_all,
             commands::transfer_resume_all,
             commands::transfer_set_concurrency,

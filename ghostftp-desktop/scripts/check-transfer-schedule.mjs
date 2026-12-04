@@ -130,6 +130,7 @@ const create = initializer => {
 };
 const persisted = new Map();
 let native = [];
+let nativeInitialized = false;
 let failWrite = false;
 let failRemove = false;
 const localStorage = {
@@ -147,7 +148,13 @@ export const schedulerTick = () => intervalCallback?.();
 export const notificationCount = () => notices;
 const messageOf = String;
 const ipc = {
-  transferScheduleGet: async () => native,
+  transferScheduleGet: async () => ({ initialized: nativeInitialized, jobs: native }),
+  transferScheduleDelete: async (jobId, revision) => {
+    const previous = native.find(job => job.id === jobId);
+    if (!previous || previous.revision !== revision || previous.config.armed || previous.outcome === "claimed") throw Error("unsafe deletion");
+    native = native.filter(job => job.id !== jobId);
+    return native;
+  },
   transferScheduleSave: async (config, revision, jobId) => {
     if (failWrite) throw Error("quota");
     const previous = native.find(job => job.id === jobId);
@@ -155,12 +162,14 @@ const ipc = {
     if (native.some(job => job.id !== jobId && job.config.transferId === config.transferId)) throw Error("duplicate target");
     const saved = { id: jobId ?? "job-" + native.length, config, revision: (revision ?? 0) + 1, outcome: "saved" };
     native = [...native.filter(job => job.id !== saved.id), saved];
+    nativeInitialized = true;
     return saved;
   },
 };
 export function seedMigration({writeFails=false, removeFails=false} = {}) {
   persisted.clear();
   native = [];
+  nativeInitialized = false;
   persisted.set("ghostftp.transferSchedule.v1", JSON.stringify({
     mode:"daily", date:"2026-01-01", time:"13:00", transferId:"old", armed:true, lastRunAt:123,
   }));
@@ -246,4 +255,26 @@ test("initialization retries transient migration failure without repeated notifi
     assert.equal(getNative().config.armed, false);
     assert.equal(persisted.has("ghostftp.transferSchedule.v1"), false);
   } finally { stop(); }
+});
+
+test("delete only inactive jobs and never resurrect a leftover migrated schedule", async () => {
+  const { persisted, getJobs } = seedMigration({removeFails:true});
+  await initializeNativeSchedule();
+  const firstId = getJobs()[0].id;
+  useTransferSchedule.getState().selectJob(null);
+  useTransferSchedule.getState().setMode("daily");
+  await useTransferSchedule.getState().arm("second");
+  await useTransferSchedule.getState().remove();
+  assert.equal(getJobs().length, 2, "active schedule must not be deleted");
+  await useTransferSchedule.getState().disarm();
+  await useTransferSchedule.getState().remove();
+  assert.equal(getJobs().length, 1);
+  assert.equal(getJobs()[0].id, firstId);
+  useTransferSchedule.getState().selectJob(firstId);
+  await useTransferSchedule.getState().remove();
+  assert.equal(getJobs().length, 0);
+  assert.ok(persisted.has("ghostftp.transferSchedule.v1"));
+  await initializeNativeSchedule();
+  assert.equal(getJobs().length, 0, "persisted empty snapshot must suppress legacy migration");
+  assert.equal(useTransferSchedule.getState().jobId, null);
 });

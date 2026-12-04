@@ -178,11 +178,58 @@ fn next_revision(revision: u64) -> Result<u64> {
         .context("schedule revision exhausted")
 }
 
+// Zadržavamo prazan trajni zapis nakon brisanja zadnjeg rasporeda.
+// Tako stari lokalni zapis više ne može biti ponovno uvezen.
+#[derive(Serialize)]
+pub struct ScheduleSnapshot {
+    initialized: bool,
+    jobs: Vec<Record>,
+}
+
 #[tauri::command]
-pub async fn transfer_schedule_get(state: State<'_, AppState>) -> Result<Vec<Record>, String> {
+pub async fn transfer_schedule_get(
+    state: State<'_, AppState>,
+) -> Result<ScheduleSnapshot, String> {
     read_records(&state.db)
-        .map(|(_, records)| records)
+        .map(|(raw, jobs)| ScheduleSnapshot {
+            initialized: raw.is_some(),
+            jobs,
+        })
         .map_err(|_| "Could not read the native transfer schedules".into())
+}
+
+fn delete_record(db: &Db, id: &str, expected_revision: u64) -> Result<Vec<Record>> {
+    for _ in 0..8 {
+        let (raw, mut records) = read_records(db)?;
+        let index = records
+            .iter()
+            .position(|record| record.id == id)
+            .context("Schedule no longer exists")?;
+        let record = &records[index];
+        anyhow::ensure!(
+            record.revision == expected_revision,
+            "The schedule changed; reload it before deleting"
+        );
+        anyhow::ensure!(
+            !record.config.armed && record.outcome != "claimed",
+            "Cancel the schedule and resolve any pending admission before deleting"
+        );
+        records.remove(index);
+        let next = serde_json::to_string(&records)?;
+        if db.scheduler_compare_and_set(KEY, raw.as_deref(), &next)? {
+            return Ok(records);
+        }
+    }
+    anyhow::bail!("The schedules changed; reload them before deleting")
+}
+
+#[tauri::command]
+pub async fn transfer_schedule_delete(
+    job_id: String,
+    expected_revision: u64,
+    state: State<'_, AppState>,
+) -> Result<Vec<Record>, String> {
+    delete_record(&state.db, &job_id, expected_revision).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -416,6 +463,37 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].outcome, "queued");
         assert!(!records[1].config.armed);
+    }
+
+    #[test]
+    fn inactive_job_deletion_preserves_other_jobs_and_empty_native_marker() {
+        let db = Db::open_in_memory().unwrap();
+        let mut first = job("first", "transfer-a");
+        let mut second = job("second", "transfer-b");
+        assert!(write_record(&db, None, &first).unwrap());
+        assert!(write_record(&db, None, &second).unwrap());
+        assert!(delete_record(&db, "first", 1).is_err());
+        first.config.armed = false;
+        first.revision = 2;
+        assert!(write_record(&db, Some(1), &first).unwrap());
+        assert!(delete_record(&db, "first", 1).is_err());
+        let remaining = delete_record(&db, "first", 2).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "second");
+
+        second.config.armed = false;
+        second.revision = 2;
+        second.outcome = "claimed".into();
+        assert!(write_record(&db, Some(1), &second).unwrap());
+        assert!(delete_record(&db, "second", 2).is_err());
+        second.revision = 3;
+        second.outcome = "failed".into();
+        assert!(write_record(&db, Some(2), &second).unwrap());
+        assert!(delete_record(&db, "second", 3).unwrap().is_empty());
+        let (raw, jobs) = read_records(&db).unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(raw.as_deref(), Some("[]"));
+        assert!(!write_record(&db, Some(3), &second).unwrap());
     }
 
     #[test]

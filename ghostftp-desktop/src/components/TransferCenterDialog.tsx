@@ -98,6 +98,7 @@ export function TransferCenterDialog({ onClose }: Props) {
   const selectScheduleJob = useTransferSchedule((state) => state.selectJob);
   const armSchedule = useTransferSchedule((state) => state.arm);
   const disarmSchedule = useTransferSchedule((state) => state.disarm);
+  const removeSchedule = useTransferSchedule((state) => state.remove);
   const [logClearedAt, setLogClearedAt] = useState(0);
   const [bandwidthHistory, setBandwidthHistory] = useState<BandwidthSample[]>([]);
   const backendActionInFlight = useRef(new Set<string>());
@@ -777,9 +778,10 @@ export function TransferCenterDialog({ onClose }: Props) {
             <div className="mb-3 text-[10.5px] text-text-muted">
               Schedule a retry or repeat a completed transfer with its original connection and overwrite authorization while Ghost FTP is running.
             </div>
+            <div className="mb-2 flex items-center gap-2">
             <select
               aria-label="Scheduled jobs"
-              className="ghost-ref-input mb-2 h-9 w-full"
+              className="ghost-ref-input h-9 min-w-0 flex-1"
               disabled={!scheduleReady || scheduleSaving}
               value={scheduleJobId ?? ""}
               onChange={(event) => selectScheduleJob(event.target.value || null)}
@@ -795,6 +797,17 @@ export function TransferCenterDialog({ onClose }: Props) {
                 );
               })}
             </select>
+            <button
+              type="button"
+              className="ghost-primary-button shrink-0"
+              disabled={!scheduleReady || scheduleSaving || scheduleJobId === null ||
+                scheduleArmed || scheduleOutcome === "claimed"}
+              onClick={() => void removeSchedule()}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              Delete
+            </button>
+            </div>
             <div className="grid grid-cols-4 gap-1 rounded-md border border-border bg-[#051929] p-1">
               {(["off","once","daily","weekly"] as const).map((mode) => (
                 <button
