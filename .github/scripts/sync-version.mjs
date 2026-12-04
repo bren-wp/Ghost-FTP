@@ -167,10 +167,10 @@ if (previousPublishedVersion) {
       /^(> \*\*Active source:\*\* Ghost FTP v?)\d+\.\d+\.\d+ (?:Stable|Preview)/m,
       (_, prefix) => prefix + version + " " + label,
     );
-    source = source.replace(
-      /(\*\*Previous(?:ly published| canonical) release:\*\* v)(\d+\.\d+\.\d+)( \([^\r\n)]*\))?/g,
+    source = source.replace(/^> \*\*Active source:\*\*[^\r\n]*$/m, line => line.replace(
+      /(\*\*Previous(?:ly published| canonical) release:\*\* v)(\d+\.\d+\.\d+)( \([^\r\n)]*\))?/,
       (_, prefix, old, date = "") => prefix + previousPublishedVersion + (old === previousPublishedVersion ? date : ""),
-    );
+    ));
     if (rel === "docs/status/PRODUCTION_READINESS.md") {
       source = source.replace(/^# Ghost FTP \d+\.\d+\.\d+ — desktop production-readiness assessment$/m,
         "# Ghost FTP " + version + " — desktop production-readiness assessment");

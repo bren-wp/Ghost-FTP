@@ -65,6 +65,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ghostftp-desktop tools updates ghostftp-desktop/src-tauri/Cargo.lock
+          git add docs/cloud/PROVIDERS.md docs/qa/CLOUD_E2E.md docs/qa/INSTALLER.md docs/status/PRODUCTION_READINESS.md
           if git diff --cached --quiet; then
             echo "All version metadata already synchronized."
             exit 0
