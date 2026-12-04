@@ -187,9 +187,7 @@ pub struct ScheduleSnapshot {
 }
 
 #[tauri::command]
-pub async fn transfer_schedule_get(
-    state: State<'_, AppState>,
-) -> Result<ScheduleSnapshot, String> {
+pub async fn transfer_schedule_get(state: State<'_, AppState>) -> Result<ScheduleSnapshot, String> {
     read_records(&state.db)
         .map(|(raw, jobs)| ScheduleSnapshot {
             initialized: raw.is_some(),
