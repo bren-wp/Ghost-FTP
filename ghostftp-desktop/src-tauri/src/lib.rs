@@ -141,9 +141,6 @@ fn is_approved_external_url(parsed: &url::Url) -> bool {
         );
     // Only the update center root is allowed; never arbitrary download or redirect URLs.
     let official_update_center = host == "update.ghostftp.com" && path == "/";
-    // The source-code repository is explicitly distinguished from support.
-    let approved_project_page = host == "github.com"
-        && matches!(path, "/bren-wp/Ghost-FTP" | "/bren-wp/Ghost-FTP/releases");
     // Only these exact provider help pages. Do not permit generic provider
     // URLs, user-submitted file links or token-bearing redirect queries.
     let official_provider_docs = (host == "mega.nz" && path == "/cmd")
@@ -154,10 +151,7 @@ fn is_approved_external_url(parsed: &url::Url) -> bool {
         && parsed.port().is_none()
         && parsed.query().is_none()
         && parsed.fragment().is_none()
-        && (official_help_page
-            || official_update_center
-            || approved_project_page
-            || official_provider_docs)
+        && (official_help_page || official_update_center || official_provider_docs)
 }
 
 #[tauri::command]
@@ -563,6 +557,7 @@ original user data and staged restore were preserved for repair"
             commands::transfer_retry,
             transfer_scheduler::transfer_schedule_get,
             transfer_scheduler::transfer_schedule_save,
+            transfer_scheduler::transfer_schedule_delete,
             commands::transfer_pause_all,
             commands::transfer_resume_all,
             commands::transfer_set_concurrency,
@@ -631,8 +626,6 @@ mod init_script_tests {
             "https://ghostftp.com/hr/how-to-download",
             "https://ghostftp.com/hr/privacy",
             "https://ghostftp.com/hr/terms",
-            "https://github.com/bren-wp/Ghost-FTP",
-            "https://github.com/bren-wp/Ghost-FTP/releases",
             "https://mega.nz/cmd",
             "https://proton.me/blog/proton-drive-cli",
         ] {
@@ -652,6 +645,8 @@ mod init_script_tests {
             "https://update.ghostftp.com/downloads/installer.exe",
             "https://user@update.ghostftp.com/",
             "http://github.com/bren-wp/Ghost-FTP",
+            "https://github.com/bren-wp/Ghost-FTP",
+            "https://github.com/bren-wp/Ghost-FTP/releases",
             "https://mega.nz/cmd?token=secret",
             "https://mega.nz/cmd/../cmd",
             "https://mega.nz/cmd#account",

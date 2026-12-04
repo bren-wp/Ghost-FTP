@@ -637,7 +637,7 @@ requireIncludes(
     'backendActionBusy.has("queue")',
     'backendActionBusy.has(`transfer:${transfer.id}`)',
     "role=\"menuitem\"",
-    "disabled={!scheduleReady || scheduleSaving || (!scheduleArmed &&",
+    'disabled={!scheduleReady || scheduleSaving || scheduleOutcome === "claimed" || (!scheduleArmed &&',
     'selected.status !== "error" && selected.status !== "canceled" && selected.status !== "done"',
     "void disarmSchedule();",
     'void armSchedule(selected.id, selected.status === "done");',

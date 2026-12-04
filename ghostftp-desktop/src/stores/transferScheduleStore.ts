@@ -24,6 +24,11 @@ export interface NativeScheduleRecord {
   outcome: string;
 }
 
+export interface NativeScheduleSnapshot {
+  initialized: boolean;
+  jobs: NativeScheduleRecord[];
+}
+
 interface TransferScheduleState extends TransferScheduleData {
   ready: boolean;
   saving: boolean;
@@ -37,6 +42,7 @@ interface TransferScheduleState extends TransferScheduleData {
   setTime: (time: string) => void;
   arm: (transferId: string, repeatCompleted?: boolean) => Promise<void>;
   disarm: () => Promise<void>;
+  remove: () => Promise<void>;
 }
 
 const STORAGE_KEY = "ghostftp.transferSchedule.v2";
@@ -85,8 +91,12 @@ let saveGeneration = 0;
 // Uvoz samo kada nativni zapis još ne postoji; stari zapis ostaje netaknut
 // dok SQLite spremanje nije potvrđeno.
 async function initializeNativeSchedule() {
-  const current = await ipc.transferScheduleGet();
+  const { initialized, jobs: current } = await ipc.transferScheduleGet();
   if (current.length) { adopt(current[0], current); return; }
+  if (initialized) {
+    useTransferSchedule.setState({ ...defaults(), ready: true, jobs: [], jobId: null, revision: null, outcome: null });
+    return;
+  }
   const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
   if (!raw) { useTransferSchedule.setState({ready: true}); return; }
   const config = normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
@@ -104,7 +114,7 @@ async function initializeNativeSchedule() {
 
 async function save(config: TransferScheduleData) {
   const state = useTransferSchedule.getState();
-  if (!state.ready || state.saving) return;
+  if (!state.ready || state.saving || state.outcome === "claimed") return;
   saveGeneration++;
   useTransferSchedule.setState({saving: true});
   try {
@@ -112,7 +122,7 @@ async function save(config: TransferScheduleData) {
   } catch (error) {
     toast.error("Transfer schedule was not saved", messageOf(error));
     try {
-      const current = await ipc.transferScheduleGet();
+      const { jobs: current } = await ipc.transferScheduleGet();
       const selected = current.find(job => job.id === state.jobId);
       if (selected) adopt(selected, current);
       else useTransferSchedule.setState({jobs: current});
@@ -137,9 +147,9 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
     const record = get().jobs.find(job => job.id === id);
     if (record) adopt(record, get().jobs);
   },
-  setMode: (mode) => { if (!get().armed && !get().saving) set({mode}); },
-  setDate: (date) => { if (!get().armed && !get().saving && validDateInput(date)) set({date}); },
-  setTime: (time) => { if (!get().armed && !get().saving && validClock(time)) set({time}); },
+  setMode: (mode) => { if (!get().armed && !get().saving && get().outcome !== "claimed") set({mode}); },
+  setDate: (date) => { if (!get().armed && !get().saving && get().outcome !== "claimed" && validDateInput(date)) set({date}); },
+  setTime: (time) => { if (!get().armed && !get().saving && get().outcome !== "claimed" && validClock(time)) set({time}); },
   arm: async (transferId, repeatCompleted = false) => {
     const current = dataFromState(get());
     if (current.mode === "off") return;
@@ -153,31 +163,64 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
     await save({...current, transferId, armed: true, lastRunAt: Date.now(), repeatCompleted});
   },
   disarm: async () => { await save({...dataFromState(get()), armed: false}); },
+  remove: async () => {
+    const state = get();
+    if (!state.ready || state.saving || state.armed || state.outcome === "claimed" ||
+      state.jobId === null || state.revision === null) return;
+    saveGeneration++;
+    set({ saving: true });
+    try {
+      const jobs = await ipc.transferScheduleDelete(state.jobId, state.revision);
+      set({ ...defaults(), jobs, jobId: null, revision: null, outcome: null });
+    } catch (error) {
+      toast.error("Transfer schedule was not saved", messageOf(error));
+    } finally {
+      saveGeneration++;
+      set({ saving: false });
+    }
+  },
 }));
 
 let initialization: Promise<void> | null = null;
+let initializationFailureReported = false;
+
+function ensureInitialization() {
+  if (!initialization && !useTransferSchedule.getState().ready) {
+    initialization = initializeNativeSchedule()
+      .then(() => { initializationFailureReported = false; })
+      .catch((error) => {
+        if (!initializationFailureReported) {
+          toast.error("Transfer schedule unavailable", messageOf(error));
+          initializationFailureReported = true;
+        }
+      })
+      .finally(() => { initialization = null; });
+  }
+}
+
 export function initTransferScheduler() {
   let stopped = false;
   let polling = false;
-  if (!initialization) {
-    initialization = initializeNativeSchedule().catch((error) => {
-      toast.error("Transfer schedule unavailable", messageOf(error));
-      initialization = null;
-    });
-  }
+  ensureInitialization();
   // Samo prikaz nativnog stanja; ovaj timer nikada ne pokreće prijenos.
   const refresh = async () => {
-    if (stopped || polling || !useTransferSchedule.getState().ready ||
-        useTransferSchedule.getState().saving) return;
+    if (stopped || polling || useTransferSchedule.getState().saving) return;
+    // Privremeni kvar pri pokretanju ne smije trajno zaključati rasporede.
+    if (!useTransferSchedule.getState().ready) {
+      ensureInitialization();
+      return;
+    }
     polling = true;
     try {
       const generation = saveGeneration;
-      const records = await ipc.transferScheduleGet();
+      const { jobs: records } = await ipc.transferScheduleGet();
       const state = useTransferSchedule.getState();
       if (stopped || state.saving || generation !== saveGeneration) return;
       const record = records.find(job => job.id === state.jobId);
       if (record && (state.revision === null || record.revision > state.revision)) {
         adopt(record, records);
+      } else if (state.jobId !== null && !record) {
+        useTransferSchedule.setState({ ...defaults(), jobs: records, jobId: null, revision: null, outcome: null });
       } else {
         useTransferSchedule.setState({jobs: records});
       }

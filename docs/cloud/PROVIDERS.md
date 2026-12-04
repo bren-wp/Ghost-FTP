@@ -1,9 +1,9 @@
-> **Active development source:** Ghost FTP 0.99.98 Stable (Windows/Linux). Publication is determined by GitHub Releases.
-> **Previous canonical release:** v0.99.97 (published 1 December 2026).
+> **Active development source:** Ghost FTP 0.99.99 Stable (Windows/Linux). Publication is determined by GitHub Releases.
+> **Previous canonical release:** v0.99.98 (published 3 December 2026).
 
 # Ghost FTP — Windows/Linux cloud provider inventory
 
-> **Active source:** Ghost FTP 0.99.98 Stable candidate. **Previous canonical release:** v0.99.97. Supported platforms: Windows and Linux.
+> **Active source:** Ghost FTP 0.99.99 Stable candidate. **Previous canonical release:** v0.99.98. Supported platforms: Windows and Linux.
 
 **SOURCE PRESENT** means implementation files exist; it is not live vendor certification. Features depend on account scopes and adapter capabilities. No provider receives a LIVE VERIFIED label without genuine authenticated end-to-end evidence.
 

@@ -138,6 +138,81 @@ updateJson("updates/latest.template.json", (j) => {
     `https://github.com/bren-wp/Ghost-FTP/releases/download/v${version}/GhostFTP-Linux-x86_64-v${version}.AppImage`;
 });
 
+// Synchronize the maintained version headers only; preserve historical audit
+// evidence, release notes, and provider/test acceptance statements.
+if (previousPublishedVersion) {
+  const label = config.channel === "stable" ? "Stable" : "Preview";
+  for (const rel of [
+    "docs/cloud/PROVIDERS.md",
+    "docs/qa/CLOUD_E2E.md",
+    "docs/qa/INSTALLER.md",
+    "docs/status/PRODUCTION_READINESS.md",
+  ]) {
+    let source = read(rel);
+    source = replaceRequired(
+      source,
+      /^(> \*\*Active development source:\*\* Ghost FTP )\d+\.\d+\.\d+ (?:Stable|Preview)/m,
+      (_, prefix) => prefix + version + " " + label,
+      rel,
+    );
+    // The publication date is historical evidence, not the current build date.
+    // If the predecessor changes, remove its old date rather than guessing.
+    source = replaceRequired(
+      source,
+      /^(> \*\*Previous canonical release:\*\* v)(\d+\.\d+\.\d+)([^\r\n]*)/m,
+      (_, prefix, old, suffix) => prefix + previousPublishedVersion + (old === previousPublishedVersion ? suffix : "."),
+      rel,
+    );
+    source = source.replace(
+      /^(> \*\*Active source:\*\* Ghost FTP v?)\d+\.\d+\.\d+ (?:Stable|Preview)/m,
+      (_, prefix) => prefix + version + " " + label,
+    );
+    source = source.replace(/^> \*\*Active source:\*\*[^\r\n]*$/m, line => line.replace(
+      /(\*\*Previous(?:ly published| canonical) release:\*\* v)(\d+\.\d+\.\d+)( \([^\r\n)]*\))?/,
+      (_, prefix, old, date = "") => prefix + previousPublishedVersion + (old === previousPublishedVersion ? date : ""),
+    ));
+    if (rel === "docs/status/PRODUCTION_READINESS.md") {
+      source = source.replace(/^# Ghost FTP \d+\.\d+\.\d+ — desktop production-readiness assessment$/m,
+        "# Ghost FTP " + version + " — desktop production-readiness assessment");
+    }
+    apply(rel, source);
+  }
+}
+
+function alignOperational(source, version, previousPublishedVersion, previousVersion, channel) {
+  const label = channel === "stable" ? "Stable" : "Preview";
+  const active = /((?:Ghost FTP v?|Development candidate:\*\* v|Current development edition: \*\*|Current development line: |Active source\/release cycle:\*{0,2} (?:Ghost FTP )?\*{0,2}))(\d+\.\d+\.\d+)(?= (?:Stable|Preview)|[.*\n])/g;
+  return source.split("\n").map(line => {
+    if (/^(?:> \*\*(?:Ghost FTP v\d|Current source:)|\*\*(?:Source version:|Development candidate:)|Current development edition:|Current development line:|- \*{0,2}Active source\/release cycle:)/.test(line)) {
+      line = line.replace(active, (_, prefix) => prefix + version);
+      line = line.replace(/(\d+\.\d+\.\d+ )(?:Stable|Preview)(?=-channel|\b)/, "$1"+label);
+      line = line.replace(/((?:Previous public release|Last public release|previously published|Previous published canonical release):? (?:\*\*)?v?)(\d+\.\d+\.\d+)( \([^)]*\))?/gi, (_, prefix, old, date = "") => prefix + previousPublishedVersion + (old === previousPublishedVersion ? date : ""));
+      line = line.replace(/(The previous canonical Stable release is v)\d+\.\d+\.\d+/g, (_, prefix) => prefix + previousPublishedVersion);
+      line = line.replace(/(`docs\/releases\/)\d+\.\d+\.\d+(\.md`)/g, (_, prefix, suffix) => prefix + previousPublishedVersion + suffix);
+    }
+    line = line.replace(/(Previous canonical release:[^\n\d]*)(\d+\.\d+\.\d+)/gi, (_, prefix) => prefix + previousPublishedVersion);
+    if (/^- Previous source version:/.test(line)) line = "- Previous source version: **"+previousVersion+"**.";
+    return line;
+  }).join("\n");
+}
+
+if (previousPublishedVersion && previousVersion) {
+  for (const rel of [
+  "ghostftp-desktop/README.md",
+  "docs/README.md",
+  "docs/build/STATUS.md",
+  "docs/ROADMAP.md",
+  "docs/product/ROADMAP.md",
+  "docs/audits/CODE.md",
+  "docs/audits/PROJECT.md",
+  "docs/audits/SECURITY.md",
+  "docs/releases/VERSIONING.md",
+  "docs/product/FEATURES.md"
+]) {
+    apply(rel, alignOperational(read(rel), version, previousPublishedVersion, previousVersion, config.channel));
+  }
+}
+
 // Documentation screenshots intentionally stay pinned to the newest published
 // release. Development version bumps must not relabel release-proven imagery
 // before that version is actually published.

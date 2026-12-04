@@ -847,13 +847,17 @@ for (const required of [
   "PRODUCT_DOCUMENTATION_URL",
   "PRODUCT_PRIVACY_URL",
   "PRODUCT_CONTACT_URL",
-  'tr("Project repository")',
-  "PROJECT_REPOSITORY_URL",
 ]) {
   if (!about.includes(required)) failures.push(`Help & About missing localized/official contract: ${required}`);
 }
 for (const forbidden of ["openOfficialUrl", "ReferenceWindowTitlebar", "Visit ghostftp.com"]) {
   if (about.includes(forbidden)) failures.push(`Help & About still escapes the single-window shell: ${forbidden}`);
+}
+
+for (const forbidden of ["github.com", "PROJECT_REPOSITORY_URL", 'tr("Project repository")', "Source code and verified releases"]) {
+  if (about.includes(forbidden) || read("src/lib/release.ts").includes(forbidden)) {
+    failures.push(`Product-facing Help & About must not expose repository links: ${forbidden}`);
+  }
 }
 
 const siteManager = read("src/components/SiteManagerDialog.tsx") + "\n" + read("src/components/SiteManagerEmptyState.tsx");
@@ -879,7 +883,11 @@ for (const forbidden of ["ReferenceMenuTitlebar", "ReferenceActionRow", 'grid-co
 const transferCenter = read("src/components/TransferCenterDialog.tsx");
 for (const required of [
   'aria-label={scheduleMode === "once" ? "Run date" : "Start date"}',
-  'disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}',
+  'disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed" || scheduleMode === "off"}',
+  'disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed"}',
+  'disabled={!scheduleReady || scheduleSaving || scheduleOutcome === "claimed" || (!scheduleArmed &&',
+  'disabled={!scheduleReady || scheduleSaving || scheduleJobId === null ||',
+  'scheduleArmed || scheduleOutcome === "claimed"}',
   'scheduleMode === "once" ? " on " : " from "',
   "liveTransferRate",
   "rate={liveTransferRate(transfer, rateById[transfer.id])}",
@@ -906,6 +914,14 @@ for (const required of [
   '[transfers, tab, query, directionFilter, timeFilter, historyClock]',
 ]) {
   if (!transferCenter.includes(required)) failures.push(`Transfer Center missing action/filter contract: ${required}`);
+}
+// Both calendar inputs must remain locked while a native admission is unresolved.
+const scheduleCalendarGuard = 'disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed" || scheduleMode === "off"}';
+for (const inputType of ["date", "time"]) {
+  const calendarInput = transferCenter.match(new RegExp('<input\\s+type="' + inputType + '"[^>]*'))?.[0];
+  if (!calendarInput?.includes(scheduleCalendarGuard)) {
+    failures.push(`Transfer Center schedule ${inputType} input must block unresolved admissions.`);
+  }
 }
 // Accept multiline callback props (including =>) but forbid nested tags before the self-closing Empty component.
 if (!/filtered\.length\s*===\s*0\s*\?\s*\(\s*<Empty\b[^<]*\/>/.test(transferCenter)) {
