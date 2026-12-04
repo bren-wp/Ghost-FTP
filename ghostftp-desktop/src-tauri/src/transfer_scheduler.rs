@@ -178,6 +178,48 @@ fn next_revision(revision: u64) -> Result<u64> {
         .context("schedule revision exhausted")
 }
 
+// Pokreće se samo prije prvog izvršavanja rasporeda u novom procesu.
+// Ne pokušavamo ponovno izvršiti nepoznatu mrežnu operaciju.
+fn recover_interrupted_claims(db: &Db) -> Result<()> {
+    for _ in 0..8 {
+        let (raw, mut records) = read_records(db)?;
+        let mut changed = false;
+        for record in &mut records {
+            if record.outcome == "claimed" {
+                record.revision = next_revision(record.revision)?;
+                record.config.armed = false;
+                record.outcome = "interrupted".into();
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let next = serde_json::to_string(&records)?;
+        if db.scheduler_compare_and_set(KEY, raw.as_deref(), &next)? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Could not recover interrupted schedule claims")
+}
+
+fn ensure_editable(db: &Db, id: &str, expected_revision: u64) -> Result<()> {
+    let (_, records) = read_records(db)?;
+    let record = records
+        .iter()
+        .find(|record| record.id == id)
+        .context("Schedule no longer exists")?;
+    anyhow::ensure!(
+        record.revision == expected_revision,
+        "The schedule changed; reload it before saving"
+    );
+    anyhow::ensure!(
+        record.outcome != "claimed",
+        "Schedule admission is unresolved; check the transfer before editing"
+    );
+    Ok(())
+}
+
 // Zadržavamo prazan trajni zapis nakon brisanja zadnjeg rasporeda.
 // Tako stari lokalni zapis više ne može biti ponovno uvezen.
 #[derive(Serialize)]
@@ -238,6 +280,13 @@ pub async fn transfer_schedule_save(
     state: State<'_, AppState>,
 ) -> Result<Record, String> {
     config.calendar().map_err(|e| e.to_string())?;
+    match (job_id.as_deref(), expected_revision) {
+        (Some(id), Some(revision)) => {
+            ensure_editable(&state.db, id, revision).map_err(|error| error.to_string())?;
+        }
+        (None, None) => {}
+        _ => return Err("Invalid schedule revision".into()),
+    }
     let mut bound_session = None;
     if config.armed {
         let id = config.transfer_id.as_deref().ok_or("Missing transfer")?;
@@ -266,9 +315,6 @@ pub async fn transfer_schedule_save(
         ) {
             return Err("Only failed or canceled transfers can be scheduled for retry".into());
         }
-    }
-    if job_id.is_some() != expected_revision.is_some() {
-        return Err("Invalid schedule revision".into());
     }
     let record = Record {
         id: job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -357,9 +403,17 @@ async fn tick_job(app: &AppHandle, mut record: Record) -> Result<()> {
 pub async fn run(app: AppHandle) {
     let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovered = false;
     loop {
         timer.tick().await;
         let state = app.state::<AppState>();
+        if !recovered {
+            if recover_interrupted_claims(&state.db).is_err() {
+                tracing::warn!("Interrupted schedule recovery failed; dispatch remains blocked");
+                continue;
+            }
+            recovered = true;
+        }
         match read_records(&state.db) {
             Ok((_, records)) => {
                 for record in records {
@@ -524,6 +578,24 @@ mod tests {
             assert_eq!(record.config.last_run_at, 1_798_000_000_000);
             assert!(!write_record(&db, Some(1), record).unwrap());
             assert_eq!(records[1].id, "second");
+            assert!(ensure_editable(&db, "legacy", 2).is_err());
+            recover_interrupted_claims(&db).unwrap();
+            let (_, recovered) = read_records(&db).unwrap();
+            assert_eq!(recovered[0].revision, 3);
+            assert_eq!(recovered[0].outcome, "interrupted");
+            assert!(!recovered[0].config.armed);
+            assert_eq!(recovered[0].config.last_run_at, 1_798_000_000_000);
+            assert_eq!(
+                recovered[0].config.transfer_id.as_deref(),
+                Some("transfer-a")
+            );
+            assert!(recovered[0].config.due(Local::now()).unwrap().is_none());
+            assert_eq!(recovered[1].revision, 1);
+            assert!(recovered[1].config.armed);
+            assert!(ensure_editable(&db, "legacy", 2).is_err());
+            assert!(ensure_editable(&db, "legacy", 3).is_ok());
+            recover_interrupted_claims(&db).unwrap();
+            assert_eq!(read_records(&db).unwrap().1[0].revision, 3);
         }
         std::fs::remove_dir_all(directory).unwrap();
     }

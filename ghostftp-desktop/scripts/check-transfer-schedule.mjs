@@ -278,3 +278,17 @@ test("delete only inactive jobs and never resurrect a leftover migrated schedule
   assert.equal(getJobs().length, 0, "persisted empty snapshot must suppress legacy migration");
   assert.equal(useTransferSchedule.getState().jobId, null);
 });
+
+test("unresolved admission cannot be modified or removed by frontend actions", async () => {
+  const { getJobs } = seedMigration();
+  await initializeNativeSchedule();
+  const original = getJobs()[0];
+  useTransferSchedule.setState({ outcome: "claimed", armed: false });
+  useTransferSchedule.getState().setMode("weekly");
+  assert.equal(useTransferSchedule.getState().mode, original.config.mode);
+  await useTransferSchedule.getState().arm("another");
+  await useTransferSchedule.getState().disarm();
+  await useTransferSchedule.getState().remove();
+  assert.equal(getJobs()[0], original);
+  assert.equal(getJobs().length, 1);
+});

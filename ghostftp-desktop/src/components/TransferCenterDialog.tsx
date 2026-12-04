@@ -814,7 +814,7 @@ export function TransferCenterDialog({ onClose }: Props) {
                   key={mode}
                   type="button"
                   className={`h-8 rounded text-[11px] capitalize ${scheduleMode === mode ? "bg-accent-strong text-white" : "text-text-muted hover:bg-bg-hover"}`}
-                  disabled={!scheduleReady || scheduleSaving || scheduleArmed}
+                  disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed"}
                   onClick={() => setScheduleMode(mode)}
                 >
                   {mode}
@@ -828,14 +828,14 @@ export function TransferCenterDialog({ onClose }: Props) {
                 value={scheduleDate}
                 aria-label={scheduleMode === "once" ? "Run date" : "Start date"}
                 title={scheduleMode === "once" ? "Run date" : "Recurring schedule start date"}
-                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}
+                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed" || scheduleMode === "off"}
                 onChange={(event) => setScheduleDate(event.target.value)}
               />
               <input
                 type="time"
                 className="ghost-ref-input h-9"
                 value={scheduleTime}
-                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleMode === "off"}
+                disabled={!scheduleReady || scheduleSaving || scheduleArmed || scheduleOutcome === "claimed" || scheduleMode === "off"}
                 onChange={(event) => setScheduleTime(event.target.value)}
               />
             </div>
@@ -852,7 +852,7 @@ export function TransferCenterDialog({ onClose }: Props) {
               <button
                 type="button"
                 className="ghost-primary-button"
-                disabled={!scheduleReady || scheduleSaving || (!scheduleArmed &&
+                disabled={!scheduleReady || scheduleSaving || scheduleOutcome === "claimed" || (!scheduleArmed &&
                   (scheduleMode === "off" || !selected ||
                     (selected.status !== "error" && selected.status !== "canceled" && selected.status !== "done")))}
                 onClick={() => {
@@ -873,6 +873,7 @@ export function TransferCenterDialog({ onClose }: Props) {
               <div role="status" className="mt-2 text-[10.5px] text-text-muted">
                 {({
                   claimed: "Retry admission is in progress or its outcome is unknown. Check the transfer before retrying.",
+                  interrupted: "Schedule paused after an interruption. Check the transfer before scheduling again.",
                   queued: "Scheduled retry admitted to the transfer queue.",
                   failed: "Scheduled retry failed to start. Check the transfer.",
                   alreadyActive: "Transfer was already active.",

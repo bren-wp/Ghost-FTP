@@ -4456,6 +4456,37 @@ for (const [locale, entries] of Object.entries(REFERENCE_UI_COMPLETION_TRANSLATI
   Object.assign(dictionary, entries);
 }
 
+const SCHEDULER_INTERRUPTION_COPY: Partial<Record<AppLocale, string>> = {
+  "hr": "Raspored je zaustavljen nakon prekida. Provjerite prijenos prije ponovnog zakazivanja.",
+  "cs": "Plán byl po přerušení pozastaven. Před novým naplánováním zkontrolujte přenos.",
+  "sk": "Plán bol po prerušení pozastavený. Pred opätovným naplánovaním skontrolujte prenos.",
+  "hu": "Az ütemezés megszakítás után szünetel. Új ütemezés előtt ellenőrizze az átvitelt.",
+  "ro": "Programarea a fost suspendată după o întrerupere. Verificați transferul înainte de a-l programa din nou.",
+  "bg": "Графикът е спрян след прекъсване. Проверете прехвърлянето, преди да го планирате отново.",
+  "el": "Ο προγραμματισμός τέθηκε σε παύση μετά από διακοπή. Ελέγξτε τη μεταφορά πριν την προγραμματίσετε ξανά.",
+  "tr": "Kesintiden sonra zamanlama duraklatıldı. Yeniden zamanlamadan önce aktarımı kontrol edin.",
+  "uk": "Розклад призупинено після переривання. Перевірте передавання, перш ніж планувати його знову.",
+  "da": "Tidsplanen er sat på pause efter en afbrydelse. Kontrollér overførslen, før du planlægger den igen.",
+  "sv": "Schemat pausades efter ett avbrott. Kontrollera överföringen innan du schemalägger den igen.",
+  "no": "Tidsplanen ble satt på pause etter et avbrudd. Kontroller overføringen før du planlegger den på nytt.",
+  "de": "Der Zeitplan wurde nach einer Unterbrechung angehalten. Prüfen Sie die Übertragung, bevor Sie sie erneut planen.",
+  "fr": "La planification a été suspendue après une interruption. Vérifiez le transfert avant de le reprogrammer.",
+  "es": "La programación se ha pausado tras una interrupción. Compruebe la transferencia antes de volver a programarla.",
+  "it": "La pianificazione è stata sospesa dopo un'interruzione. Verificare il trasferimento prima di pianificarlo di nuovo.",
+  "pt": "O agendamento foi suspenso após uma interrupção. Verifique a transferência antes de voltar a agendá-la.",
+  "nl": "De planning is na een onderbreking gepauzeerd. Controleer de overdracht voordat u deze opnieuw plant.",
+  "pl": "Harmonogram wstrzymano po przerwaniu. Sprawdź transfer przed ponownym zaplanowaniem.",
+  "sl": "Razpored je bil po prekinitvi zaustavljen. Pred ponovnim načrtovanjem preverite prenos.",
+  "sr": "Raspored je pauziran nakon prekida. Proverite prenos pre ponovnog zakazivanja.",
+  "bs": "Raspored je zaustavljen nakon prekida. Provjerite prijenos prije ponovnog zakazivanja.",
+  "mk": "Распоредот е паузиран по прекин. Проверете го преносот пред повторно закажување."
+};
+const SCHEDULER_INTERRUPTION_KEY = "Schedule paused after an interruption. Check the transfer before scheduling again.";
+for (const [locale, translation] of Object.entries(SCHEDULER_INTERRUPTION_COPY)) {
+  const dictionary = locale === "hr" ? HR : OTHER[locale as AppLocale];
+  if (dictionary) dictionary[SCHEDULER_INTERRUPTION_KEY] = translation;
+}
+
 let observer: MutationObserver | null = null;
 const originalText = new WeakMap<Node, string>();
 const originalAttrs = new WeakMap<Element, Map<string, string>>();

@@ -114,7 +114,7 @@ async function initializeNativeSchedule() {
 
 async function save(config: TransferScheduleData) {
   const state = useTransferSchedule.getState();
-  if (!state.ready || state.saving) return;
+  if (!state.ready || state.saving || state.outcome === "claimed") return;
   saveGeneration++;
   useTransferSchedule.setState({saving: true});
   try {
@@ -147,9 +147,9 @@ export const useTransferSchedule = create<TransferScheduleState>((set, get) => (
     const record = get().jobs.find(job => job.id === id);
     if (record) adopt(record, get().jobs);
   },
-  setMode: (mode) => { if (!get().armed && !get().saving) set({mode}); },
-  setDate: (date) => { if (!get().armed && !get().saving && validDateInput(date)) set({date}); },
-  setTime: (time) => { if (!get().armed && !get().saving && validClock(time)) set({time}); },
+  setMode: (mode) => { if (!get().armed && !get().saving && get().outcome !== "claimed") set({mode}); },
+  setDate: (date) => { if (!get().armed && !get().saving && get().outcome !== "claimed" && validDateInput(date)) set({date}); },
+  setTime: (time) => { if (!get().armed && !get().saving && get().outcome !== "claimed" && validClock(time)) set({time}); },
   arm: async (transferId, repeatCompleted = false) => {
     const current = dataFromState(get());
     if (current.mode === "off") return;
