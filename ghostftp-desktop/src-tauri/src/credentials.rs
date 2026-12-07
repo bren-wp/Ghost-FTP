@@ -133,6 +133,7 @@ fn test_recovery_path(service: &str, account: &str) -> Option<std::path::PathBuf
         && service != "com.ghostftp.update-recovery-head.v1"
         && service != "com.ghostftp.update-recovery-history.v1"
         && service != "com.ghostftp.transfer-authorization.v1"
+        && service != "com.ghostftp.transfer-admission.v1"
     {
         return None;
     }

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.ghostftp.transfer-authorization.v1";
 const ACCOUNT: &str = "retry-key";
+const ADMISSION_SERVICE: &str = "com.ghostftp.transfer-admission.v1";
 static KEY_INIT: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +111,72 @@ pub(super) fn verify(payload: &[u8], proof: &Authorization) -> Result<()> {
     verify_with_key(payload, proof, &key)
 }
 
+// The vault, not SQLite, is the authority for one recovery admission.
+// Scope to the data directory and bind the receipt to the exact proof.
+// Never recreate a missing receipt during recovery.
+fn admission_account(db: &crate::db::Db, id: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let scope = db.recovery_scope()?;
+    let bytes = serde_json::to_vec(&("ghostftp-transfer-admission-v1", scope, id))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn receipt_value(proof: &Authorization, consumed: bool) -> Result<String> {
+    let state = if consumed { "consumed" } else { "ready" };
+    Ok(serde_json::to_string(&(state, proof))?)
+}
+
+fn write_receipt(account: &str, value: &str) -> Result<()> {
+    crate::credentials::vault_set(ADMISSION_SERVICE, account, value)?;
+    let actual = crate::credentials::vault_get_strict(ADMISSION_SERVICE, account)?;
+    anyhow::ensure!(
+        actual.as_deref() == Some(value),
+        "Transfer recovery admission readback failed"
+    );
+    Ok(())
+}
+
+// Only called on newly created transfers. The existing OS-level recovery
+// lock serializes this with admission in another process using the same DB.
+pub(super) fn enroll(
+    db: &crate::db::Db,
+    id: &str,
+    payload: &[u8],
+    proof: &Authorization,
+) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    verify(payload, proof)?;
+    let account = admission_account(db, id)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?.is_none(),
+        "Transfer recovery admission already exists"
+    );
+    write_receipt(&account, &receipt_value(proof, false)?)
+}
+
+pub(super) fn check_admission(
+    db: &crate::db::Db,
+    id: &str,
+    payload: &[u8],
+    proof: &Authorization,
+    consume: bool,
+) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    verify(payload, proof)?;
+    let account = admission_account(db, id)?;
+    let expected = receipt_value(proof, false)?;
+    let stored = crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?;
+    anyhow::ensure!(
+        stored.as_deref() == Some(expected.as_str()),
+        "Recovery admission is unavailable or already consumed; start a new transfer"
+    );
+    if consume {
+        write_receipt(&account, &receipt_value(proof, true)?)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +198,40 @@ mod tests {
             &[43; 32]
         )
         .is_err());
+    }
+
+    #[test]
+    fn independent_admission_rejects_replay_missing_receipt_and_other_db() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-transfer-admission-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let other = crate::db::Db::open(&root.join("other/ghostftp.db")).unwrap();
+        let payload = b"immutable retry for transfer-a";
+        let proof = seal_new(payload).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, false).is_err());
+        enroll(&db, "a", payload, &proof).unwrap();
+        assert!(enroll(&db, "a", payload, &proof).is_err());
+        assert!(check_admission(&other, "a", payload, &proof, false).is_err());
+        assert!(check_admission(&db, "b", payload, &proof, false).is_err());
+        assert!(check_admission(&db, "a", b"modified", &proof, false).is_err());
+        check_admission(&db, "a", payload, &proof, false).unwrap();
+        check_admission(&db, "a", payload, &proof, true).unwrap();
+        drop(db);
+        let reopened = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
+        assert!(enroll(&reopened, "a", payload, &proof).is_err());
+        let account = admission_account(&reopened, "a").unwrap();
+        crate::credentials::vault_delete_strict(ADMISSION_SERVICE, &account).unwrap();
+        assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
+        assert!(crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)
+            .unwrap()
+            .is_none());
+        drop(reopened);
+        drop(other);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

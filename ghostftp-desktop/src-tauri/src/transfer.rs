@@ -714,12 +714,15 @@ impl PersistedRetryInfo {
 
     // Only the fresh transfer creation path may grant recovery authorization.
     // A missing/unavailable vault must not prevent ordinary live transfers.
-    async fn authorize_new(mut self, id: &str) -> Self {
+    async fn authorize_new(mut self, id: &str, db: Option<Arc<crate::db::Db>>) -> Self {
         let id = id.to_owned();
         let fallback = self.clone();
         match tokio::task::spawn_blocking(move || {
             let payload = self.authorization_payload(&id)?;
-            *self.authorization_mut() = Some(recovery_authorization::seal_new(&payload)?);
+            let db = db.context("Persistent recovery store is unavailable")?;
+            let proof = recovery_authorization::seal_new(&payload)?;
+            recovery_authorization::enroll(&db, &id, &payload, &proof)?;
+            *self.authorization_mut() = Some(proof);
             Ok::<_, anyhow::Error>(self)
         })
         .await
@@ -734,15 +737,24 @@ impl PersistedRetryInfo {
         }
     }
 
-    async fn verify_authorization(&self, id: &str) -> Result<()> {
+    async fn verify_authorization(
+        &self,
+        id: &str,
+        db: Option<Arc<crate::db::Db>>,
+        consume: bool,
+    ) -> Result<()> {
         let proof = self
             .authorization()
             .clone()
             .context("Previous transfer has no recovery authorization; start a new transfer")?;
         let payload = self.authorization_payload(id)?;
-        tokio::task::spawn_blocking(move || recovery_authorization::verify(&payload, &proof))
-            .await
-            .context("Transfer recovery authorization check failed")?
+        let db = db.context("Persistent recovery store is unavailable")?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            recovery_authorization::check_admission(&db, &id, &payload, &proof, consume)
+        })
+        .await
+        .context("Transfer recovery authorization check failed")?
     }
 
     fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
@@ -1664,7 +1676,9 @@ impl TransferManager {
             .get(id)
             .cloned()
             .context("Transfer recovery descriptor is unavailable")?;
-        descriptor.verify_authorization(id).await?;
+        descriptor
+            .verify_authorization(id, self.db.clone(), false)
+            .await?;
         descriptor.verify_destination(profile)
     }
 
@@ -1677,7 +1691,9 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} has no recovery metadata"))?;
-        descriptor.verify_authorization(id).await?;
+        descriptor
+            .verify_authorization(id, self.db.clone(), false)
+            .await?;
         descriptor.verify_destination(session.profile())?;
         self.retry
             .lock()
@@ -2210,6 +2226,20 @@ impl TransferManager {
         } else {
             None
         };
+        // Consume the independent recovery admission before any queue or
+        // worker mutation. A crash or failed reset is deliberately fail-closed.
+        if self.recovered_retry.lock().await.contains(id) {
+            let descriptor = self
+                .persisted_retry
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .context("Transfer recovery descriptor is unavailable")?;
+            descriptor
+                .verify_authorization(id, self.db.clone(), true)
+                .await?;
+        }
         if let Some(h) = self.tasks.lock().await.remove(id) {
             self.canceled_worker.store(true, Ordering::Release);
             h.abort();
@@ -2235,12 +2265,12 @@ impl TransferManager {
         // the same object after a process restart. Until the ledger persists a
         // backend-specific immutable identity/change signal, always restart the
         // first recovered retry from zero rather than risk a hybrid file.
-        self.recovered_retry.lock().await.remove(id);
         if repeat_size.is_some() {
             self.reset_for_new_run(id, repeat_size).await?;
         } else {
             self.reset_for_retry(id).await?;
         }
+        self.recovered_retry.lock().await.remove(id);
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
@@ -2499,7 +2529,7 @@ impl TransferManager {
             final_path: final_path.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         }
-        .authorize_new(&id)
+        .authorize_new(&id, self.db.clone())
         .await;
         self.persisted_retry
             .lock()
@@ -2828,7 +2858,7 @@ impl TransferManager {
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         }
-        .authorize_new(&id)
+        .authorize_new(&id, self.db.clone())
         .await;
         self.persisted_retry
             .lock()
