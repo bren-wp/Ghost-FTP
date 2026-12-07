@@ -630,6 +630,8 @@ enum PersistedRetryInfo {
         profile_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<recovery_authorization::Authorization>,
         remote_path: String,
         final_path: PathBuf,
         /// Legacy saved rows lack a policy: default to non-overwrite to
@@ -641,6 +643,8 @@ enum PersistedRetryInfo {
         profile_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<recovery_authorization::Authorization>,
         local: PathBuf,
         final_remote: String,
         /// Legacy retry records must never infer overwrite permission.
@@ -682,6 +686,59 @@ fn recovery_destination_binding(profile: &crate::profiles::ConnectionProfile) ->
 }
 
 impl PersistedRetryInfo {
+    fn authorization(&self) -> &Option<recovery_authorization::Authorization> {
+        match self {
+            Self::Download { authorization, .. } | Self::Upload { authorization, .. } => {
+                authorization
+            }
+        }
+    }
+
+    fn authorization_mut(&mut self) -> &mut Option<recovery_authorization::Authorization> {
+        match self {
+            Self::Download { authorization, .. } | Self::Upload { authorization, .. } => {
+                authorization
+            }
+        }
+    }
+
+    fn authorization_payload(&self, id: &str) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        *unsigned.authorization_mut() = None;
+        Ok(serde_json::to_vec(&("ghostftp-transfer-retry-v1", id, unsigned))?)
+    }
+
+    // Only the fresh transfer creation path may grant recovery authorization.
+    // A missing/unavailable vault must not prevent ordinary live transfers.
+    async fn authorize_new(mut self, id: &str) -> Self {
+        let id = id.to_owned();
+        let fallback = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            let payload = self.authorization_payload(&id)?;
+            *self.authorization_mut() = Some(recovery_authorization::seal_new(&payload)?);
+            Ok::<_, anyhow::Error>(self)
+        })
+        .await
+        {
+            Ok(Ok(sealed)) => sealed,
+            _ => {
+                tracing::warn!("Transfer recovery authorization unavailable; live transfer may continue");
+                fallback
+            }
+        }
+    }
+
+    async fn verify_authorization(&self, id: &str) -> Result<()> {
+        let proof = self
+            .authorization()
+            .clone()
+            .context("Previous transfer has no recovery authorization; start a new transfer")?;
+        let payload = self.authorization_payload(id)?;
+        tokio::task::spawn_blocking(move || recovery_authorization::verify(&payload, &proof))
+            .await
+            .context("Transfer recovery authorization check failed")?
+    }
+
     fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
         let binding = match self {
             Self::Download {
@@ -965,6 +1022,7 @@ use self::integrity::{
 };
 
 mod download_staging;
+mod recovery_authorization;
 mod remote_upload_staging;
 use download_staging::{
     cleanup_failed_download_staging, cleanup_owned_regular_staging_file,
@@ -1600,6 +1658,7 @@ impl TransferManager {
             .get(id)
             .cloned()
             .context("Transfer recovery descriptor is unavailable")?;
+        descriptor.verify_authorization(id).await?;
         descriptor.verify_destination(profile)
     }
 
@@ -1612,6 +1671,7 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} has no recovery metadata"))?;
+        descriptor.verify_authorization(id).await?;
         descriptor.verify_destination(session.profile())?;
         self.retry
             .lock()
@@ -2089,6 +2149,12 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
+        if self.recovered_retry.lock().await.contains(id) {
+            let session = match &info {
+                RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+            };
+            self.validate_recovery_destination(id, session.profile()).await?;
+        }
         if let Some((sessions, session_id)) = scheduled_retry {
             anyhow::ensure!(
                 !self.recovered_retry.lock().await.contains(id),
@@ -2418,16 +2484,17 @@ impl TransferManager {
             delta: None,
             started_at: now_ts(),
         };
-        self.persisted_retry.lock().await.insert(
-            id.clone(),
-            PersistedRetryInfo::Download {
-                profile_id: session.profile().id.clone(),
-                destination_binding: Some(recovery_destination_binding(session.profile())?),
-                remote_path: remote_path.clone(),
-                final_path: final_path.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        let descriptor = PersistedRetryInfo::Download {
+            profile_id: session.profile().id.clone(),
+            destination_binding: Some(recovery_destination_binding(session.profile())?),
+            authorization: None,
+            remote_path: remote_path.clone(),
+            final_path: final_path.clone(),
+            allow_replace: policy == OverwritePolicy::Overwrite,
+        }
+        .authorize_new(&id)
+        .await;
+        self.persisted_retry.lock().await.insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 
@@ -2743,16 +2810,17 @@ impl TransferManager {
             delta: None,
             started_at: now_ts(),
         };
-        self.persisted_retry.lock().await.insert(
-            id.clone(),
-            PersistedRetryInfo::Upload {
-                profile_id: session.profile().id.clone(),
-                destination_binding: Some(recovery_destination_binding(session.profile())?),
-                local: local.clone(),
-                final_remote: final_remote.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: session.profile().id.clone(),
+            destination_binding: Some(recovery_destination_binding(session.profile())?),
+            authorization: None,
+            local: local.clone(),
+            final_remote: final_remote.clone(),
+            allow_replace: policy == OverwritePolicy::Overwrite,
+        }
+        .authorize_new(&id)
+        .await;
+        self.persisted_retry.lock().await.insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 

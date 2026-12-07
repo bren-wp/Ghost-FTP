@@ -944,6 +944,7 @@ async fn completed_row_and_sqlite_ledger_reject_stale_progress_after_success() {
         PersistedRetryInfo::Upload {
             profile_id: "profile".to_string(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/queued-upload.bin"),
             final_remote: "/remote/queued-upload.bin".to_string(),
             allow_replace: false,
@@ -984,6 +985,7 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
         PersistedRetryInfo::Upload {
             profile_id: "profile".to_string(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1098,6 +1100,7 @@ async fn persisted_failed_transfer_can_reattach_after_restart() {
         retry: PersistedRetryInfo::Upload {
             profile_id: "profile-retry".to_string(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1144,6 +1147,7 @@ async fn durable_recovery_keeps_progress_for_display_but_requires_safe_restart()
             PersistedRetryInfo::Download {
                 profile_id: "profile-1".to_string(),
                 destination_binding: None,
+                authorization: None,
                 remote_path: "/srv/archive.bin".to_string(),
                 final_path: PathBuf::from("/tmp/archive.bin"),
                 allow_replace: false,
@@ -1205,6 +1209,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
         PersistedRetryInfo::Upload {
             profile_id: "p".to_string(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/active"),
             final_remote: "/active".to_string(),
             allow_replace: false,
@@ -1232,6 +1237,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
             PersistedRetryInfo::Download {
                 profile_id: "p".to_string(),
                 destination_binding: None,
+                authorization: None,
                 remote_path: format!("/remote/{index}"),
                 final_path: PathBuf::from(format!("/tmp/{index}")),
                 allow_replace: false,
@@ -1364,6 +1370,7 @@ async fn queue_priority_survives_sqlite_restart_and_explicit_retry() {
         PersistedRetryInfo::Upload {
             profile_id: "saved-profile".into(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2519,6 +2526,7 @@ fn recovery_destination_detects_profile_changes_without_recording_secrets() {
     let descriptor = PersistedRetryInfo::Upload {
         profile_id: profile.id.clone(),
         destination_binding: Some(binding.clone()),
+        authorization: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -2569,6 +2577,7 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
         retry: PersistedRetryInfo::Upload {
             profile_id: "site".into(),
             destination_binding: None,
+            authorization: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
