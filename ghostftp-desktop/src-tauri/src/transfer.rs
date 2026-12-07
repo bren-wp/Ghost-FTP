@@ -714,15 +714,27 @@ impl PersistedRetryInfo {
 
     // Only the fresh transfer creation path may grant recovery authorization.
     // A missing/unavailable vault must not prevent ordinary live transfers.
-    async fn authorize_new(mut self, id: &str, db: Option<Arc<crate::db::Db>>) -> Self {
-        let id = id.to_owned();
+    async fn authorize_new(
+        mut self,
+        transfer: &Transfer,
+        db: Option<Arc<crate::db::Db>>,
+    ) -> Self {
+        let transfer = transfer.clone();
+        let id = transfer.id.clone();
         let fallback = self.clone();
         match tokio::task::spawn_blocking(move || {
             let payload = self.authorization_payload(&id)?;
             let db = db.context("Persistent recovery store is unavailable")?;
             let proof = recovery_authorization::seal_new(&payload)?;
-            recovery_authorization::enroll(&db, &id, &payload, &proof)?;
-            *self.authorization_mut() = Some(proof);
+            *self.authorization_mut() = Some(proof.clone());
+            let initial = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer,
+                retry: self.clone(),
+                priority: TransferPriority::Normal,
+            };
+            let initial = serde_json::to_string(&initial)?;
+            recovery_authorization::enroll(&db, &id, &payload, &proof, Some(&initial))?;
             Ok::<_, anyhow::Error>(self)
         })
         .await
@@ -2586,7 +2598,7 @@ impl TransferManager {
         let descriptor = if skip {
             descriptor
         } else {
-            descriptor.authorize_new(&id, self.db.clone()).await
+            descriptor.authorize_new(&transfer, self.db.clone()).await
         };
         self.persisted_retry
             .lock()
@@ -2918,7 +2930,7 @@ impl TransferManager {
         let descriptor = if skip {
             descriptor
         } else {
-            descriptor.authorize_new(&id, self.db.clone()).await
+            descriptor.authorize_new(&transfer, self.db.clone()).await
         };
         self.persisted_retry
             .lock()

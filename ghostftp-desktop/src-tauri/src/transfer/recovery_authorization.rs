@@ -12,13 +12,19 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.ghostftp.transfer-authorization.v1";
 const ACCOUNT: &str = "retry-key";
-const ADMISSION_SERVICE: &str = "com.ghostftp.transfer-admission.v1";
+const CATALOG_SERVICE: &str = "com.ghostftp.transfer-catalog.v1";
+// Each shard fits even the Windows generic credential UTF-16 blob limit.
+// Full shards fail closed for recovery without blocking live transfers.
+const MAX_SHARD_ENTRIES: usize = 7;
+const MAX_SHARD_BYTES: usize = 1200;
 static KEY_INIT: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Authorization {
     nonce: [u8; 12],
     tag: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog: Option<u8>,
 }
 
 fn decode_key(encoded: String) -> Result<Zeroizing<[u8; 32]>> {
@@ -83,6 +89,7 @@ fn seal(payload: &[u8], key: &[u8; 32]) -> Result<Authorization> {
         tag: tag
             .try_into()
             .map_err(|_| anyhow::anyhow!("Invalid authorization tag"))?,
+        catalog: None,
     })
 }
 
@@ -103,7 +110,9 @@ fn verify_with_key(payload: &[u8], proof: &Authorization, key: &[u8; 32]) -> Res
 
 pub(super) fn seal_new(payload: &[u8]) -> Result<Authorization> {
     let key = load_key(true)?;
-    seal(payload, &key)
+    let mut proof = seal(payload, &key)?;
+    proof.catalog = Some(1);
+    Ok(proof)
 }
 
 pub(super) fn verify(payload: &[u8], proof: &Authorization) -> Result<()> {
@@ -122,37 +131,80 @@ fn admission_account(db: &crate::db::Db, id: &str) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn receipt_value(proof: &Authorization, consumed: bool) -> Result<String> {
-    let state = if consumed { "consumed" } else { "ready" };
-    Ok(serde_json::to_string(&(state, proof))?)
+type Catalog = std::collections::BTreeMap<String, (String, bool)>;
+
+fn shard_account(db: &crate::db::Db, account: &str) -> Result<String> {
+    Ok(format!("{}-{}", db.recovery_scope()?, &account[..2]))
 }
 
-fn write_receipt(account: &str, value: &str) -> Result<()> {
-    crate::credentials::vault_set(ADMISSION_SERVICE, account, value)?;
-    let actual = crate::credentials::vault_get_strict(ADMISSION_SERVICE, account)?;
+fn proof_digest(proof: &Authorization) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    anyhow::ensure!(proof.catalog == Some(1), "Legacy recovery proof is history-only");
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(proof)?)))
+}
+
+fn load_catalog(shard: &str) -> Result<Catalog> {
+    let Some(raw) = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)? else {
+        return Ok(Catalog::new());
+    };
+    anyhow::ensure!(raw.len() <= MAX_SHARD_BYTES, "Invalid recovery catalog size");
+    let catalog: Catalog = serde_json::from_str(&raw)?;
+    let prefix = shard.rsplit_once('-').context("Invalid catalog shard")?.1;
     anyhow::ensure!(
-        actual.as_deref() == Some(value),
-        "Transfer recovery admission readback failed"
+        catalog.len() <= MAX_SHARD_ENTRIES
+            && catalog.iter().all(|(id, (digest, _))| {
+                id.len() == 64
+                    && id.starts_with(prefix)
+                    && digest.len() == 64
+                    && id.bytes().chain(digest.bytes()).all(|b| b.is_ascii_hexdigit())
+            }),
+        "Invalid recovery catalog entries"
+    );
+    Ok(catalog)
+}
+
+fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
+    let value = serde_json::to_string(catalog)?;
+    anyhow::ensure!(
+        catalog.len() <= MAX_SHARD_ENTRIES && value.len() <= MAX_SHARD_BYTES,
+        "Recovery catalog shard is full"
+    );
+    crate::credentials::vault_set(CATALOG_SERVICE, shard, &value)?;
+    let actual = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)?;
+    anyhow::ensure!(
+        actual.as_deref() == Some(value.as_str()),
+        "Recovery catalog readback failed"
     );
     Ok(())
 }
 
-// Only called on newly created transfers. The existing OS-level recovery
-// lock serializes this with admission in another process using the same DB.
+// The first SQLite snapshot must exist before publishing the authorization.
+// The shared cross-process lock covers both writes. A crash before publishing
+// the vault entry leaves history, not an executable orphan authorization.
+// Only fresh transfer creation calls this method; recovery never enrolls.
 pub(super) fn enroll(
     db: &crate::db::Db,
     id: &str,
     payload: &[u8],
     proof: &Authorization,
+    initial: Option<&str>,
 ) -> Result<()> {
     let _lock = db.recovery_lock()?;
     verify(payload, proof)?;
+    let digest = proof_digest(proof)?;
     let account = admission_account(db, id)?;
+    let shard = shard_account(db, &account)?;
+    let mut catalog = load_catalog(&shard)?;
     anyhow::ensure!(
-        crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?.is_none(),
-        "Transfer recovery admission already exists"
+        !catalog.contains_key(&account) && catalog.len() < MAX_SHARD_ENTRIES,
+        "Recovery admission already exists or catalog shard is full"
     );
-    write_receipt(&account, &receipt_value(proof, false)?)
+    if let Some(initial) = initial {
+        db.transfer_ledger_upsert(id, initial)?;
+    }
+    catalog.insert(account, (digest, false));
+    write_catalog(&shard, &catalog)
 }
 
 pub(super) fn check_admission(
@@ -164,22 +216,25 @@ pub(super) fn check_admission(
 ) -> Result<()> {
     let _lock = db.recovery_lock()?;
     verify(payload, proof)?;
+    let digest = proof_digest(proof)?;
     let account = admission_account(db, id)?;
-    let expected = receipt_value(proof, false)?;
-    let stored = crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?;
+    let shard = shard_account(db, &account)?;
+    let mut catalog = load_catalog(&shard)?;
+    let entry = catalog.get_mut(&account).context("Recovery admission is unavailable")?;
     anyhow::ensure!(
-        stored.as_deref() == Some(expected.as_str()),
+        entry.0 == digest && !entry.1,
         "Recovery admission is unavailable or already consumed; start a new transfer"
     );
     if consume {
-        write_receipt(&account, &receipt_value(proof, true)?)?;
+        entry.1 = true;
+        write_catalog(&shard, &catalog)?;
     }
     Ok(())
 }
 
-// Never use a mutable SQLite status to retire a ready authorization.
-// Only the live completion path may do so. History collection can remove
-// an already-consumed receipt, but must preserve a still-ready receipt.
+// SQLite status is not a trusted source of authorization state. Only the
+// live completion path may remove a ready entry. History collection can
+// remove a consumed entry; neither path recreates a missing entry.
 fn remove_admission(
     db: &crate::db::Db,
     id: &str,
@@ -189,22 +244,19 @@ fn remove_admission(
 ) -> Result<()> {
     let _lock = db.recovery_lock()?;
     verify(payload, proof)?;
+    let digest = proof_digest(proof)?;
     let account = admission_account(db, id)?;
-    let Some(stored) = crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)? else {
+    let shard = shard_account(db, &account)?;
+    let mut catalog = load_catalog(&shard)?;
+    let Some(entry) = catalog.get(&account) else {
         return Ok(());
     };
-    let consumed = receipt_value(proof, true)?;
-    let ready = receipt_value(proof, false)?;
     anyhow::ensure!(
-        stored == consumed || (live_completion && stored == ready),
+        entry.0 == digest && (entry.1 || live_completion),
         "Recovery admission is still active or does not match the transfer"
     );
-    crate::credentials::vault_delete_strict(ADMISSION_SERVICE, &account)?;
-    anyhow::ensure!(
-        crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?.is_none(),
-        "Recovery admission removal could not be verified"
-    );
-    Ok(())
+    catalog.remove(&account);
+    write_catalog(&shard, &catalog)
 }
 
 pub(super) fn retire_completed(
@@ -261,8 +313,8 @@ mod tests {
         let payload = b"immutable retry for transfer-a";
         let proof = seal_new(payload).unwrap();
         assert!(check_admission(&db, "a", payload, &proof, false).is_err());
-        enroll(&db, "a", payload, &proof).unwrap();
-        assert!(enroll(&db, "a", payload, &proof).is_err());
+        enroll(&db, "a", payload, &proof, None).unwrap();
+        assert!(enroll(&db, "a", payload, &proof, None).is_err());
         assert!(check_admission(&other, "a", payload, &proof, false).is_err());
         assert!(check_admission(&db, "b", payload, &proof, false).is_err());
         assert!(check_admission(&db, "a", b"modified", &proof, false).is_err());
@@ -271,12 +323,13 @@ mod tests {
         drop(db);
         let reopened = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
-        assert!(enroll(&reopened, "a", payload, &proof).is_err());
+        assert!(enroll(&reopened, "a", payload, &proof, None).is_err());
         let account = admission_account(&reopened, "a").unwrap();
-        crate::credentials::vault_delete_strict(ADMISSION_SERVICE, &account).unwrap();
+        let shard = shard_account(&reopened, &account).unwrap();
+        crate::credentials::vault_delete_strict(CATALOG_SERVICE, &shard).unwrap();
         assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
         assert!(
-            crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)
+            crate::credentials::vault_get_strict(CATALOG_SERVICE, &shard)
                 .unwrap()
                 .is_none()
         );
@@ -295,8 +348,8 @@ mod tests {
         let payload = b"immutable retry for transfer-a";
         let proof = seal_new(payload).unwrap();
         let other_proof = seal_new(payload).unwrap();
-        enroll(&db, "a", payload, &proof).unwrap();
-        enroll(&db, "other", payload, &other_proof).unwrap();
+        enroll(&db, "a", payload, &proof, None).unwrap();
+        enroll(&db, "other", payload, &other_proof, None).unwrap();
 
         // A forged terminal status in SQLite cannot retire a ready receipt.
         assert!(collect_retired(&db, "a", payload, &proof).is_err());
@@ -315,6 +368,39 @@ mod tests {
         assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
         assert!(check_admission(&reopened, "other", payload, &other_proof, true).is_err());
         drop(reopened);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_requires_initial_snapshot_and_preserves_other_shard_entries() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-catalog-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let payload = b"retry";
+        let proof = seal_new(payload).unwrap();
+        let account = admission_account(&db, "a").unwrap();
+        let shard = shard_account(&db, &account).unwrap();
+        let other_id = (0..4096)
+            .map(|index| format!("other-{index}"))
+            .find(|id| {
+                admission_account(&db, id).unwrap().starts_with(&account[..2])
+            })
+            .unwrap();
+        let other_proof = seal_new(payload).unwrap();
+        enroll(&db, "a", payload, &proof, Some("first snapshot")).unwrap();
+        enroll(&db, &other_id, payload, &other_proof, Some("second snapshot")).unwrap();
+        assert_eq!(db.transfer_ledger_list().unwrap().len(), 2);
+        assert_eq!(load_catalog(&shard).unwrap().len(), 2);
+        retire_completed(&db, "a", payload, &proof).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        check_admission(&db, &other_id, payload, &other_proof, false).unwrap();
+        assert_eq!(load_catalog(&shard).unwrap().len(), 1);
+        let mut legacy = seal_new(payload).unwrap();
+        legacy.catalog = None;
+        assert!(check_admission(&db, &other_id, payload, &legacy, true).is_err());
+        drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
     }
