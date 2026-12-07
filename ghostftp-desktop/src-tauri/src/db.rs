@@ -234,6 +234,19 @@ impl RecoveryPhase {
     }
 }
 
+/// Owns the recovery lock until the entire protected operation finishes.
+/// Explicit unlock also releases a Unix flock when a concurrent fork has
+/// temporarily inherited the open file description before exec.
+pub(crate) struct RecoveryLock(std::fs::File);
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "explicit recovery lock release failed");
+        }
+    }
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
     recovery_root: Option<std::path::PathBuf>,
@@ -463,7 +476,7 @@ impl Db {
 
     /// Keep this file open through the entire promotion, including blocking
     /// workers. Never unlink the lock file on release.
-    pub(crate) fn recovery_lock(&self) -> Result<std::fs::File> {
+    pub(crate) fn recovery_lock(&self) -> Result<RecoveryLock> {
         let root = self
             .recovery_root
             .as_ref()
@@ -505,6 +518,7 @@ impl Db {
         }
         file.try_lock()
             .context("another recovery operation is active")?;
+        let lock = RecoveryLock(file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -517,7 +531,7 @@ impl Db {
                 "recovery lock entry changed"
             );
         }
-        Ok(file)
+        Ok(lock)
     }
 
     /// SQLite is the authoritative persisted configuration for watched
@@ -1925,6 +1939,31 @@ mod tests {
         assert!(second.recovery_lock().is_ok());
         drop(first);
         drop(second);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_lock_releases_even_with_inherited_file_description() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-recovery-inherited-lock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let lock = db.recovery_lock().unwrap();
+        // A duplicated descriptor shares the open file description, just
+        // like a descriptor temporarily inherited by a fork before exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(db.recovery_lock().is_err());
+        drop(lock);
+        let next = db.recovery_lock().unwrap();
+        assert!(db.recovery_lock().is_err());
+        drop(inherited);
+        assert!(db.recovery_lock().is_err());
+        drop(next);
+        assert!(db.recovery_lock().is_ok());
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 
