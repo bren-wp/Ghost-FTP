@@ -12,10 +12,11 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.ghostftp.transfer-authorization.v1";
 const ACCOUNT: &str = "retry-key";
-const CATALOG_SERVICE: &str = "com.ghostftp.transfer-catalog.v2";
+const CATALOG_SERVICE: &str = "com.ghostftp.transfer-catalog.v3";
+const WITNESS_SERVICE: &str = "com.ghostftp.transfer-catalog-witness.v1";
 // Each shard fits even the Windows generic credential UTF-16 blob limit.
 // Full shards fail closed for recovery without blocking live transfers.
-const MAX_SHARD_ENTRIES: usize = 7;
+const MAX_SHARD_ENTRIES: usize = 6;
 const MAX_SHARD_BYTES: usize = 1200;
 static KEY_INIT: Mutex<()> = Mutex::new(());
 
@@ -111,7 +112,7 @@ fn verify_with_key(payload: &[u8], proof: &Authorization, key: &[u8; 32]) -> Res
 pub(super) fn seal_new(payload: &[u8]) -> Result<Authorization> {
     let key = load_key(true)?;
     let mut proof = seal(payload, &key)?;
-    proof.catalog = Some(2);
+    proof.catalog = Some(3);
     Ok(proof)
 }
 
@@ -136,15 +137,47 @@ type Catalog = std::collections::BTreeMap<String, (String, bool)>;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogEnvelope {
+    generation: u64,
+    predecessor: String,
     entries: Catalog,
     proof: Authorization,
 }
 
-fn catalog_payload(shard: &str, entries: &Catalog) -> Result<Vec<u8>> {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogWitness {
+    generation: u64,
+    digest: String,
+    proof: Authorization,
+}
+
+fn digest_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn catalog_payload(
+    shard: &str,
+    generation: u64,
+    predecessor: &str,
+    entries: &Catalog,
+) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
-        "ghostftp-transfer-catalog-v2",
+        "ghostftp-transfer-catalog-v3",
         shard,
+        generation,
+        predecessor,
         entries,
+    ))?)
+}
+
+fn witness_payload(shard: &str, generation: u64, digest: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "ghostftp-transfer-catalog-witness-v1",
+        shard,
+        generation,
+        digest,
     ))?)
 }
 
@@ -156,27 +189,58 @@ fn proof_digest(proof: &Authorization) -> Result<String> {
     use sha2::{Digest, Sha256};
 
     anyhow::ensure!(
-        proof.catalog == Some(2),
+        proof.catalog == Some(3),
         "Legacy recovery proof is history-only"
     );
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(proof)?)))
 }
 
-fn load_catalog(shard: &str) -> Result<Catalog> {
-    let Some(raw) = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)? else {
-        return Ok(Catalog::new());
+// Read both records under the existing cross-process recovery lock.
+// A partially committed transition is deliberately unavailable, never
+// repaired by trusting or re-signing a previous catalog.
+fn load_catalog_state(shard: &str) -> Result<(Catalog, u64, String)> {
+    let raw = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)?;
+    let witness = crate::credentials::vault_get_strict(WITNESS_SERVICE, shard)?;
+    let (raw, witness) = match (raw, witness) {
+        (None, None) => return Ok((Catalog::new(), 0, String::new())),
+        (Some(raw), Some(witness)) => (raw, witness),
+        _ => anyhow::bail!("Recovery catalog or generation witness is missing"),
     };
     anyhow::ensure!(
-        raw.len() <= MAX_SHARD_BYTES,
+        raw.len() <= MAX_SHARD_BYTES && witness.len() <= MAX_SHARD_BYTES,
         "Invalid recovery catalog size"
     );
     let envelope: CatalogEnvelope = serde_json::from_str(&raw)?;
+    let witness: CatalogWitness = serde_json::from_str(&witness)?;
     let key = load_key(false)?;
     verify_with_key(
-        &catalog_payload(shard, &envelope.entries)?,
+        &catalog_payload(
+            shard,
+            envelope.generation,
+            &envelope.predecessor,
+            &envelope.entries,
+        )?,
         &envelope.proof,
         &key,
     )?;
+    verify_with_key(
+        &witness_payload(shard, witness.generation, &witness.digest)?,
+        &witness.proof,
+        &key,
+    )?;
+    anyhow::ensure!(
+        envelope.generation > 0
+            && envelope.generation == witness.generation
+            && digest_bytes(raw.as_bytes()) == witness.digest,
+        "Recovery catalog generation does not match its witness"
+    );
+    anyhow::ensure!(
+        (envelope.generation == 1 && envelope.predecessor.is_empty())
+            || (envelope.generation > 1
+                && envelope.predecessor.len() == 64
+                && envelope.predecessor.bytes().all(|b| b.is_ascii_hexdigit())),
+        "Invalid recovery catalog predecessor"
+    );
     let catalog = envelope.entries;
     let prefix = shard.rsplit_once('-').context("Invalid catalog shard")?.1;
     anyhow::ensure!(
@@ -192,13 +256,34 @@ fn load_catalog(shard: &str) -> Result<Catalog> {
             }),
         "Invalid recovery catalog entries"
     );
-    Ok(catalog)
+    Ok((catalog, witness.generation, witness.digest))
+}
+
+fn load_catalog(shard: &str) -> Result<Catalog> {
+    Ok(load_catalog_state(shard)?.0)
+}
+
+fn write_verified(service: &str, shard: &str, value: &str) -> Result<()> {
+    crate::credentials::vault_set(service, shard, value)?;
+    let actual = crate::credentials::vault_get_strict(service, shard)?;
+    anyhow::ensure!(
+        actual.as_deref() == Some(value),
+        "Recovery catalog transition readback failed"
+    );
+    Ok(())
 }
 
 fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
+    let (_, generation, predecessor) = load_catalog_state(shard)?;
+    let generation = generation.checked_add(1).context("Recovery generation exhausted")?;
     let key = load_key(false)?;
-    let proof = seal(&catalog_payload(shard, catalog)?, &key)?;
+    let proof = seal(
+        &catalog_payload(shard, generation, &predecessor, catalog)?,
+        &key,
+    )?;
     let value = serde_json::to_string(&CatalogEnvelope {
+        generation,
+        predecessor,
         entries: catalog.clone(),
         proof,
     })?;
@@ -206,12 +291,18 @@ fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
         catalog.len() <= MAX_SHARD_ENTRIES && value.len() <= MAX_SHARD_BYTES,
         "Recovery catalog shard is full"
     );
-    crate::credentials::vault_set(CATALOG_SERVICE, shard, &value)?;
-    let actual = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)?;
-    anyhow::ensure!(
-        actual.as_deref() == Some(value.as_str()),
-        "Recovery catalog readback failed"
-    );
+    let digest = digest_bytes(value.as_bytes());
+    let witness = serde_json::to_string(&CatalogWitness {
+        generation,
+        proof: seal(&witness_payload(shard, generation, &digest)?, &key)?,
+        digest,
+    })?;
+    // Advance the witness first. If interrupted before publishing the new
+    // catalog, the old generation is no longer executable. Never roll back
+    // the witness in an error handler.
+    write_verified(WITNESS_SERVICE, shard, &witness)?;
+    write_verified(CATALOG_SERVICE, shard, &value)?;
+    load_catalog_state(shard)?;
     Ok(())
 }
 
@@ -494,6 +585,52 @@ mod tests {
         crate::credentials::vault_set(CATALOG_SERVICE, &shard, &raw).unwrap();
         assert!(check_admission(&db, "a", payload, &proof, true).is_err());
         drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn witness_rejects_valid_catalog_rollback_and_interrupted_publication() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-catalog-witness-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let payload = b"retry";
+        let proof = seal_new(payload).unwrap();
+        enroll(&db, "a", payload, &proof, Some("snapshot")).unwrap();
+        let account = admission_account(&db, "a").unwrap();
+        let shard = shard_account(&db, &account).unwrap();
+        let old_catalog = crate::credentials::vault_get_strict(CATALOG_SERVICE, &shard)
+            .unwrap()
+            .unwrap();
+        let old_witness = crate::credentials::vault_get_strict(WITNESS_SERVICE, &shard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(load_catalog_state(&shard).unwrap().1, 1);
+        check_admission(&db, "a", payload, &proof, true).unwrap();
+        let current_catalog = crate::credentials::vault_get_strict(CATALOG_SERVICE, &shard)
+            .unwrap()
+            .unwrap();
+        let current_witness = crate::credentials::vault_get_strict(WITNESS_SERVICE, &shard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(load_catalog_state(&shard).unwrap().1, 2);
+        // Valid old catalog with current witness: also models interruption
+        // after advancing the witness but before publication.
+        crate::credentials::vault_set(CATALOG_SERVICE, &shard, &old_catalog).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        assert!(enroll(&db, "a", payload, &proof, None).is_err());
+        crate::credentials::vault_set(CATALOG_SERVICE, &shard, &current_catalog).unwrap();
+        crate::credentials::vault_set(WITNESS_SERVICE, &shard, &old_witness).unwrap();
+        assert!(load_catalog(&shard).is_err());
+        crate::credentials::vault_delete_strict(WITNESS_SERVICE, &shard).unwrap();
+        assert!(load_catalog(&shard).is_err());
+        crate::credentials::vault_set(WITNESS_SERVICE, &shard, &current_witness).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        drop(db);
+        let reopened = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
+        drop(reopened);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
     }
