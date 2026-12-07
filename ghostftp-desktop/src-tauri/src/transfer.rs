@@ -685,10 +685,12 @@ impl PersistedRetryInfo {
     fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
         let binding = match self {
             Self::Download {
-                destination_binding, ..
+                destination_binding,
+                ..
             }
             | Self::Upload {
-                destination_binding, ..
+                destination_binding,
+                ..
             } => destination_binding.as_deref(),
         };
         let expected = binding.context(

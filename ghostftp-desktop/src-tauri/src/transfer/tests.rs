@@ -2584,6 +2584,8 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
     assert!(manager.list().await.is_empty());
     let rows = db.transfer_ledger_list().unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().any(|row| row.0 == "broken" && row.1 == "{invalid"));
+    assert!(rows
+        .iter()
+        .any(|row| row.0 == "broken" && row.1 == "{invalid"));
     assert!(rows.iter().any(|row| row.0 == "future" && row.1 == future));
 }
