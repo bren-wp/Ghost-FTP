@@ -28,7 +28,10 @@ fn decode_key(encoded: String) -> Result<Zeroizing<[u8; 32]>> {
             .context("Invalid transfer authorization key encoding")?,
     );
     let mut key = Zeroizing::new([0u8; 32]);
-    anyhow::ensure!(bytes.len() == key.len(), "Invalid transfer authorization key");
+    anyhow::ensure!(
+        bytes.len() == key.len(),
+        "Invalid transfer authorization key"
+    );
     key.copy_from_slice(&bytes);
     Ok(key)
 }
@@ -53,7 +56,10 @@ fn load_key(create: bool) -> Result<Zeroizing<[u8; 32]>> {
     let readback = crate::credentials::vault_get_strict(SERVICE, ACCOUNT)?
         .context("Transfer authorization key readback failed")?;
     let readback = decode_key(readback)?;
-    anyhow::ensure!(*readback == *key, "Transfer authorization key changed during creation");
+    anyhow::ensure!(
+        *readback == *key,
+        "Transfer authorization key changed during creation"
+    );
     Ok(key)
 }
 
@@ -63,11 +69,19 @@ fn seal(payload: &[u8], key: &[u8; 32]) -> Result<Authorization> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| anyhow::anyhow!("Invalid transfer authorization key"))?;
     let tag = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &[], aad: payload })
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &[],
+                aad: payload,
+            },
+        )
         .map_err(|_| anyhow::anyhow!("Transfer recovery authorization failed"))?;
     Ok(Authorization {
         nonce,
-        tag: tag.try_into().map_err(|_| anyhow::anyhow!("Invalid authorization tag"))?,
+        tag: tag
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid authorization tag"))?,
     })
 }
 
@@ -77,7 +91,10 @@ fn verify_with_key(payload: &[u8], proof: &Authorization, key: &[u8; 32]) -> Res
     cipher
         .decrypt(
             Nonce::from_slice(&proof.nonce),
-            Payload { msg: &proof.tag, aad: payload },
+            Payload {
+                msg: &proof.tag,
+                aad: payload,
+            },
         )
         .map_err(|_| anyhow::anyhow!("Transfer recovery authorization failed"))?;
     Ok(())
@@ -99,21 +116,33 @@ mod tests {
     fn authentication_rejects_modified_inputs_and_wrong_key() {
         let key = [42; 32];
         let proof = seal(b"transfer-a/source/destination/no-overwrite", &key).unwrap();
-        assert!(verify_with_key(b"transfer-a/source/destination/no-overwrite", &proof, &key).is_ok());
-        assert!(verify_with_key(b"transfer-b/source/destination/no-overwrite", &proof, &key).is_err());
+        assert!(
+            verify_with_key(b"transfer-a/source/destination/no-overwrite", &proof, &key).is_ok()
+        );
+        assert!(
+            verify_with_key(b"transfer-b/source/destination/no-overwrite", &proof, &key).is_err()
+        );
         assert!(verify_with_key(b"transfer-a/source/destination/overwrite", &proof, &key).is_err());
-        assert!(verify_with_key(b"transfer-a/source/destination/no-overwrite", &proof, &[43; 32]).is_err());
+        assert!(verify_with_key(
+            b"transfer-a/source/destination/no-overwrite",
+            &proof,
+            &[43; 32]
+        )
+        .is_err());
     }
 
     #[test]
     fn vault_bound_proof_requires_original_key_and_never_recreates_on_verify() {
-        let root = std::env::temp_dir().join(format!("ghostftp-transfer-auth-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-transfer-auth-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(root.clone(), None);
         let proof = seal_new(b"immutable retry").unwrap();
         assert!(verify(b"immutable retry", &proof).is_ok());
         crate::credentials::vault_delete_strict(SERVICE, ACCOUNT).unwrap();
         assert!(verify(b"immutable retry", &proof).is_err());
-        assert!(crate::credentials::vault_get_strict(SERVICE, ACCOUNT).unwrap().is_none());
+        assert!(crate::credentials::vault_get_strict(SERVICE, ACCOUNT)
+            .unwrap()
+            .is_none());
         let next = seal_new(b"immutable retry").unwrap();
         assert!(verify(b"immutable retry", &next).is_ok());
         assert!(verify(b"immutable retry", &proof).is_err());

@@ -705,7 +705,11 @@ impl PersistedRetryInfo {
     fn authorization_payload(&self, id: &str) -> Result<Vec<u8>> {
         let mut unsigned = self.clone();
         *unsigned.authorization_mut() = None;
-        Ok(serde_json::to_vec(&("ghostftp-transfer-retry-v1", id, unsigned))?)
+        Ok(serde_json::to_vec(&(
+            "ghostftp-transfer-retry-v1",
+            id,
+            unsigned,
+        ))?)
     }
 
     // Only the fresh transfer creation path may grant recovery authorization.
@@ -722,7 +726,9 @@ impl PersistedRetryInfo {
         {
             Ok(Ok(sealed)) => sealed,
             _ => {
-                tracing::warn!("Transfer recovery authorization unavailable; live transfer may continue");
+                tracing::warn!(
+                    "Transfer recovery authorization unavailable; live transfer may continue"
+                );
                 fallback
             }
         }
@@ -2153,7 +2159,8 @@ impl TransferManager {
             let session = match &info {
                 RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
             };
-            self.validate_recovery_destination(id, session.profile()).await?;
+            self.validate_recovery_destination(id, session.profile())
+                .await?;
         }
         if let Some((sessions, session_id)) = scheduled_retry {
             anyhow::ensure!(
@@ -2494,7 +2501,10 @@ impl TransferManager {
         }
         .authorize_new(&id)
         .await;
-        self.persisted_retry.lock().await.insert(id.clone(), descriptor);
+        self.persisted_retry
+            .lock()
+            .await
+            .insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 
@@ -2820,7 +2830,10 @@ impl TransferManager {
         }
         .authorize_new(&id)
         .await;
-        self.persisted_retry.lock().await.insert(id.clone(), descriptor);
+        self.persisted_retry
+            .lock()
+            .await
+            .insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 
