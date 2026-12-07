@@ -502,6 +502,7 @@ mod tests {
     fn reconciliation_collects_only_consumed_orphans_and_keeps_malformed_rows() {
         let root =
             std::env::temp_dir().join(format!("ghostftp-catalog-gc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         let absent = admission_account(&db, "absent").unwrap();
         let ready = admission_account(&db, "ready").unwrap();
