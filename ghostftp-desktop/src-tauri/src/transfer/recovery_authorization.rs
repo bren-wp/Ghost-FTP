@@ -51,7 +51,7 @@ fn load_key(create: bool) -> Result<Zeroizing<[u8; 32]>> {
     anyhow::ensure!(create, "Transfer recovery authorization key is unavailable");
     let mut key = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.try_fill_bytes(&mut *key)?;
-    let encoded = Zeroizing::new(STANDARD.encode(&*key));
+    let encoded = Zeroizing::new(STANDARD.encode(key.as_slice()));
     crate::credentials::vault_set(SERVICE, ACCOUNT, &encoded)?;
     let readback = crate::credentials::vault_get_strict(SERVICE, ACCOUNT)?
         .context("Transfer authorization key readback failed")?;
