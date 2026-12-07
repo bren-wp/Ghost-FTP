@@ -1308,6 +1308,11 @@ pub async fn transfer_retry(
                         "Saved profile {profile_id} no longer exists; reconnect the destination manually before retrying this interrupted transfer"
                     )
                 })?;
+            state
+                .transfers
+                .validate_recovery_destination(&transfer_id, &profile)
+                .await
+                .map_err(err)?;
             hydrate_profile_secrets(&mut profile).map_err(err)?;
             let session_id = state
                 .sessions

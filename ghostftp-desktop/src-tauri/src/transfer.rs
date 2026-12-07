@@ -628,6 +628,8 @@ enum RetryInfo {
 enum PersistedRetryInfo {
     Download {
         profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_binding: Option<String>,
         remote_path: String,
         final_path: PathBuf,
         /// Legacy saved rows lack a policy: default to non-overwrite to
@@ -637,6 +639,8 @@ enum PersistedRetryInfo {
     },
     Upload {
         profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_binding: Option<String>,
         local: PathBuf,
         final_remote: String,
         /// Legacy retry records must never infer overwrite permission.
@@ -645,7 +649,58 @@ enum PersistedRetryInfo {
     },
 }
 
+// Configuration binding, not a MAC or a verified server certificate/host key.
+// Never serialize credentials or mutable presentation fields into this digest.
+fn recovery_destination_binding(profile: &crate::profiles::ConnectionProfile) -> Result<String> {
+    use crate::profiles::AuthMethod;
+    use sha2::{Digest, Sha256};
+
+    let auth_kind = match &profile.auth {
+        AuthMethod::Password { .. } => "password",
+        AuthMethod::Key { .. } => "key",
+        AuthMethod::Agent => "agent",
+        AuthMethod::KeyRef { .. } => "keyref",
+    };
+    let bytes = serde_json::to_vec(&(
+        "ghostftp-transfer-destination-v1",
+        &profile.id,
+        &profile.protocol,
+        &profile.host,
+        profile.port,
+        &profile.username,
+        auth_kind,
+        &profile.bucket,
+        &profile.region,
+        &profile.endpoint,
+        &profile.account,
+        &profile.agent_key,
+        &profile.jump_host,
+        profile.jump_port,
+        &profile.jump_username,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 impl PersistedRetryInfo {
+    fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
+        let binding = match self {
+            Self::Download {
+                destination_binding, ..
+            }
+            | Self::Upload {
+                destination_binding, ..
+            } => destination_binding.as_deref(),
+        };
+        let expected = binding.context(
+            "Previous transfer has no destination binding; start a new transfer after reviewing the destination",
+        )?;
+        anyhow::ensure!(
+            self.profile_id() == profile.id && expected == recovery_destination_binding(profile)?,
+            "Previous transfer destination changed; start a new transfer after reviewing the destination"
+        );
+        Ok(())
+    }
+
     fn profile_id(&self) -> &str {
         match self {
             Self::Download { profile_id, .. } | Self::Upload { profile_id, .. } => profile_id,
@@ -1093,11 +1148,11 @@ impl TransferManager {
                     let Ok(mut envelope) =
                         serde_json::from_str::<PersistedTransferEnvelope>(&payload)
                     else {
-                        let _ = store.transfer_ledger_delete(&row_id);
+                        tracing::warn!("Unreadable transfer history retained for recovery");
                         continue;
                     };
                     if envelope.schema != TRANSFER_LEDGER_SCHEMA || envelope.transfer.id != row_id {
-                        let _ = store.transfer_ledger_delete(&row_id);
+                        tracing::warn!("Unsupported transfer history retained for recovery");
                         continue;
                     }
 
@@ -1530,9 +1585,23 @@ impl TransferManager {
             .map(|retry| retry.profile_id().to_string())
     }
 
-    /// Bind a freshly reconnected live session to a persisted retry descriptor.
-    /// The profile id must match so a recovered transfer can never be redirected
-    /// to a different saved site by mistake.
+    /// Check the persisted configuration before initiating any reconnect.
+    pub(crate) async fn validate_recovery_destination(
+        &self,
+        id: &str,
+        profile: &crate::profiles::ConnectionProfile,
+    ) -> Result<()> {
+        let descriptor = self
+            .persisted_retry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Transfer recovery descriptor is unavailable")?;
+        descriptor.verify_destination(profile)
+    }
+
+    /// Check the actual live session again before attaching the descriptor.
     pub async fn attach_recovered_session(&self, id: &str, session: Arc<Session>) -> Result<()> {
         let descriptor = self
             .persisted_retry
@@ -1541,13 +1610,7 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} has no recovery metadata"))?;
-        if descriptor.profile_id() != session.profile().id {
-            anyhow::bail!(
-                "recovery profile mismatch for transfer {id}: expected {}, got {}",
-                descriptor.profile_id(),
-                session.profile().id
-            );
-        }
+        descriptor.verify_destination(session.profile())?;
         self.retry
             .lock()
             .await
@@ -2357,6 +2420,7 @@ impl TransferManager {
             id.clone(),
             PersistedRetryInfo::Download {
                 profile_id: session.profile().id.clone(),
+                destination_binding: Some(recovery_destination_binding(session.profile())?),
                 remote_path: remote_path.clone(),
                 final_path: final_path.clone(),
                 allow_replace: policy == OverwritePolicy::Overwrite,
@@ -2681,6 +2745,7 @@ impl TransferManager {
             id.clone(),
             PersistedRetryInfo::Upload {
                 profile_id: session.profile().id.clone(),
+                destination_binding: Some(recovery_destination_binding(session.profile())?),
                 local: local.clone(),
                 final_remote: final_remote.clone(),
                 allow_replace: policy == OverwritePolicy::Overwrite,

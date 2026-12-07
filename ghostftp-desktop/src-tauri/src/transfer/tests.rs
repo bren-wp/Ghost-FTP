@@ -943,6 +943,7 @@ async fn completed_row_and_sqlite_ledger_reject_stale_progress_after_success() {
         id.to_string(),
         PersistedRetryInfo::Upload {
             profile_id: "profile".to_string(),
+            destination_binding: None,
             local: PathBuf::from("/tmp/queued-upload.bin"),
             final_remote: "/remote/queued-upload.bin".to_string(),
             allow_replace: false,
@@ -982,6 +983,7 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
         id.to_string(),
         PersistedRetryInfo::Upload {
             profile_id: "profile".to_string(),
+            destination_binding: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1095,6 +1097,7 @@ async fn persisted_failed_transfer_can_reattach_after_restart() {
         },
         retry: PersistedRetryInfo::Upload {
             profile_id: "profile-retry".to_string(),
+            destination_binding: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1140,6 +1143,7 @@ async fn durable_recovery_keeps_progress_for_display_but_requires_safe_restart()
             id.to_string(),
             PersistedRetryInfo::Download {
                 profile_id: "profile-1".to_string(),
+                destination_binding: None,
                 remote_path: "/srv/archive.bin".to_string(),
                 final_path: PathBuf::from("/tmp/archive.bin"),
                 allow_replace: false,
@@ -1200,6 +1204,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
         "active".to_string(),
         PersistedRetryInfo::Upload {
             profile_id: "p".to_string(),
+            destination_binding: None,
             local: PathBuf::from("/tmp/active"),
             final_remote: "/active".to_string(),
             allow_replace: false,
@@ -1226,6 +1231,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
             id.clone(),
             PersistedRetryInfo::Download {
                 profile_id: "p".to_string(),
+                destination_binding: None,
                 remote_path: format!("/remote/{index}"),
                 final_path: PathBuf::from(format!("/tmp/{index}")),
                 allow_replace: false,
@@ -1357,6 +1363,7 @@ async fn queue_priority_survives_sqlite_restart_and_explicit_retry() {
         id.into(),
         PersistedRetryInfo::Upload {
             profile_id: "saved-profile".into(),
+            destination_binding: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2500,4 +2507,83 @@ async fn update_preparation_and_background_work_exclude_each_other() {
     assert!(mgr.background_admission().is_err());
     drop(preparation);
     assert!(mgr.background_admission().is_ok());
+}
+
+#[test]
+fn recovery_destination_detects_profile_changes_without_recording_secrets() {
+    let mut profile = delta_gate_profile("sftp");
+    profile.auth = crate::profiles::AuthMethod::Password {
+        password: "original-secret".into(),
+    };
+    let binding = recovery_destination_binding(&profile).unwrap();
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: profile.id.clone(),
+        destination_binding: Some(binding.clone()),
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    assert_eq!(binding.len(), 64);
+    assert!(!serde_json::to_string(&descriptor)
+        .unwrap()
+        .contains("original-secret"));
+    assert!(descriptor.verify_destination(&profile).is_ok());
+    profile.name = "Renamed site".into();
+    profile.auth = crate::profiles::AuthMethod::Password {
+        password: "rotated-secret".into(),
+    };
+    assert!(descriptor.verify_destination(&profile).is_ok());
+    let original = profile.clone();
+    profile.host = "different.example".into();
+    assert!(descriptor.verify_destination(&profile).is_err());
+    profile = original.clone();
+    profile.username = "other-user".into();
+    assert!(descriptor.verify_destination(&profile).is_err());
+    profile = original.clone();
+    profile.jump_host = Some("different-proxy.example".into());
+    assert!(descriptor.verify_destination(&profile).is_err());
+    profile = original;
+    profile.auth = crate::profiles::AuthMethod::Agent;
+    assert!(descriptor.verify_destination(&profile).is_err());
+}
+
+#[test]
+fn legacy_retry_without_binding_requires_a_new_transfer() {
+    let profile = delta_gate_profile("sftp");
+    let descriptor: PersistedRetryInfo = serde_json::from_value(serde_json::json!({
+        "kind": "upload",
+        "profile_id": profile.id,
+        "local": "/tmp/source.bin",
+        "final_remote": "/remote/source.bin"
+    }))
+    .unwrap();
+    assert!(descriptor.verify_destination(&profile).is_err());
+}
+
+#[tokio::test]
+async fn unreadable_and_future_transfer_history_is_preserved() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mut envelope = serde_json::to_value(PersistedTransferEnvelope {
+        schema: TRANSFER_LEDGER_SCHEMA,
+        transfer: terminal_race_test_row("future", TransferStatus::Error),
+        retry: PersistedRetryInfo::Upload {
+            profile_id: "site".into(),
+            destination_binding: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        },
+        priority: TransferPriority::Normal,
+    })
+    .unwrap();
+    envelope["schema"] = serde_json::json!(TRANSFER_LEDGER_SCHEMA + 1);
+    let future = envelope.to_string();
+    db.transfer_ledger_upsert("broken", "{invalid").unwrap();
+    db.transfer_ledger_upsert("future", &future).unwrap();
+    let manager = TransferManager::with_db(db.clone());
+    assert!(manager.list().await.is_empty());
+    let rows = db.transfer_ledger_list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.0 == "broken" && row.1 == "{invalid"));
+    assert!(rows.iter().any(|row| row.0 == "future" && row.1 == future));
 }
