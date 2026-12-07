@@ -1589,11 +1589,13 @@ impl TransferManager {
         // Only a live completion can revoke a ready authorization. Do this
         // before publishing Done in SQLite so an old row cannot authorize a
         // new recovery after verified revocation.
-        if matches!(transfer.status, TransferStatus::Done | TransferStatus::Skipped)
-            && retry
-                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
-                .await
-                .is_err()
+        if matches!(
+            transfer.status,
+            TransferStatus::Done | TransferStatus::Skipped
+        ) && retry
+            .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+            .await
+            .is_err()
         {
             tracing::warn!("Completed transfer recovery admission could not be retired");
         }
@@ -1701,7 +1703,6 @@ impl TransferManager {
                 self.priority_overrides().remove(id);
             }
         }
-
     }
 
     /// Profile needed to retry a row restored from a previous process.

@@ -288,10 +288,8 @@ mod tests {
 
     #[test]
     fn cleanup_preserves_ready_and_foreign_receipts_and_denies_sqlite_replay() {
-        let root = std::env::temp_dir().join(format!(
-            "ghostftp-transfer-gc-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-transfer-gc-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         let payload = b"immutable retry for transfer-a";
