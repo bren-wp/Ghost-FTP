@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.ghostftp.transfer-authorization.v1";
 const ACCOUNT: &str = "retry-key";
-const CATALOG_SERVICE: &str = "com.ghostftp.transfer-catalog.v1";
+const CATALOG_SERVICE: &str = "com.ghostftp.transfer-catalog.v2";
 // Each shard fits even the Windows generic credential UTF-16 blob limit.
 // Full shards fail closed for recovery without blocking live transfers.
 const MAX_SHARD_ENTRIES: usize = 7;
@@ -111,7 +111,7 @@ fn verify_with_key(payload: &[u8], proof: &Authorization, key: &[u8; 32]) -> Res
 pub(super) fn seal_new(payload: &[u8]) -> Result<Authorization> {
     let key = load_key(true)?;
     let mut proof = seal(payload, &key)?;
-    proof.catalog = Some(1);
+    proof.catalog = Some(2);
     Ok(proof)
 }
 
@@ -133,6 +133,21 @@ fn admission_account(db: &crate::db::Db, id: &str) -> Result<String> {
 
 type Catalog = std::collections::BTreeMap<String, (String, bool)>;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogEnvelope {
+    entries: Catalog,
+    proof: Authorization,
+}
+
+fn catalog_payload(shard: &str, entries: &Catalog) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "ghostftp-transfer-catalog-v2",
+        shard,
+        entries,
+    ))?)
+}
+
 fn shard_account(db: &crate::db::Db, account: &str) -> Result<String> {
     Ok(format!("{}-{}", db.recovery_scope()?, &account[..2]))
 }
@@ -141,7 +156,7 @@ fn proof_digest(proof: &Authorization) -> Result<String> {
     use sha2::{Digest, Sha256};
 
     anyhow::ensure!(
-        proof.catalog == Some(1),
+        proof.catalog == Some(2),
         "Legacy recovery proof is history-only"
     );
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(proof)?)))
@@ -155,7 +170,14 @@ fn load_catalog(shard: &str) -> Result<Catalog> {
         raw.len() <= MAX_SHARD_BYTES,
         "Invalid recovery catalog size"
     );
-    let catalog: Catalog = serde_json::from_str(&raw)?;
+    let envelope: CatalogEnvelope = serde_json::from_str(&raw)?;
+    let key = load_key(false)?;
+    verify_with_key(
+        &catalog_payload(shard, &envelope.entries)?,
+        &envelope.proof,
+        &key,
+    )?;
+    let catalog = envelope.entries;
     let prefix = shard.rsplit_once('-').context("Invalid catalog shard")?.1;
     anyhow::ensure!(
         catalog.len() <= MAX_SHARD_ENTRIES
@@ -174,7 +196,12 @@ fn load_catalog(shard: &str) -> Result<Catalog> {
 }
 
 fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
-    let value = serde_json::to_string(catalog)?;
+    let key = load_key(false)?;
+    let proof = seal(&catalog_payload(shard, catalog)?, &key)?;
+    let value = serde_json::to_string(&CatalogEnvelope {
+        entries: catalog.clone(),
+        proof,
+    })?;
     anyhow::ensure!(
         catalog.len() <= MAX_SHARD_ENTRIES && value.len() <= MAX_SHARD_BYTES,
         "Recovery catalog shard is full"
@@ -185,6 +212,19 @@ fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
         actual.as_deref() == Some(value.as_str()),
         "Recovery catalog readback failed"
     );
+    Ok(())
+}
+
+// Only consumed entries can be collected solely because their SQLite row
+// is absent. A missing row is not evidence that a ready transfer has ended.
+// The caller holds the shared recovery lock. Read failures abort collection.
+fn collect_consumed_orphans(db: &crate::db::Db, catalog: &mut Catalog) -> Result<()> {
+    let present = db
+        .transfer_ledger_list()?
+        .into_iter()
+        .map(|(id, _, _)| admission_account(db, &id))
+        .collect::<Result<std::collections::HashSet<_>>>()?;
+    catalog.retain(|account, (_, consumed)| !*consumed || present.contains(account));
     Ok(())
 }
 
@@ -205,6 +245,9 @@ pub(super) fn enroll(
     let account = admission_account(db, id)?;
     let shard = shard_account(db, &account)?;
     let mut catalog = load_catalog(&shard)?;
+    if catalog.len() >= MAX_SHARD_ENTRIES {
+        collect_consumed_orphans(db, &mut catalog)?;
+    }
     anyhow::ensure!(
         !catalog.contains_key(&account) && catalog.len() < MAX_SHARD_ENTRIES,
         "Recovery admission already exists or catalog shard is full"
@@ -421,6 +464,61 @@ mod tests {
         assert!(check_admission(&db, &other_id, payload, &legacy, true).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_authentication_rejects_tampered_state_and_shard_substitution() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-catalog-mac-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let payload = b"retry";
+        let proof = seal_new(payload).unwrap();
+        enroll(&db, "a", payload, &proof, Some("snapshot")).unwrap();
+        check_admission(&db, "a", payload, &proof, true).unwrap();
+        let account = admission_account(&db, "a").unwrap();
+        let shard = shard_account(&db, &account).unwrap();
+        let raw = crate::credentials::vault_get_strict(CATALOG_SERVICE, &shard)
+            .unwrap()
+            .unwrap();
+        let mut envelope: CatalogEnvelope = serde_json::from_str(&raw).unwrap();
+        envelope.entries.get_mut(&account).unwrap().1 = false;
+        let tampered = serde_json::to_string(&envelope).unwrap();
+        crate::credentials::vault_set(CATALOG_SERVICE, &shard, &tampered).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        assert!(load_catalog(&shard).is_err());
+        let other = format!("other-{}", &account[..2]);
+        crate::credentials::vault_set(CATALOG_SERVICE, &other, &raw).unwrap();
+        assert!(load_catalog(&other).is_err());
+        crate::credentials::vault_set(CATALOG_SERVICE, &shard, &raw).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_collects_only_consumed_orphans_and_keeps_malformed_rows() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-catalog-gc-{}", uuid::Uuid::new_v4()));
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let absent = admission_account(&db, "absent").unwrap();
+        let ready = admission_account(&db, "ready").unwrap();
+        let present = admission_account(&db, "present").unwrap();
+        db.transfer_ledger_upsert("present", "unreadable").unwrap();
+        let mut catalog = Catalog::from([
+            (absent.clone(), ("a".repeat(64), true)),
+            (ready.clone(), ("b".repeat(64), false)),
+            (present.clone(), ("c".repeat(64), true)),
+        ]);
+        let _lock = db.recovery_lock().unwrap();
+        collect_consumed_orphans(&db, &mut catalog).unwrap();
+        assert!(!catalog.contains_key(&absent));
+        assert!(catalog.contains_key(&ready));
+        assert!(catalog.contains_key(&present));
+        drop(_lock);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 
