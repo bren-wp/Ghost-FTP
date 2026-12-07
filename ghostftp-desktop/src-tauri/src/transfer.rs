@@ -757,6 +757,28 @@ impl PersistedRetryInfo {
         .context("Transfer recovery authorization check failed")?
     }
 
+    async fn remove_recovery_admission(
+        &self,
+        id: &str,
+        db: Arc<crate::db::Db>,
+        live_completion: bool,
+    ) -> Result<()> {
+        let Some(proof) = self.authorization().clone() else {
+            return Ok(());
+        };
+        let payload = self.authorization_payload(id)?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if live_completion {
+                recovery_authorization::retire_completed(&db, &id, &payload, &proof)
+            } else {
+                recovery_authorization::collect_retired(&db, &id, &payload, &proof)
+            }
+        })
+        .await
+        .context("Transfer recovery admission cleanup failed")?
+    }
+
     fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
         let binding = match self {
             Self::Download {
@@ -1260,7 +1282,9 @@ impl TransferManager {
                     // process stopped, even if they are older than the history
                     // budget. Only terminal history is bounded.
                     if !was_active {
-                        if terminal_kept >= TRANSFER_LEDGER_KEEP {
+                        if terminal_kept >= TRANSFER_LEDGER_KEEP
+                            && envelope.retry.authorization().is_none()
+                        {
                             let _ = store.transfer_ledger_delete(&row_id);
                             continue;
                         }
@@ -1562,6 +1586,17 @@ impl TransferManager {
             .get(&transfer.id)
             .copied()
             .unwrap_or_default();
+        // Only a live completion can revoke a ready authorization. Do this
+        // before publishing Done in SQLite so an old row cannot authorize a
+        // new recovery after verified revocation.
+        if matches!(transfer.status, TransferStatus::Done | TransferStatus::Skipped)
+            && retry
+                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+                .await
+                .is_err()
+        {
+            tracing::warn!("Completed transfer recovery admission could not be retired");
+        }
         let envelope = PersistedTransferEnvelope {
             schema: TRANSFER_LEDGER_SCHEMA,
             transfer,
@@ -1585,12 +1620,11 @@ impl TransferManager {
         }
     }
 
-    /// Keep at most TRANSFER_LEDGER_KEEP terminal rows while preserving every
-    /// active row. This bounds both SQLite and the in-memory transfer panel for
-    /// long-running clients instead of waiting for the next application start.
+    /// Bound terminal history where cleanup is safe. Keep active rows and
+    /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
-        let stale = {
-            let mut transfers = self.transfers.lock().await;
+        let candidates = {
+            let transfers = self.transfers.lock().await;
             let mut terminal: Vec<(String, i64)> = transfers
                 .values()
                 .filter(|transfer| {
@@ -1611,21 +1645,45 @@ impl TransferManager {
                     .then_with(|| right_id.cmp(left_id))
             });
 
-            let stale: Vec<String> = terminal
+            terminal
                 .into_iter()
                 .skip(TRANSFER_LEDGER_KEEP)
                 .map(|(id, _)| id)
-                .collect();
-            for id in &stale {
-                transfers.remove(id);
-            }
-            stale
+                .collect::<Vec<_>>()
         };
+
+        let mut stale = Vec::new();
+        for id in candidates {
+            if let Some(db) = &self.db {
+                let descriptor = self.persisted_retry.lock().await.get(&id).cloned();
+                if let Some(descriptor) = descriptor {
+                    if descriptor
+                        .remove_recovery_admission(&id, Arc::clone(db), false)
+                        .await
+                        .is_err()
+                    {
+                        // Never delete evidence of a ready, foreign or
+                        // unavailable authorization just to satisfy the cap.
+                        continue;
+                    }
+                }
+                if db.transfer_ledger_delete(&id).is_err() {
+                    continue;
+                }
+            }
+            stale.push(id);
+        }
 
         if stale.is_empty() {
             return;
         }
 
+        {
+            let mut transfers = self.transfers.lock().await;
+            for id in &stale {
+                transfers.remove(id);
+            }
+        }
         {
             let mut retry = self.retry.lock().await;
             let mut persisted_retry = self.persisted_retry.lock().await;
@@ -1644,11 +1702,6 @@ impl TransferManager {
             }
         }
 
-        if let Some(db) = self.db.as_ref() {
-            for id in stale {
-                let _ = db.transfer_ledger_delete(&id);
-            }
-        }
     }
 
     /// Profile needed to retry a row restored from a previous process.
@@ -2528,9 +2581,12 @@ impl TransferManager {
             remote_path: remote_path.clone(),
             final_path: final_path.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
-        }
-        .authorize_new(&id, self.db.clone())
-        .await;
+        };
+        let descriptor = if skip {
+            descriptor
+        } else {
+            descriptor.authorize_new(&id, self.db.clone()).await
+        };
         self.persisted_retry
             .lock()
             .await
@@ -2857,9 +2913,12 @@ impl TransferManager {
             local: local.clone(),
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
-        }
-        .authorize_new(&id, self.db.clone())
-        .await;
+        };
+        let descriptor = if skip {
+            descriptor
+        } else {
+            descriptor.authorize_new(&id, self.db.clone()).await
+        };
         self.persisted_retry
             .lock()
             .await

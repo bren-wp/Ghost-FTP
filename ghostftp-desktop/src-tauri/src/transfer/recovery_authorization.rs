@@ -177,6 +177,54 @@ pub(super) fn check_admission(
     Ok(())
 }
 
+// Never use a mutable SQLite status to retire a ready authorization.
+// Only the live completion path may do so. History collection can remove
+// an already-consumed receipt, but must preserve a still-ready receipt.
+fn remove_admission(
+    db: &crate::db::Db,
+    id: &str,
+    payload: &[u8],
+    proof: &Authorization,
+    live_completion: bool,
+) -> Result<()> {
+    let _lock = db.recovery_lock()?;
+    verify(payload, proof)?;
+    let account = admission_account(db, id)?;
+    let Some(stored) = crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)? else {
+        return Ok(());
+    };
+    let consumed = receipt_value(proof, true)?;
+    let ready = receipt_value(proof, false)?;
+    anyhow::ensure!(
+        stored == consumed || (live_completion && stored == ready),
+        "Recovery admission is still active or does not match the transfer"
+    );
+    crate::credentials::vault_delete_strict(ADMISSION_SERVICE, &account)?;
+    anyhow::ensure!(
+        crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)?.is_none(),
+        "Recovery admission removal could not be verified"
+    );
+    Ok(())
+}
+
+pub(super) fn retire_completed(
+    db: &crate::db::Db,
+    id: &str,
+    payload: &[u8],
+    proof: &Authorization,
+) -> Result<()> {
+    remove_admission(db, id, payload, proof, true)
+}
+
+pub(super) fn collect_retired(
+    db: &crate::db::Db,
+    id: &str,
+    payload: &[u8],
+    proof: &Authorization,
+) -> Result<()> {
+    remove_admission(db, id, payload, proof, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +282,41 @@ mod tests {
         );
         drop(reopened);
         drop(other);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_ready_and_foreign_receipts_and_denies_sqlite_replay() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-transfer-gc-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        let payload = b"immutable retry for transfer-a";
+        let proof = seal_new(payload).unwrap();
+        let other_proof = seal_new(payload).unwrap();
+        enroll(&db, "a", payload, &proof).unwrap();
+        enroll(&db, "other", payload, &other_proof).unwrap();
+
+        // A forged terminal status in SQLite cannot retire a ready receipt.
+        assert!(collect_retired(&db, "a", payload, &proof).is_err());
+        assert!(retire_completed(&db, "a", payload, &other_proof).is_err());
+        assert!(retire_completed(&db, "a", b"modified", &proof).is_err());
+        check_admission(&db, "a", payload, &proof, false).unwrap();
+        retire_completed(&db, "a", payload, &proof).unwrap();
+        assert!(check_admission(&db, "a", payload, &proof, true).is_err());
+        collect_retired(&db, "a", payload, &proof).unwrap();
+        check_admission(&db, "other", payload, &other_proof, true).unwrap();
+        collect_retired(&db, "other", payload, &other_proof).unwrap();
+        assert!(check_admission(&db, "other", payload, &other_proof, true).is_err());
+
+        drop(db);
+        let reopened = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
+        assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
+        assert!(check_admission(&reopened, "other", payload, &other_proof, true).is_err());
+        drop(reopened);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
     }
