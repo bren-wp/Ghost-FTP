@@ -714,11 +714,7 @@ impl PersistedRetryInfo {
 
     // Only the fresh transfer creation path may grant recovery authorization.
     // A missing/unavailable vault must not prevent ordinary live transfers.
-    async fn authorize_new(
-        mut self,
-        transfer: &Transfer,
-        db: Option<Arc<crate::db::Db>>,
-    ) -> Self {
+    async fn authorize_new(mut self, transfer: &Transfer, db: Option<Arc<crate::db::Db>>) -> Self {
         let transfer = transfer.clone();
         let id = transfer.id.clone();
         let fallback = self.clone();

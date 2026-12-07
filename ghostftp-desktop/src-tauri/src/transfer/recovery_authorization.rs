@@ -140,7 +140,10 @@ fn shard_account(db: &crate::db::Db, account: &str) -> Result<String> {
 fn proof_digest(proof: &Authorization) -> Result<String> {
     use sha2::{Digest, Sha256};
 
-    anyhow::ensure!(proof.catalog == Some(1), "Legacy recovery proof is history-only");
+    anyhow::ensure!(
+        proof.catalog == Some(1),
+        "Legacy recovery proof is history-only"
+    );
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(proof)?)))
 }
 
@@ -148,7 +151,10 @@ fn load_catalog(shard: &str) -> Result<Catalog> {
     let Some(raw) = crate::credentials::vault_get_strict(CATALOG_SERVICE, shard)? else {
         return Ok(Catalog::new());
     };
-    anyhow::ensure!(raw.len() <= MAX_SHARD_BYTES, "Invalid recovery catalog size");
+    anyhow::ensure!(
+        raw.len() <= MAX_SHARD_BYTES,
+        "Invalid recovery catalog size"
+    );
     let catalog: Catalog = serde_json::from_str(&raw)?;
     let prefix = shard.rsplit_once('-').context("Invalid catalog shard")?.1;
     anyhow::ensure!(
@@ -157,7 +163,10 @@ fn load_catalog(shard: &str) -> Result<Catalog> {
                 id.len() == 64
                     && id.starts_with(prefix)
                     && digest.len() == 64
-                    && id.bytes().chain(digest.bytes()).all(|b| b.is_ascii_hexdigit())
+                    && id
+                        .bytes()
+                        .chain(digest.bytes())
+                        .all(|b| b.is_ascii_hexdigit())
             }),
         "Invalid recovery catalog entries"
     );
@@ -220,7 +229,9 @@ pub(super) fn check_admission(
     let account = admission_account(db, id)?;
     let shard = shard_account(db, &account)?;
     let mut catalog = load_catalog(&shard)?;
-    let entry = catalog.get_mut(&account).context("Recovery admission is unavailable")?;
+    let entry = catalog
+        .get_mut(&account)
+        .context("Recovery admission is unavailable")?;
     anyhow::ensure!(
         entry.0 == digest && !entry.1,
         "Recovery admission is unavailable or already consumed; start a new transfer"
@@ -374,8 +385,7 @@ mod tests {
 
     #[test]
     fn catalog_requires_initial_snapshot_and_preserves_other_shard_entries() {
-        let root =
-            std::env::temp_dir().join(format!("ghostftp-catalog-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("ghostftp-catalog-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         let payload = b"retry";
@@ -385,12 +395,21 @@ mod tests {
         let other_id = (0..4096)
             .map(|index| format!("other-{index}"))
             .find(|id| {
-                admission_account(&db, id).unwrap().starts_with(&account[..2])
+                admission_account(&db, id)
+                    .unwrap()
+                    .starts_with(&account[..2])
             })
             .unwrap();
         let other_proof = seal_new(payload).unwrap();
         enroll(&db, "a", payload, &proof, Some("first snapshot")).unwrap();
-        enroll(&db, &other_id, payload, &other_proof, Some("second snapshot")).unwrap();
+        enroll(
+            &db,
+            &other_id,
+            payload,
+            &other_proof,
+            Some("second snapshot"),
+        )
+        .unwrap();
         assert_eq!(db.transfer_ledger_list().unwrap().len(), 2);
         assert_eq!(load_catalog(&shard).unwrap().len(), 2);
         retire_completed(&db, "a", payload, &proof).unwrap();
