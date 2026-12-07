@@ -791,13 +791,22 @@ export async function onSearchEvent(
     payload: SearchProgress | SearchHitBatch | SearchSnapshot
   ) => void
 ): Promise<UnlistenFn> {
-  const unsubs = await Promise.all([
+  const results = await Promise.allSettled([
     listen<SearchProgress>("search://progress", (e) => cb("progress", e.payload)),
     listen<SearchHitBatch>("search://hit", (e) => cb("hit", e.payload)),
     listen<SearchSnapshot>("search://done", (e) => cb("done", e.payload)),
     listen<SearchSnapshot>("search://error", (e) => cb("error", e.payload)),
     listen<SearchSnapshot>("search://canceled", (e) => cb("canceled", e.payload)),
   ]);
+  const unsubs: UnlistenFn[] = [];
+  for (const result of results) {
+    if (result.status === "fulfilled") unsubs.push(result.value);
+  }
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure?.status === "rejected") {
+    unsubs.forEach((u) => u());
+    throw failure.reason;
+  }
   return () => {
     unsubs.forEach((u) => u());
   };

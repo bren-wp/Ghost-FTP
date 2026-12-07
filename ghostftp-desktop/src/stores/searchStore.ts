@@ -94,6 +94,18 @@ const RESET = {
   hits: [] as SearchHit[],
 };
 
+// A generation owns both the listener and native run. Closing, reopening or
+// canceling a pending start invalidates all its outstanding IPC continuations.
+let generation = 0;
+
+function forgetSearch(id: string | null) {
+  if (id) {
+    void ipc.searchForget(id).catch((error) =>
+      console.warn("Couldn't forget search", messageOf(error))
+    );
+  }
+}
+
 export const useSearch = create<SearchStoreState>((set, get) => ({
   open: false,
   sessionId: LOCAL_SESSION,
@@ -109,7 +121,10 @@ export const useSearch = create<SearchStoreState>((set, get) => ({
   unlisten: null,
 
   openFor: (sessionId, path) => {
-    get().unlisten?.();
+    generation++;
+    const previous = get();
+    previous.unlisten?.();
+    forgetSearch(previous.searchId);
     set({
       open: true,
       sessionId,
@@ -136,30 +151,12 @@ export const useSearch = create<SearchStoreState>((set, get) => ({
 
   run: async () => {
     const prev = get();
-    if (!prev.pattern.trim()) return;
-    if (prev.searchId) {
-      void ipc.searchForget(prev.searchId).catch((error) =>
-        console.warn("Couldn't forget previous search", messageOf(error))
-      );
-    }
+    if (!prev.open || !prev.pattern.trim() || prev.state === "searching") return;
+    const owner = ++generation;
+    const current = () => generation === owner;
     prev.unlisten?.();
-
-    const unlisten = await onSearchEvent((kind, payload) => {
-      if (!payload || payload.id !== get().searchId) return;
-      if (kind === "progress") {
-        const p = payload as SearchProgress;
-        set({
-          strategy: p.strategy,
-          filesScanned: p.filesScanned,
-          hitCount: p.hitCount,
-        });
-      } else if (kind === "hit") {
-        const b = payload as SearchHitBatch;
-        set((s) => ({ hits: [...s.hits, ...b.hits] }));
-      } else {
-        set(fromSnapshot(payload as SearchSnapshot));
-      }
-    });
+    forgetSearch(prev.searchId);
+    set({ ...RESET, state: "searching", unlisten: null });
 
     const query: SearchQuery = {
       pattern: prev.pattern,
@@ -173,28 +170,87 @@ export const useSearch = create<SearchStoreState>((set, get) => ({
       maxFileBytes: 8 * 1024 * 1024,
     };
 
-    set({ ...RESET, state: "searching", unlisten });
+    let terminalPending = false;
+    const fail = (error: unknown) => {
+      if (!current()) return;
+      const active = get();
+      generation++;
+      active.unlisten?.();
+      forgetSearch(active.searchId);
+      set({ searchId: null, unlisten: null, state: "error", error: messageOf(error) });
+      toastError(error, "Couldn't complete the search");
+    };
+    const finish = async (id: string) => {
+      // The native done event intentionally omits the full hit list.
+      // Fetch it even when the streamed events appeared to be complete.
+      terminalPending = true;
+      try {
+        const snap = await ipc.searchResult(id);
+        if (!current() || get().searchId !== id) return;
+        if (snap.state !== "done" || !snap.hits) {
+          throw new Error("Complete search results are unavailable");
+        }
+        set(fromSnapshot(snap));
+      } catch (error) {
+        fail(error);
+      }
+    };
 
     try {
+      const unlisten = await onSearchEvent((kind, payload) => {
+        if (!current() || !payload || payload.id !== get().searchId ||
+            get().state !== "searching" || terminalPending) return;
+        if (kind === "progress") {
+          const p = payload as SearchProgress;
+          set({ strategy: p.strategy, filesScanned: p.filesScanned, hitCount: p.hitCount });
+        } else if (kind === "hit") {
+          const b = payload as SearchHitBatch;
+          set((s) => ({ hits: [...s.hits, ...b.hits] }));
+        } else if (kind === "done") {
+          void finish(payload.id);
+        } else {
+          set(fromSnapshot(payload as SearchSnapshot));
+        }
+      });
+      if (!current()) {
+        unlisten();
+        return;
+      }
+      set({ unlisten });
       const searchId = await ipc.searchStart(prev.sessionId, prev.root, query);
+      if (!current()) {
+        forgetSearch(searchId);
+        return;
+      }
       set({ searchId });
-      // Reconcile: the search may have settled before `searchId` was set, so a
-      // terminal event could have been missed above.
+      // Reconcile completion before the native ID was returned to the UI.
       const snap = await ipc.searchResult(searchId);
-      if (snap.state !== "searching") set(fromSnapshot(snap));
+      if (!current() || get().searchId !== searchId ||
+          get().state !== "searching" || terminalPending) return;
+      if (snap.state === "done" && !snap.hits) {
+        await finish(searchId);
+      } else if (snap.state !== "searching") {
+        set(fromSnapshot(snap));
+      }
     } catch (error) {
-      const detail = messageOf(error);
-      set({ state: "error", error: detail });
-      toastError(error, "Couldn't start the search");
+      fail(error);
     }
   },
 
   cancel: async () => {
-    const { searchId } = get();
-    if (!searchId) return;
+    const { searchId, state, unlisten } = get();
+    if (state !== "searching") return;
+    if (!searchId) {
+      generation++;
+      unlisten?.();
+      set({ unlisten: null, state: "canceled" });
+      return;
+    }
+    const owner = generation;
     try {
       await ipc.searchCancel(searchId);
     } catch (error) {
+      if (generation !== owner || get().searchId !== searchId) return;
       const detail = messageOf(error);
       set({ error: detail });
       toastError(error, "Couldn't cancel the search");
@@ -203,11 +259,8 @@ export const useSearch = create<SearchStoreState>((set, get) => ({
 
   close: () => {
     const { searchId, unlisten } = get();
-    if (searchId) {
-      void ipc.searchForget(searchId).catch((error) =>
-        console.warn("Couldn't forget search", messageOf(error))
-      );
-    }
+    generation++;
+    forgetSearch(searchId);
     unlisten?.();
     set({ open: false, unlisten: null, ...RESET });
   },
