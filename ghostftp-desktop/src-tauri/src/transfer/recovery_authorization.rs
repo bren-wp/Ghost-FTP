@@ -275,7 +275,9 @@ fn write_verified(service: &str, shard: &str, value: &str) -> Result<()> {
 
 fn write_catalog(shard: &str, catalog: &Catalog) -> Result<()> {
     let (_, generation, predecessor) = load_catalog_state(shard)?;
-    let generation = generation.checked_add(1).context("Recovery generation exhausted")?;
+    let generation = generation
+        .checked_add(1)
+        .context("Recovery generation exhausted")?;
     let key = load_key(false)?;
     let proof = seal(
         &catalog_payload(shard, generation, &predecessor, catalog)?,
