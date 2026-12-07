@@ -101,11 +101,13 @@ fn verify_with_key(payload: &[u8], proof: &Authorization, key: &[u8; 32]) -> Res
 }
 
 pub(super) fn seal_new(payload: &[u8]) -> Result<Authorization> {
-    seal(payload, &load_key(true)?)
+    let key = load_key(true)?;
+    seal(payload, &key)
 }
 
 pub(super) fn verify(payload: &[u8], proof: &Authorization) -> Result<()> {
-    verify_with_key(payload, proof, &load_key(false)?)
+    let key = load_key(false)?;
+    verify_with_key(payload, proof, &key)
 }
 
 #[cfg(test)]
