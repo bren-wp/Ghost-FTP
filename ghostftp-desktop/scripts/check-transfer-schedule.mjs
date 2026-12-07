@@ -292,3 +292,26 @@ test("unresolved admission cannot be modified or removed by frontend actions", a
   assert.equal(getJobs()[0], original);
   assert.equal(getJobs().length, 1);
 });
+
+
+test("invalid legacy records preserve original data without blocking manual scheduling", async () => {
+  for (const raw of ["{broken", "null", "[]", "42", '"invalid"']) {
+    const { persisted, getNative, getJobs } = seedMigration();
+    const previous = persisted.get("ghostftp.transferSchedule.v1");
+    persisted.set("ghostftp.transferSchedule.v2", raw);
+    await initializeNativeSchedule();
+    assert.equal(useTransferSchedule.getState().ready, true);
+    assert.equal(useTransferSchedule.getState().armed, false);
+    assert.equal(useTransferSchedule.getState().jobId, null);
+    assert.equal(getNative(), null, "invalid data must never create a native job");
+    assert.equal(persisted.get("ghostftp.transferSchedule.v2"), raw);
+    assert.equal(persisted.get("ghostftp.transferSchedule.v1"), previous);
+    useTransferSchedule.getState().setMode("daily");
+    await useTransferSchedule.getState().arm("explicit-new-target");
+    assert.equal(getJobs().length, 1);
+    assert.equal(getNative().config.transferId, "explicit-new-target");
+    assert.equal(persisted.get("ghostftp.transferSchedule.v2"), raw);
+    await initializeNativeSchedule();
+    assert.equal(getJobs().length, 1, "native state must take precedence");
+  }
+});

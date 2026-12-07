@@ -123,7 +123,7 @@ Ghost FTP puts you in charge of where your files go. Connect directly to your ch
 
 Made by **BRENDIGO**
 
-<sub>Published version: 0.99.98 · Current development version: 0.99.99</sub>
+<sub>Published version: 0.99.99</sub>
 
 </div>
 
