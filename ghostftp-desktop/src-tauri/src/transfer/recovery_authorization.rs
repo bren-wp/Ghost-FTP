@@ -330,7 +330,7 @@ pub(super) fn enroll(
     id: &str,
     payload: &[u8],
     proof: &Authorization,
-    initial: Option<&str>,
+    initial: &str,
 ) -> Result<()> {
     let _lock = db.recovery_lock()?;
     verify(payload, proof)?;
@@ -338,6 +338,7 @@ pub(super) fn enroll(
     let account = admission_account(db, id)?;
     let shard = shard_account(db, &account)?;
     let mut catalog = load_catalog(&shard)?;
+    anyhow::ensure!(!initial.is_empty(), "Initial recovery snapshot is required");
     if catalog.len() >= MAX_SHARD_ENTRIES {
         collect_consumed_orphans(db, &mut catalog)?;
     }
@@ -345,9 +346,7 @@ pub(super) fn enroll(
         !catalog.contains_key(&account) && catalog.len() < MAX_SHARD_ENTRIES,
         "Recovery admission already exists or catalog shard is full"
     );
-    if let Some(initial) = initial {
-        db.transfer_ledger_upsert(id, initial)?;
-    }
+    db.transfer_ledger_upsert(id, initial)?;
     catalog.insert(account, (digest, false));
     write_catalog(&shard, &catalog)
 }
@@ -460,8 +459,8 @@ mod tests {
         let payload = b"immutable retry for transfer-a";
         let proof = seal_new(payload).unwrap();
         assert!(check_admission(&db, "a", payload, &proof, false).is_err());
-        enroll(&db, "a", payload, &proof, None).unwrap();
-        assert!(enroll(&db, "a", payload, &proof, None).is_err());
+        enroll(&db, "a", payload, &proof, "snapshot").unwrap();
+        assert!(enroll(&db, "a", payload, &proof, "snapshot").is_err());
         assert!(check_admission(&other, "a", payload, &proof, false).is_err());
         assert!(check_admission(&db, "b", payload, &proof, false).is_err());
         assert!(check_admission(&db, "a", b"modified", &proof, false).is_err());
@@ -470,7 +469,7 @@ mod tests {
         drop(db);
         let reopened = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
-        assert!(enroll(&reopened, "a", payload, &proof, None).is_err());
+        assert!(enroll(&reopened, "a", payload, &proof, "snapshot").is_err());
         let account = admission_account(&reopened, "a").unwrap();
         let shard = shard_account(&reopened, &account).unwrap();
         crate::credentials::vault_delete_strict(CATALOG_SERVICE, &shard).unwrap();
@@ -495,8 +494,8 @@ mod tests {
         let payload = b"immutable retry for transfer-a";
         let proof = seal_new(payload).unwrap();
         let other_proof = seal_new(payload).unwrap();
-        enroll(&db, "a", payload, &proof, None).unwrap();
-        enroll(&db, "other", payload, &other_proof, None).unwrap();
+        enroll(&db, "a", payload, &proof, "snapshot").unwrap();
+        enroll(&db, "other", payload, &other_proof, "snapshot").unwrap();
 
         // A forged terminal status in SQLite cannot retire a ready receipt.
         assert!(collect_retired(&db, "a", payload, &proof).is_err());
@@ -537,15 +536,17 @@ mod tests {
             })
             .unwrap();
         let other_proof = seal_new(payload).unwrap();
-        enroll(&db, "a", payload, &proof, Some("first snapshot")).unwrap();
-        enroll(
-            &db,
-            &other_id,
-            payload,
-            &other_proof,
-            Some("second snapshot"),
-        )
-        .unwrap();
+        assert!(enroll(&db, "a", payload, &proof, "").is_err());
+        assert!(db.transfer_ledger_list().unwrap().is_empty());
+        assert!(load_catalog(&shard).unwrap().is_empty());
+        enroll(&db, "a", payload, &proof, "first snapshot").unwrap();
+        assert!(enroll(&db, "a", payload, &proof, "replacement").is_err());
+        assert!(db
+            .transfer_ledger_list()
+            .unwrap()
+            .iter()
+            .any(|(id, snapshot, _)| id == "a" && snapshot == "first snapshot"));
+        enroll(&db, &other_id, payload, &other_proof, "second snapshot").unwrap();
         assert_eq!(db.transfer_ledger_list().unwrap().len(), 2);
         assert_eq!(load_catalog(&shard).unwrap().len(), 2);
         retire_completed(&db, "a", payload, &proof).unwrap();
@@ -568,7 +569,7 @@ mod tests {
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         let payload = b"retry";
         let proof = seal_new(payload).unwrap();
-        enroll(&db, "a", payload, &proof, Some("snapshot")).unwrap();
+        enroll(&db, "a", payload, &proof, "snapshot").unwrap();
         check_admission(&db, "a", payload, &proof, true).unwrap();
         let account = admission_account(&db, "a").unwrap();
         let shard = shard_account(&db, &account).unwrap();
@@ -599,7 +600,7 @@ mod tests {
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
         let payload = b"retry";
         let proof = seal_new(payload).unwrap();
-        enroll(&db, "a", payload, &proof, Some("snapshot")).unwrap();
+        enroll(&db, "a", payload, &proof, "snapshot").unwrap();
         let account = admission_account(&db, "a").unwrap();
         let shard = shard_account(&db, &account).unwrap();
         let old_catalog = crate::credentials::vault_get_strict(CATALOG_SERVICE, &shard)
@@ -621,7 +622,7 @@ mod tests {
         // after advancing the witness but before publication.
         crate::credentials::vault_set(CATALOG_SERVICE, &shard, &old_catalog).unwrap();
         assert!(check_admission(&db, "a", payload, &proof, true).is_err());
-        assert!(enroll(&db, "a", payload, &proof, None).is_err());
+        assert!(enroll(&db, "a", payload, &proof, "snapshot").is_err());
         crate::credentials::vault_set(CATALOG_SERVICE, &shard, &current_catalog).unwrap();
         crate::credentials::vault_set(WITNESS_SERVICE, &shard, &old_witness).unwrap();
         assert!(load_catalog(&shard).is_err());

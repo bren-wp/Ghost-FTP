@@ -730,7 +730,7 @@ impl PersistedRetryInfo {
                 priority: TransferPriority::Normal,
             };
             let initial = serde_json::to_string(&initial)?;
-            recovery_authorization::enroll(&db, &id, &payload, &proof, Some(&initial))?;
+            recovery_authorization::enroll(&db, &id, &payload, &proof, &initial)?;
             Ok::<_, anyhow::Error>(self)
         })
         .await
