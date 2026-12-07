@@ -202,8 +202,10 @@ mod tests {
 
     #[test]
     fn independent_admission_rejects_replay_missing_receipt_and_other_db() {
-        let root =
-            std::env::temp_dir().join(format!("ghostftp-transfer-admission-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-transfer-admission-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(root.join("other")).unwrap();
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let db = crate::db::Db::open(&root.join("ghostftp.db")).unwrap();
@@ -225,9 +227,11 @@ mod tests {
         let account = admission_account(&reopened, "a").unwrap();
         crate::credentials::vault_delete_strict(ADMISSION_SERVICE, &account).unwrap();
         assert!(check_admission(&reopened, "a", payload, &proof, true).is_err());
-        assert!(crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)
-            .unwrap()
-            .is_none());
+        assert!(
+            crate::credentials::vault_get_strict(ADMISSION_SERVICE, &account)
+                .unwrap()
+                .is_none()
+        );
         drop(reopened);
         drop(other);
         crate::credentials::clear_recovery_test_vault();
