@@ -1916,7 +1916,44 @@ impl TransferManager {
     /// policy-resolved) source/destination. Same id — the panel row resets
     /// in place.
     pub async fn retry(self: &Arc<Self>, id: &str, app: &AppHandle) -> Result<()> {
-        self.retry_inner(id, app, None).await
+        self.retry_inner(id, app, None, None).await
+    }
+
+    // A scheduled retry must never reconnect using a mutable saved profile.
+    pub(crate) async fn validate_scheduled_retry(
+        &self,
+        id: &str,
+        sessions: &crate::session::SessionManager,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            !self.recovered_retry.lock().await.contains(id),
+            "Recovered transfer requires explicit manual review"
+        );
+        let info = self
+            .retry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Original transfer session is unavailable")?;
+        let original = match &info {
+            RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+        };
+        sessions
+            .live_session_id(original)
+            .await
+            .context("Original connection is not active")
+    }
+
+    pub(crate) async fn scheduled_retry(
+        self: &Arc<Self>,
+        id: &str,
+        app: &AppHandle,
+        sessions: &crate::session::SessionManager,
+        session_id: &str,
+    ) -> Result<()> {
+        self.retry_inner(id, app, None, Some((sessions, session_id)))
+            .await
     }
 
     // Automatsko ponavljanje ne smije koristiti izmijenjeni profil ili
@@ -1962,7 +1999,7 @@ impl TransferManager {
         sessions: &crate::session::SessionManager,
         session_id: &str,
     ) -> Result<()> {
-        self.retry_inner(id, app, Some((sessions, session_id)))
+        self.retry_inner(id, app, Some((sessions, session_id)), None)
             .await
     }
 
@@ -1971,6 +2008,7 @@ impl TransferManager {
         id: &str,
         app: &AppHandle,
         repeat: Option<(&crate::session::SessionManager, &str)>,
+        scheduled_retry: Option<(&crate::session::SessionManager, &str)>,
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
         let _retry = self.retry_serial.lock().await;
@@ -1986,6 +2024,23 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
+        if let Some((sessions, session_id)) = scheduled_retry {
+            anyhow::ensure!(
+                !self.recovered_retry.lock().await.contains(id),
+                "Recovered transfer requires explicit manual review"
+            );
+            let original = match &info {
+                RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+            };
+            anyhow::ensure!(
+                sessions.live_session_id(original).await.as_deref() == Some(session_id),
+                "Original connection changed; create a new schedule"
+            );
+            anyhow::ensure!(
+                !self.tasks.lock().await.contains_key(id),
+                "Previous transfer worker is still finishing"
+            );
+        }
         let repeat_size = if let Some((sessions, session_id)) = repeat {
             anyhow::ensure!(
                 self.validate_scheduled_repeat(id, sessions).await? == session_id,

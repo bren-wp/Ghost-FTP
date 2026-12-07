@@ -82,3 +82,7 @@ The existing native single-record format is read losslessly, then atomically upg
 - Full acceptance remains open: OS service, cross-restart successful recurrence, complete native UI action coverage, all supported protocol failure paths, credential-vault recovery and installed update safety.
 
 - Interrupted admission recovery candidate: persisted claims are paused atomically before first dispatch in a new desktop process; original target and occurrence marker survive, unrelated jobs are unchanged. Existing claimed jobs reject edits while unresolved, and recovery is idempotent. Native reopen and frontend guard regressions added (NOT RUN). This is not authenticated cross-restart transfer resumption or an OS background service.
+
+## v1.0.0 — scheduled retry session binding
+
+Static finding: the automatic retry path previously called the manual reconnect command, which can resolve a mutable saved profile by ID alone. The candidate binds scheduled retries to the original live connection and rejects recovered or unbound jobs, without automatic reconnect. Both retry and repeat stop on failed admission; the occurrence marker and CAS revision remain durable. Existing unbound retry schedules require manual review and re-arming against a live transfer. Two Rust state regressions and the dispatch source contract were added/updated; exact-head CI and actual protocol scheduling acceptance pending. Authenticated cross-restart execution and native OS service remain open. Manual transfer retry is unchanged and separately requires authenticated recovery hardening.

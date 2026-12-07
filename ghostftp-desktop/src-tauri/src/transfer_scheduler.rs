@@ -309,11 +309,20 @@ pub async fn transfer_schedule_save(
                     .await
                     .map_err(|e| e.to_string())?,
             );
-        } else if !matches!(
-            target.status,
-            TransferStatus::Error | TransferStatus::Canceled
-        ) {
-            return Err("Only failed or canceled transfers can be scheduled for retry".into());
+        } else {
+            if !matches!(
+                target.status,
+                TransferStatus::Error | TransferStatus::Canceled
+            ) {
+                return Err("Only failed or canceled transfers can be scheduled for retry".into());
+            }
+            bound_session = Some(
+                state
+                    .transfers
+                    .validate_scheduled_retry(id, &state.sessions)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
         }
     }
     let record = Record {
@@ -387,16 +396,29 @@ async fn tick_job(app: &AppHandle, mut record: Record) -> Result<()> {
         } else {
             Err("Original connection binding is missing".into())
         }
+    } else if let Some(session_id) = record.bound_session.as_deref() {
+        state
+            .transfers
+            .scheduled_retry(&id, app, &state.sessions, session_id)
+            .await
+            .map_err(|e| e.to_string())
     } else {
-        crate::commands::transfer_retry(id, app.clone(), app.state::<AppState>()).await
+        Err("Original connection binding is missing".into())
     };
-    if result.is_err() && record.config.repeat_completed {
-        record.config.armed = false;
-    }
-    record.revision = next_revision(record.revision)?;
-    record.outcome = if result.is_ok() { "queued" } else { "failed" }.into();
+    finish_admission(&mut record, result.is_ok())?;
     // Noviji korisnički unos ne smije biti prepisan starim dovršetkom.
     let _ = write_record(&state.db, Some(claimed_revision), &record)?;
+    Ok(())
+}
+
+// A failed admission may have partially changed local state. Stop the job
+// rather than automatically trying again at the next calendar occurrence.
+fn finish_admission(record: &mut Record, admitted: bool) -> Result<()> {
+    record.revision = next_revision(record.revision)?;
+    if !admitted {
+        record.config.armed = false;
+    }
+    record.outcome = if admitted { "queued" } else { "failed" }.into();
     Ok(())
 }
 
@@ -479,6 +501,35 @@ mod tests {
             outcome: "saved".into(),
             bound_session: None,
         }
+    }
+
+    #[test]
+    fn failed_admission_disarms_both_retry_modes_and_preserves_marker() {
+        for repeat in [false, true] {
+            let db = Db::open_in_memory().unwrap();
+            let mut record = job("first", "transfer-a");
+            record.config.repeat_completed = repeat;
+            record.config.last_run_at = 123;
+            record.outcome = "claimed".into();
+            assert!(write_record(&db, None, &record).unwrap());
+            finish_admission(&mut record, false).unwrap();
+            assert!(write_record(&db, Some(1), &record).unwrap());
+            let (_, rows) = read_records(&db).unwrap();
+            assert_eq!(rows[0].revision, 2);
+            assert_eq!(rows[0].outcome, "failed");
+            assert_eq!(rows[0].config.last_run_at, 123);
+            assert!(!rows[0].config.armed);
+            assert!(rows[0].config.due(Local::now()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn successful_admission_preserves_recurring_armed_state() {
+        let mut record = job("first", "transfer-a");
+        finish_admission(&mut record, true).unwrap();
+        assert_eq!(record.outcome, "queued");
+        assert!(record.config.armed);
+        assert_eq!(record.revision, 2);
     }
 
     #[test]

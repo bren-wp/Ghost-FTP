@@ -106,7 +106,13 @@ test("native scheduler owns transfer dispatch and durable occurrence admission",
   const native = readFileSync(new URL("../src-tauri/src/transfer_scheduler.rs", import.meta.url), "utf8");
   const frontend = readFileSync(new URL("../src/stores/transferScheduleStore.ts", import.meta.url), "utf8");
   assert.ok(native.includes("background_admission()"));
-  assert.ok(native.indexOf("write_record(&state.db, Some(previous_revision), &record)") < native.indexOf("crate::commands::transfer_retry"));
+  const claim = native.indexOf("write_record(&state.db, Some(previous_revision), &record)");
+  const retry = native.indexOf(".scheduled_retry(&id, app, &state.sessions, session_id)");
+  const repeat = native.indexOf(".scheduled_repeat(&id, app, &state.sessions, session_id)");
+  assert.ok(claim >= 0 && retry > claim && repeat > claim);
+  assert.ok(!native.includes("crate::commands::transfer_retry"));
+  assert.ok(native.includes("validate_scheduled_retry"));
+  assert.ok(native.includes("finish_admission(&mut record, result.is_ok())"));
   assert.ok(native.includes("Some(claimed_revision)"));
   assert.ok(native.includes("duplicate scheduled transfer"));
   assert.ok(native.includes("StoredSchedules::Single"));
