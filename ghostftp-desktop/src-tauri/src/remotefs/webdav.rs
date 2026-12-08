@@ -133,8 +133,7 @@ impl RemoteFs for WebdavFs {
                     .and_then(|value| value.to_str().ok()),
                 &url,
                 &collection,
-            )
-        {
+            ) {
             self.session
                 .request(Method::DELETE, collection)
                 .send()
@@ -200,7 +199,10 @@ fn is_collection_redirect(
             status,
             reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
         )
-        && location.and_then(|value| original.join(value).ok()).as_ref() == Some(collection)
+        && location
+            .and_then(|value| original.join(value).ok())
+            .as_ref()
+            == Some(collection)
 }
 
 /// Which prop's text we're currently accumulating inside a `<response>`.
