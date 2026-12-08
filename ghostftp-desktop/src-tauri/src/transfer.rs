@@ -970,6 +970,7 @@ pub struct TransferManager {
     /// Journal evidence from an earlier process is not live authorization.
     restart_terminal: HashSet<String>,
     terminal_journal_unavailable: bool,
+    ledger_load_unavailable: bool,
     /// Serialize Retry and Cancel for the same transfer without blocking
     /// unrelated transfers on slow network preparation or vault I/O.
     retry_serial: RetryGates,
@@ -1069,6 +1070,7 @@ fn safe_transfer_failure(error: &anyhow::Error) -> &'static str {
 
 // Preserve the intentionally actionable own-process recovery status verbatim.
 // Unlike a remote error, this is a fixed internal literal with no secrets.
+const LEDGER_UNAVAILABLE_MESSAGE: &str = "Transfer history could not be verified. Preserve the existing data and restart Ghost FTP after repairing storage.";
 const RESTART_TERMINAL_MESSAGE: &str = "A previous transfer has unresolved final status evidence. Verify the destination before starting a new transfer.";
 const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final status could not be saved. Keep Ghost FTP open until the status is saved; do not retry yet.";
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
@@ -1251,6 +1253,7 @@ impl TransferManager {
         let mut recovered_retry = HashSet::new();
         let mut restart_terminal = HashSet::new();
         let mut terminal_journal_unavailable = false;
+        let mut ledger_load_unavailable = false;
         let profile_bandwidth = Arc::new(ProfileBandwidth::from_db(db.as_deref()));
 
         if let Some(store) = db.as_ref() {
@@ -1271,6 +1274,15 @@ impl TransferManager {
                 _ => {}
             }
             if let Ok(rows) = store.transfer_ledger_list() {
+                // Inspect every row before pruning or normalizing any of them.
+                // An unsupported schema may contain active or recovery state.
+                ledger_load_unavailable = rows.iter().any(|(id, payload, _)| {
+                    !serde_json::from_str::<PersistedTransferEnvelope>(payload).is_ok_and(
+                        |envelope| {
+                            envelope.schema == TRANSFER_LEDGER_SCHEMA && envelope.transfer.id == *id
+                        },
+                    )
+                });
                 let mut terminal_kept = 0usize;
                 for (row_id, payload, _) in rows {
                     let Ok(mut envelope) =
@@ -1286,9 +1298,19 @@ impl TransferManager {
 
                     // Preserve both records without trusting a previous
                     // process's mutable journal as completion authorization.
-                    if terminal_journal_unavailable || restart_terminal.contains(&row_id) {
+                    if terminal_journal_unavailable
+                        || ledger_load_unavailable
+                        || restart_terminal.contains(&row_id)
+                    {
                         envelope.transfer.status = TransferStatus::Error;
-                        envelope.transfer.error = Some(RESTART_TERMINAL_MESSAGE.into());
+                        envelope.transfer.error = Some(
+                            if ledger_load_unavailable {
+                                LEDGER_UNAVAILABLE_MESSAGE
+                            } else {
+                                RESTART_TERMINAL_MESSAGE
+                            }
+                            .into(),
+                        );
                         envelope.transfer.retry_attempt = None;
                         if envelope.priority != TransferPriority::Normal {
                             queue_priorities.insert(row_id.clone(), envelope.priority);
@@ -1327,8 +1349,10 @@ impl TransferManager {
                         if terminal_kept >= TRANSFER_LEDGER_KEEP
                             && envelope.retry.authorization().is_none()
                         {
-                            let _ = store.transfer_ledger_delete(&row_id);
-                            continue;
+                            if store.transfer_ledger_delete(&row_id).is_ok() {
+                                continue;
+                            }
+                            ledger_load_unavailable = true;
                         }
                         terminal_kept += 1;
                     }
@@ -1345,8 +1369,11 @@ impl TransferManager {
                         envelope.transfer.error = Some(INTERRUPTED_TRANSFER_MESSAGE.to_string());
                     }
                     if was_active || old_diagnostic_rewritten {
-                        if let Ok(normalized) = serde_json::to_string(&envelope) {
-                            let _ = store.transfer_ledger_upsert(&row_id, &normalized);
+                        let saved = serde_json::to_string(&envelope).is_ok_and(|normalized| {
+                            store.transfer_ledger_upsert(&row_id, &normalized).is_ok()
+                        });
+                        if !saved {
+                            ledger_load_unavailable = true;
                         }
                     }
 
@@ -1359,7 +1386,12 @@ impl TransferManager {
                     persisted_retry.insert(row_id.clone(), envelope.retry);
                     transfers.insert(row_id, envelope.transfer);
                 }
+            } else {
+                ledger_load_unavailable = true;
             }
+        }
+        if ledger_load_unavailable {
+            tracing::warn!("Transfer ledger could not be verified; new admission remains blocked");
         }
 
         Self {
@@ -1385,6 +1417,7 @@ impl TransferManager {
             pending_terminal: Mutex::new(HashMap::new()),
             restart_terminal,
             terminal_journal_unavailable,
+            ledger_load_unavailable,
             retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
             failed_progress_at: Mutex::new(HashMap::new()),
@@ -1396,7 +1429,14 @@ impl TransferManager {
         }
     }
 
+    fn ensure_ledger_available(&self) -> Result<()> {
+        anyhow::ensure!(!self.ledger_load_unavailable, LEDGER_UNAVAILABLE_MESSAGE);
+        anyhow::ensure!(!self.terminal_journal_unavailable, RESTART_TERMINAL_MESSAGE);
+        Ok(())
+    }
+
     fn transfer_admission(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.ensure_ledger_available()?;
         self.update_gate.try_read().map_err(|_| {
             anyhow::anyhow!("Finish restarting Ghost FTP before starting another transfer")
         })
@@ -1408,6 +1448,7 @@ impl TransferManager {
 
     /// Shared native maintenance permit for independently managed operations.
     pub(crate) fn background_admission(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.ensure_ledger_available()?;
         Arc::clone(&self.update_gate)
             .try_read_owned()
             .map_err(|_| anyhow::anyhow!("Restart Ghost FTP before starting another operation"))
@@ -1418,6 +1459,7 @@ impl TransferManager {
     pub(crate) async fn begin_update_maintenance(
         &self,
     ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.ensure_ledger_available()?;
         let guard = Arc::clone(&self.update_gate)
             .try_write_owned()
             .map_err(|_| anyhow::anyhow!("Transfer preparation or update already in progress"))?;
@@ -1621,6 +1663,7 @@ impl TransferManager {
     }
 
     async fn ensure_terminal_saved(&self, id: &str) -> Result<()> {
+        self.ensure_ledger_available()?;
         anyhow::ensure!(
             !self.pending_terminal.lock().await.contains_key(id),
             PENDING_TERMINAL_MESSAGE
@@ -1743,6 +1786,7 @@ impl TransferManager {
         transfer: &Transfer,
         descriptor: PersistedRetryInfo,
     ) -> Result<()> {
+        self.ensure_ledger_available()?;
         let _ledger = self.ledger_serial.lock().await;
         let mut descriptors = self.persisted_retry.lock().await;
         let mut transfers = self.transfers.lock().await;
@@ -1884,7 +1928,7 @@ impl TransferManager {
     /// Bound terminal history where cleanup is safe. Keep active rows and
     /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
-        if self.terminal_journal_unavailable {
+        if self.ensure_ledger_available().is_err() {
             return;
         }
         let mut pending: HashSet<_> = self.pending_terminal.lock().await.keys().cloned().collect();

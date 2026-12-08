@@ -2845,12 +2845,49 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
     db.transfer_ledger_upsert("future", &future).unwrap();
     let manager = TransferManager::with_db(db.clone());
     assert!(manager.list().await.is_empty());
+    assert!(manager.transfer_admission().is_err());
+    assert!(manager.background_admission().is_err());
+    assert!(manager.begin_update_maintenance().await.is_err());
+    assert!(manager.ensure_terminal_saved("future").await.is_err());
     let rows = db.transfer_ledger_list().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows
         .iter()
         .any(|row| row.0 == "broken" && row.1 == "{invalid"));
     assert!(rows.iter().any(|row| row.0 == "future" && row.1 == future));
+}
+
+#[tokio::test]
+async fn failed_startup_normalization_blocks_new_work_and_preserves_ledger() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let id = "interrupted";
+    let envelope = PersistedTransferEnvelope {
+        schema: TRANSFER_LEDGER_SCHEMA,
+        transfer: terminal_race_test_row(id, TransferStatus::Transferring),
+        retry: PersistedRetryInfo::Upload {
+            profile_id: "site".into(),
+            destination_binding: None,
+            authorization: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        },
+        priority: TransferPriority::Normal,
+    };
+    db.transfer_ledger_upsert(id, &serde_json::to_string(&envelope).unwrap())
+        .unwrap();
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    let manager = TransferManager::with_db(db.clone());
+    assert!(manager.transfer_admission().is_err());
+    assert!(manager.background_admission().is_err());
+    assert!(manager.begin_update_maintenance().await.is_err());
+    assert!(manager.reset_for_retry(id).await.is_err());
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    let reopened = TransferManager::with_db(db.clone());
+    assert!(reopened.transfer_admission().is_ok());
+    assert_eq!(reopened.get(id).await.unwrap().status, TransferStatus::Error);
 }
 
 #[tokio::test]
