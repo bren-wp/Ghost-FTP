@@ -964,6 +964,9 @@ pub struct TransferManager {
     /// this gate an older progress snapshot can be persisted after a terminal
     /// Done/Canceled record, making crash recovery falsely show active work.
     ledger_serial: Mutex<()>,
+    /// Actual terminal results awaiting durable persistence. Never replay
+    /// network work to repair a failed local ledger write.
+    pending_terminal: Mutex<HashMap<String, Transfer>>,
     /// Serialize Retry and Cancel for the same transfer without blocking
     /// unrelated transfers on slow network preparation or vault I/O.
     retry_serial: RetryGates,
@@ -1061,6 +1064,7 @@ fn safe_transfer_failure(error: &anyhow::Error) -> &'static str {
 
 // Preserve the intentionally actionable own-process recovery status verbatim.
 // Unlike a remote error, this is a fixed internal literal with no secrets.
+const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final status could not be saved. Keep Ghost FTP open until the status is saved; do not retry yet.";
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
 
 mod integrity;
@@ -1350,6 +1354,7 @@ impl TransferManager {
             recovered_retry: Mutex::new(recovered_retry),
             db,
             ledger_serial: Mutex::new(()),
+            pending_terminal: Mutex::new(HashMap::new()),
             retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
             queue_gen: watch::channel(0).0,
@@ -1388,6 +1393,10 @@ impl TransferManager {
         anyhow::ensure!(
             !self.canceled_worker.load(Ordering::Acquire),
             "Restart Ghost FTP before updating after a canceled worker"
+        );
+        anyhow::ensure!(
+            self.pending_terminal.lock().await.is_empty(),
+            PENDING_TERMINAL_MESSAGE
         );
         let rows_idle = self
             .transfers
@@ -1458,6 +1467,7 @@ impl TransferManager {
 
     async fn reset_for_new_run(&self, id: &str, repeat_size: Option<u64>) -> Result<()> {
         let _ledger = self.ledger_serial.lock().await;
+        self.ensure_terminal_saved(id).await?;
         let retry = if self.db.is_some() {
             Some(
                 self.persisted_retry
@@ -1526,23 +1536,18 @@ impl TransferManager {
     async fn mark_canceled(&self, id: &str) -> Option<Transfer> {
         let _ledger = self.ledger_serial.lock().await;
         let token = self.cancels.lock().await.get(id).cloned();
-        let snapshot = {
-            let mut transfers = self.transfers.lock().await;
-            let transfer = transfers.get_mut(id)?;
-            if !matches!(
-                transfer.status,
-                TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
-            ) {
-                return None;
-            }
-            if let Some(flag) = token {
-                flag.store(true, Ordering::Release);
-            }
-            transfer.status = TransferStatus::Canceled;
-            transfer.clone()
-        };
-        self.persist_snapshot(snapshot.clone(), true).await;
-        Some(snapshot)
+        let mut snapshot = self.get(id).await?;
+        if !matches!(
+            snapshot.status,
+            TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
+        ) {
+            return None;
+        }
+        if let Some(flag) = token {
+            flag.store(true, Ordering::Release);
+        }
+        snapshot.status = TransferStatus::Canceled;
+        Some(self.publish_terminal_or_defer(snapshot).await)
     }
 
     /// A successful backend return can still contain an incomplete stream.
@@ -1550,32 +1555,130 @@ impl TransferManager {
     /// so a concurrent Cancel cannot be overwritten by a late completion.
     async fn finish_transfer(&self, id: &str, result: Result<()>) -> Option<Transfer> {
         let _ledger = self.ledger_serial.lock().await;
-        let snapshot = {
-            let mut transfers = self.transfers.lock().await;
-            let transfer = transfers.get_mut(id)?;
-            if is_terminal_transfer_status(transfer.status) {
-                return None;
-            }
-            let completion = match result {
-                Ok(()) => completed_transfer_size(transfer.size, transfer.transferred).map(|_| ()),
-                Err(error) => Err(error),
-            };
-            match completion {
-                Ok(()) => {
-                    transfer.status = TransferStatus::Done;
-                    if transfer.size == 0 {
-                        transfer.size = transfer.transferred;
-                    }
-                }
-                Err(error) => {
-                    transfer.status = TransferStatus::Error;
-                    transfer.error = Some(safe_transfer_failure(&error).to_string());
-                }
-            }
-            transfer.clone()
+        let mut snapshot = self.get(id).await?;
+        if is_terminal_transfer_status(snapshot.status) {
+            return None;
+        }
+        let completion = match result {
+            Ok(()) => completed_transfer_size(snapshot.size, snapshot.transferred).map(|_| ()),
+            Err(error) => Err(error),
         };
-        self.persist_snapshot(snapshot.clone(), true).await;
+        match completion {
+            Ok(()) => {
+                snapshot.status = TransferStatus::Done;
+                if snapshot.size == 0 {
+                    snapshot.size = snapshot.transferred;
+                }
+            }
+            Err(error) => {
+                snapshot.status = TransferStatus::Error;
+                snapshot.error = Some(safe_transfer_failure(&error).to_string());
+            }
+        }
+        Some(self.publish_terminal_or_defer(snapshot).await)
+    }
+
+    async fn ensure_terminal_saved(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.pending_terminal.lock().await.contains_key(id),
+            PENDING_TERMINAL_MESSAGE
+        );
+        Ok(())
+    }
+
+    // The caller holds ledger_serial. Completion authorization must be
+    // retired before a durable Done row; retirement is idempotent.
+    async fn persist_terminal_snapshot(&self, transfer: &Transfer) -> Result<()> {
+        let Some(db) = &self.db else {
+            return Ok(());
+        };
+        let retry = self
+            .persisted_retry
+            .lock()
+            .await
+            .get(&transfer.id)
+            .cloned()
+            .context("Transfer recovery descriptor is unavailable")?;
+        if transfer.status == TransferStatus::Done {
+            retry
+                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+                .await?;
+        }
+        let priority = self
+            .priority_overrides()
+            .get(&transfer.id)
+            .copied()
+            .unwrap_or_default();
+        let envelope = PersistedTransferEnvelope {
+            schema: TRANSFER_LEDGER_SCHEMA,
+            transfer: transfer.clone(),
+            retry,
+            priority,
+        };
+        let payload = serde_json::to_string(&envelope)?;
+        db.transfer_ledger_upsert(&transfer.id, &payload)
+            .context("Could not save final transfer status")?;
+        Ok(())
+    }
+
+    // Stop the live worker even when its terminal write fails. The actual
+    // result stays in memory; expose an actionable error instead of Done.
+    // Retry, pruning and update maintenance must not discard this evidence.
+    async fn publish_terminal_or_defer(&self, snapshot: Transfer) -> Transfer {
+        let mut visible = snapshot.clone();
+        let saved = self.persist_terminal_snapshot(&snapshot).await.is_ok();
+        if !saved {
+            tracing::warn!("Final transfer status could not be saved");
+            self.pending_terminal
+                .lock()
+                .await
+                .insert(snapshot.id.clone(), snapshot);
+            if visible.status == TransferStatus::Done {
+                visible.status = TransferStatus::Error;
+            }
+            visible.error = Some(PENDING_TERMINAL_MESSAGE.into());
+        }
+        self.transfers
+            .lock()
+            .await
+            .insert(visible.id.clone(), visible.clone());
+        if saved {
+            self.prune_terminal_history().await;
+        }
+        visible
+    }
+
+    // Only retry the local write, not the transfer itself. Emit the repaired
+    // row while holding the ledger lock so a later retry cannot overtake it.
+    async fn reconcile_terminal(&self, id: &str, app: Option<&AppHandle>) -> Option<Transfer> {
+        let _ledger = self.ledger_serial.lock().await;
+        let snapshot = self.pending_terminal.lock().await.get(id).cloned()?;
+        self.persist_terminal_snapshot(&snapshot).await.ok()?;
+        self.transfers
+            .lock()
+            .await
+            .insert(id.to_owned(), snapshot.clone());
+        self.pending_terminal.lock().await.remove(id);
+        if let Some(app) = app {
+            let _ = app.emit("transfer://updated", &snapshot);
+        }
+        self.prune_terminal_history().await;
         Some(snapshot)
+    }
+
+    pub(crate) async fn reconcile_terminal_loop(&self, app: AppHandle) {
+        let mut timer = tokio::time::interval(Duration::from_secs(10));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let ids: Vec<_> = self.pending_terminal.lock().await.keys().cloned().collect();
+            for id in ids {
+                let Ok(_admission) = self.background_admission() else {
+                    break;
+                };
+                self.reconcile_terminal(&id, Some(&app)).await;
+            }
+        }
     }
 
     /// Publish an initial row only after the durable ledger accepts it.
@@ -1711,18 +1814,13 @@ impl TransferManager {
     /// Bound terminal history where cleanup is safe. Keep active rows and
     /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
+        let pending: HashSet<_> = self.pending_terminal.lock().await.keys().cloned().collect();
         let candidates = {
             let transfers = self.transfers.lock().await;
             let mut terminal: Vec<(String, i64)> = transfers
                 .values()
                 .filter(|transfer| {
-                    matches!(
-                        transfer.status,
-                        TransferStatus::Done
-                            | TransferStatus::Skipped
-                            | TransferStatus::Error
-                            | TransferStatus::Canceled
-                    )
+                    !pending.contains(&transfer.id) && is_terminal_transfer_status(transfer.status)
                 })
                 .map(|transfer| (transfer.id.clone(), transfer.started_at))
                 .collect();
@@ -2212,6 +2310,7 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        self.ensure_terminal_saved(id).await?;
         anyhow::ensure!(
             !self.recovered_retry.lock().await.contains(id),
             "Recovered transfer requires explicit manual review"
@@ -2250,6 +2349,7 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        self.ensure_terminal_saved(id).await?;
         anyhow::ensure!(
             !self.recovered_retry.lock().await.contains(id),
             "Recovered transfer requires explicit manual review"
@@ -2303,6 +2403,7 @@ impl TransferManager {
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
         let _retry = self.retry_serial.lock(id).await;
+        self.ensure_terminal_saved(id).await?;
         match self.get(id).await.map(|t| t.status) {
             Some(TransferStatus::Error) | Some(TransferStatus::Canceled) => {}
             Some(TransferStatus::Done) if repeat.is_some() => {}
@@ -2597,7 +2698,7 @@ impl TransferManager {
         let _retry = self.retry_serial.lock(id).await;
         let Some(canceled) = self.mark_canceled(id).await else {
             // An already-completed transfer cannot retroactively be canceled.
-            return Ok(());
+            return self.ensure_terminal_saved(id).await;
         };
         {
             let mut waiting = self.waiting.lock().await;
@@ -2614,7 +2715,7 @@ impl TransferManager {
         }
         let _ = app.emit("transfer://updated", &canceled);
         self.bump_queue(app).await;
-        Ok(())
+        self.ensure_terminal_saved(id).await
     }
 
     pub async fn start_download(

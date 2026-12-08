@@ -1032,6 +1032,75 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
 }
 
 #[tokio::test]
+async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_replay() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    for (id, expected) in [
+        ("pending-done", TransferStatus::Done),
+        ("pending-error", TransferStatus::Error),
+        ("pending-cancel", TransferStatus::Canceled),
+    ] {
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        };
+        let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+        row.transferred = row.size;
+        mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+        let before = db.transfer_ledger_list().unwrap();
+        let token = Arc::new(AtomicBool::new(false));
+        mgr.cancels
+            .lock()
+            .await
+            .insert(id.into(), Arc::clone(&token));
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        let visible = match expected {
+            TransferStatus::Done => mgr.finish_transfer(id, Ok(())).await.unwrap(),
+            TransferStatus::Error => mgr
+                .finish_transfer(id, Err(anyhow::anyhow!("network timeout")))
+                .await
+                .unwrap(),
+            TransferStatus::Canceled => {
+                let canceled = mgr.mark_canceled(id).await.unwrap();
+                assert!(token.load(Ordering::Acquire));
+                canceled
+            }
+            _ => unreachable!(),
+        };
+        assert_ne!(visible.status, TransferStatus::Done);
+        assert_eq!(visible.error.as_deref(), Some(PENDING_TERMINAL_MESSAGE));
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(mgr.ensure_terminal_saved(id).await.is_err());
+        assert!(mgr.reset_for_new_run(id, Some(2048)).await.is_err());
+        assert!(mgr.begin_update_maintenance().await.is_err());
+        assert!(mgr.finish_transfer(id, Ok(())).await.is_none());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        db.set_test_transfer_ledger_write_failure(false).unwrap();
+        let repaired = mgr.reconcile_terminal(id, None).await.unwrap();
+        assert_eq!(repaired.status, expected);
+        assert_eq!(repaired.transferred, row.transferred);
+        assert!(mgr.ensure_terminal_saved(id).await.is_ok());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        let durable = db
+            .transfer_ledger_list()
+            .unwrap()
+            .into_iter()
+            .find(|(row_id, _, _)| row_id == id)
+            .unwrap();
+        let envelope: PersistedTransferEnvelope = serde_json::from_str(&durable.1).unwrap();
+        assert_eq!(envelope.transfer.status, expected);
+        assert_eq!(envelope.transfer.error, repaired.error);
+        assert!(mgr.queue_state().await.waiting.is_empty());
+    }
+    assert!(mgr.pending_terminal.lock().await.is_empty());
+    assert!(mgr.begin_update_maintenance().await.is_ok());
+}
+
+#[tokio::test]
 async fn failed_retry_ledger_write_preserves_terminal_state_and_previous_payload() {
     let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
     let mgr = TransferManager::with_db(db.clone());

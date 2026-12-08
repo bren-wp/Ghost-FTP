@@ -414,6 +414,12 @@ original user data and staged restore were preserved for repair"
             let scheduler_handle = app.handle().clone();
             tauri::async_runtime::spawn(transfer_scheduler::run(scheduler_handle));
 
+            let transfers = app.state::<AppState>().transfers.clone();
+            let reconciliation_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                transfers.reconcile_terminal_loop(reconciliation_handle).await;
+            });
+
             // Bring the Agent Bridge back up if the user left its master switch
             // on, so the integrated agent bridge resumes after application restart.
             // Spawned off the async runtime so the sync setup() returns at once.
