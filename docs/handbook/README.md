@@ -1,18 +1,15 @@
 # Ghost FTP desktop handbook
 
-**Current development:** v0.99.36 Preview. **Published predecessor:** v0.99.35. Supported platforms are Windows, Linux and macOS desktop.
+**Supported platforms:** Windows 10/11 x64 and Linux x86_64. See the [current release catalog](../releases/README.md) for the latest public edition and development candidate.
 
 ## Guides
 
-- [Windows app](WINDOWS.md): native file manager, protocols, transfer queue, credentials and installer checks
-- [Linux app](LINUX.md): packages, WebKitGTK, keyring, transfer security and desktop sessions
-- [macOS app](MACOS.md): SwiftUI, Keychain, FTP and limited cloud operations
-- [Desktop feature matrix](FEATURE_MATRIX.md): implemented, restricted, unsupported and unverified operations
-- [Security and privacy](SECURITY_PRIVACY.md): trust boundaries, credentials, transfer integrity, threat models and release governance
-- [Delivery roadmap](DELIVERY_ROADMAP.md): outstanding acceptance work
-- [QA index](../qa/README.md): real transfer protocol and native UI tests
-- [Version and release policy](../releases/VERSIONING.md): immutable tags and Preview requirements
+- [Windows app](WINDOWS.md): native file manager, protocols, transfer queue, credentials and installation
+- [Linux app](LINUX.md): packages, WebKitGTK, keyring and transfer security
+- [Desktop feature matrix](FEATURE_MATRIX.md): source capabilities and independent acceptance
+- [Security and privacy](SECURITY_PRIVACY.md)
+- [Capability and acceptance roadmap](../product/CAPABILITY_ROADMAP.md)
+- [QA index](../qa/README.md)
+- [Versioning](../releases/VERSIONING.md) and [Stable distribution policy](../release/STABLE_RELEASE_POLICY.md)
 
-## Evidence standard
-
-A source implementation does not prove that an external server supports its behavior. All release claims require exact-head CI, native package verification, real credentials only in authorized private fixtures, genuine installed captures for Windows/Linux and fully documented outstanding gaps. macOS FTPS/SFTP remain unsupported until independently implemented and verified. Historic release documents may describe previous products but do not define the current platform lineup.
+Source implementation is not proof of installed-device or external-provider acceptance. Verified unsigned manual packages are Stable; never install unsigned automatic updates.

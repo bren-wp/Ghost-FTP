@@ -1,6 +1,6 @@
 # Install Ghost FTP
 
-Download from the [official Ghost FTP Releases index](https://github.com/bren-wp/Ghost-FTP/releases), choose an actually published version and download its matching `GhostFTP-v<VERSION>-SHA256SUMS.txt` manifest. **Current source: 0.99.57 Preview; previous published: v0.99.56.** A source version is not automatically available as a release.
+Download from the [official Ghost FTP Releases index](https://github.com/bren-wp/Ghost-FTP/releases), choose an actually published version and download its matching `GhostFTP-v<VERSION>-SHA256SUMS.txt` manifest. See the [current release catalog](../releases/README.md) for the published edition and development candidate. A source version is not automatically available as a release. Verified unsigned manual installers are distributed as Stable; verify their SHA-256 checksums.
 
 ## Windows 10/11 — x64
 

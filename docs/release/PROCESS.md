@@ -4,16 +4,14 @@
 
 The single source of truth is `version.json`. A new version requires synchronized desktop metadata, a matching `docs/releases/<version>.md` file and exact-source CI evidence. If the source version has merged but is **not** yet published, the release-repair path may reuse that unpublished version only under the repository's immutable-lineage checks.
 
-## Automatic Preview releases without changing repository settings
+## Automatic Stable releases with verified source provenance
 
-The last published `v0.99.73` workflow allowed a successful main build to release without checking GitHub's server-side main protection. An additional protection-only gate was later introduced and unintentionally blocked publication even when all exact-head CI checks passed, although repository settings had not changed.
-
-To restore the previous user workflow **without accepting unreviewed direct pushes**, the release trigger now permits one of two source-provenance conditions:
+The release trigger permits one of two source-provenance conditions:
 
 - GitHub confirms `main.protected=true`, **or**
 - GitHub's commit-to-pull-request API returns **exactly one merged pull request** into `bren-wp/Ghost-FTP/main` with a `merge_commit_sha` exactly equal to the triggering current-main build SHA.
 
-The unprotected branch alternative rejects direct pushes, stale builds, unmerged or cross-repository PR associations, and ambiguous commit provenance. Both alternatives still require same-commit successful Windows/Linux builds, source-quality and dependency tests, live FTP/FTPS/SFTP security tests, Windows hardening, immutable Preview metadata checks, signed-updater coherence where configured, and independently verified artifact SHA-256 checksums. No earlier failed workflow run or nonexistent release may be counted as published.
+The unprotected branch alternative rejects direct pushes, stale builds, unmerged or cross-repository PR associations, and ambiguous commit provenance. Both alternatives still require same-commit successful Windows/Linux builds, source-quality and dependency tests, live FTP/FTPS/SFTP security tests, Windows hardening, immutable release metadata checks, signed-updater coherence where configured, and independently verified artifact SHA-256 checksums. No earlier failed workflow run or nonexistent release may be counted as published.
 
 Applying strict repository protection remains **recommended**, tracked separately by [issue #320](https://github.com/bren-wp/Ghost-FTP/issues/320), but is no longer required for the verified merged-PR release path.
 
@@ -34,16 +32,16 @@ The owner is encouraged to configure GitHub branch protection under [issue #320]
 
 Windows x64: Portable EXE, Setup EXE, MSI, ZIP bundle and native QA ZIP. Linux x86-64: native ELF, AppImage, DEB, RPM and tar.gz. Include full source ZIP, desktop-source ZIP, updates ZIP, documentation ZIP and SHA-256 manifest. The exact required inventory is defined by `.github/scripts/release-artifacts.json`.
 
-Optional signed updater files are all-or-nothing: Windows installer signature, Linux AppImage signature, authenticated latest.json and Update-Service ZIP. If signing is unavailable, publish labeled unsigned **Preview** installable files with checksums, not a fictional signed automatic update.
+Optional signed updater files are all-or-nothing: Windows installer signature, Linux AppImage signature, authenticated latest.json and Update-Service ZIP. If signing is unavailable, publish the verified unsigned manual installable packages as **Stable** (GitHub prerelease=false), with checksums. Omit the unavailable signed updater bundle; never install unsigned automatic updates.
 
-Use the official [Releases index](https://github.com/bren-wp/Ghost-FTP/releases), not `/releases/latest` for Preview discovery. **Never delete or move published tags or change release asset bytes.** Historical editions retain their original platform assets and historical source notes as immutable evidence; subsequent editions are Windows/Linux only.
+Use the official [Releases index](https://github.com/bren-wp/Ghost-FTP/releases) and verify the highest published numeric version. **Never delete or move published tags or change release asset bytes.** Historical editions retain their original platform assets and historical source notes as immutable evidence; subsequent editions are Windows/Linux only.
 
 ## Security and acceptance
 
-Windows Authenticode, Linux package signing/compatibility, data-preserving upgrade/rollback, cloud-provider consent/refresh, stress/crash recovery and accessibility are independent stable-production gates. The old exact visual-reference comparison requirement is retired. A passing static scan is not a penetration test. Production signing and independently verified real-device visual acceptance are required before the stable channel can be enabled.
+Windows Authenticode and Linux package signing are independent publisher-identity evidence, not prerequisites for Stable manual distribution. Data-preserving upgrade/rollback, cloud-provider consent/refresh, stress/crash recovery, accessibility and installed-device evidence must be reported honestly. A passing static scan is not a penetration test. Required exact-source CI and package integrity gates remain mandatory.
 
 Every successfully verified merged change must have a new edition, but an unverified release must remain unpublished rather than bypass security and integrity gates. GitHub Actions failures must be diagnosed from actual failed steps before merging.
 
-## Future Stable channel
+## Stable distribution channel
 
-The next production-stable transition targets v1.0.0 only after [Stable release policy](STABLE_RELEASE_POLICY.md) is satisfied. A green Preview CI run alone does not authorize relabeling to Stable. Historical published Preview releases/tags remain immutable. New Stable builds must be produced and checked from their exact source revision.
+Verified new releases are Stable regardless of package signing. The [Stable release policy](STABLE_RELEASE_POLICY.md) controls signing-independent distribution. Missing historical editions remain unverified and must not be recreated; present historical assets retain their immutable checks. Current and predecessor release verification remains mandatory.
