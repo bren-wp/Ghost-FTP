@@ -165,15 +165,12 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
 
   reorderProfiles: async (ids, groupChange) => {
     try {
-      if (groupChange) {
-        const p = get().profiles.find((x) => x.id === groupChange.id);
-        if (!p) throw new Error("The selected site is no longer available.");
-        await ipc.saveProfile({ ...p, group: groupChange.group });
-      }
-      await ipc.reorderProfiles(ids);
+      await ipc.reorderProfiles(ids, groupChange
+        ? { id: groupChange.id, group: groupChange.group ?? null }
+        : undefined);
     } catch (error) {
-      // Re-homing and reordering are separate native commits. Never claim
-      // rollback, and reload even when the second operation failed.
+      // Re-home and reorder are one native metadata write. Refresh after an
+      // error in case storage requires recovery or the profile set changed.
       try {
         await get().loadProfiles();
       } catch (refreshError) {

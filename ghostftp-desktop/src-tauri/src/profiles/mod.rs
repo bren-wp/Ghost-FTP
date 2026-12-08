@@ -131,6 +131,13 @@ pub enum SiteOrganizationChange {
     AssignGroup { value: String },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteGroupChange {
+    pub id: String,
+    pub group: Option<String>,
+}
+
 fn organization_label(value: &str) -> Result<String> {
     let value = value.trim();
     anyhow::ensure!(
@@ -323,11 +330,7 @@ impl ProfileStore {
 
     /// Modify only organization fields on the latest native snapshot. Never
     /// replace connection identity or invoke credential-vault operations.
-    pub async fn update_organization(
-        &self,
-        id: &str,
-        change: SiteOrganizationChange,
-    ) -> Result<()> {
+    pub async fn update_organization(&self, id: &str, change: SiteOrganizationChange) -> Result<()> {
         let mut current = self.inner.lock().await;
         let mut next = current.clone();
         let profile = next
@@ -353,20 +356,37 @@ impl ProfileStore {
         Ok(())
     }
 
-    /// Persist a manual rail order: each listed profile gets `sort_order` =
-    /// its index. Ids not in the store are skipped; one write for the batch.
+    /// Persist order and optional re-homing together, without touching auth.
     pub async fn reorder(&self, ids: &[String]) -> Result<()> {
-        let mut g = self.inner.lock().await;
-        let previous = g.clone();
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(p) = g.iter_mut().find(|p| &p.id == id) {
-                p.sort_order = Some(i as u32);
-            }
+        self.reorder_with_group(ids, None).await
+    }
+
+    pub async fn reorder_with_group(
+        &self,
+        ids: &[String],
+        group_change: Option<SiteGroupChange>,
+    ) -> Result<()> {
+        let mut current = self.inner.lock().await;
+        let mut next = current.clone();
+        let mut seen = std::collections::HashSet::new();
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(seen.insert(id), "Duplicate site in requested order");
+            let profile = next
+                .iter_mut()
+                .find(|profile| &profile.id == id)
+                .context("Saved site no longer exists")?;
+            profile.sort_order = Some(u32::try_from(index)?);
         }
-        if let Err(error) = self.write(&g) {
-            *g = previous;
-            return Err(error);
+        if let Some(change) = group_change {
+            anyhow::ensure!(seen.contains(&change.id), "Moved site missing from order");
+            let profile = next
+                .iter_mut()
+                .find(|profile| profile.id == change.id)
+                .context("Saved site no longer exists")?;
+            profile.group = change.group.as_deref().map(organization_label).transpose()?;
         }
+        self.write(&next)?;
+        *current = next;
         Ok(())
     }
 
@@ -924,6 +944,55 @@ mod recovery_tests {
         assert_eq!(saved.group.as_deref(), Some("Work"));
         assert_eq!(saved.tags, Some(vec!["existing".to_string()]));
         assert!(matches!(saved.auth, AuthMethod::KeyRef { key_ref } if key_ref == "grant-key:p"));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reorder_and_rehome_commit_together_or_preserve_previous_snapshot() {
+        let dir = temp_profile_dir();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        for id in ["a", "b"] {
+            let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "protocol": "sftp", "host": "files.example.invalid",
+                "port": 22, "username": "operator", "auth": {"kind": "agent"},
+                "group": "Old"
+            }))
+            .unwrap();
+            store.upsert(profile).await.unwrap();
+        }
+        let ids = vec!["b".to_string(), "a".to_string()];
+        let change = || SiteGroupChange {
+            id: "a".into(),
+            group: Some("New".into()),
+        };
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert!(store
+            .reorder_with_group(&["missing".to_string()], Some(change()))
+            .await
+            .is_err());
+        assert!(store
+            .reorder_with_group(&["a".to_string(), "a".to_string()], Some(change()))
+            .await
+            .is_err());
+        let backup = dir.join("profiles.json.bak");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(store.reorder_with_group(&ids, Some(change())).await.is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), before);
+        let unchanged = store.get("a").await.unwrap().unwrap();
+        assert_eq!(unchanged.group.as_deref(), Some("Old"));
+        assert_eq!(unchanged.sort_order, None);
+        std::fs::remove_dir(&backup).unwrap();
+        store.reorder_with_group(&ids, Some(change())).await.unwrap();
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        let a = reopened.get("a").await.unwrap().unwrap();
+        let b = reopened.get("b").await.unwrap().unwrap();
+        assert_eq!(a.group.as_deref(), Some("New"));
+        assert_eq!(a.sort_order, Some(1));
+        assert_eq!(b.group.as_deref(), Some("Old"));
+        assert_eq!(b.sort_order, Some(0));
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }

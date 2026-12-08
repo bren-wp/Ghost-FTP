@@ -127,8 +127,19 @@ pub async fn update_site_organization(
 /// Persist the rail's drag-and-drop order: `ids` is every profile id in the
 /// desired display order; each gets `sort_order` = its index in one write.
 #[tauri::command]
-pub async fn reorder_profiles(ids: Vec<String>, state: State<'_, AppState>) -> Result<(), String> {
-    state.profiles.reorder(&ids).await.map_err(err)
+pub async fn reorder_profiles(
+    ids: Vec<String>,
+    group_change: Option<crate::profiles::SiteGroupChange>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    match group_change {
+        Some(change) => state
+            .profiles
+            .reorder_with_group(&ids, Some(change))
+            .await
+            .map_err(err),
+        None => state.profiles.reorder(&ids).await.map_err(err),
+    }
 }
 
 #[tauri::command]

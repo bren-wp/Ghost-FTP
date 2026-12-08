@@ -32,8 +32,12 @@ const ipc = {
     if (p.id === saveFailureId) throw Error("save failed");
     persistedProfiles = (persistedProfiles ?? state.profiles).map(old => old.id === p.id ? p : old);
   },
-  reorderProfiles: async () => {
+  reorderProfiles: async (ids, groupChange) => {
     if (reorderFailure) throw reorderFailure;
+    persistedProfiles = (persistedProfiles ?? state.profiles).map(p => ({
+      ...p, sortOrder: ids.indexOf(p.id),
+      ...(p.id === groupChange?.id ? {group: groupChange.group ?? undefined} : {}),
+    }));
   },
 };
 const toast = { info: (...args) => calls.info.push(args), success: () => {} };
@@ -123,11 +127,15 @@ test("partial group save refreshes committed profiles and propagates the origina
   await assert.rejects(store.getState().saveProfiles([{id:"p", group:"new"}, {id:"q", group:"new"}]), /save failed/);
   assert.deepEqual(store.getState().profiles, [{id:"p", group:"new"}, {id:"q", group:"old"}]);
 });
-test("failed reorder reloads the committed group change", async () => {
+test("failed combined reorder leaves the original group and order intact", async () => {
   const { store, failReorder } = reset();
+  store.setState({profiles: [{id:"p", group:"old", sortOrder:0}, {id:"q", sortOrder:1}]});
   failReorder(Error("reorder failed"));
-  await assert.rejects(store.getState().reorderProfiles(["p"], {id:"p", group:"new"}), /reorder failed/);
-  assert.equal(store.getState().profiles[0].group, "new");
+  await assert.rejects(store.getState().reorderProfiles(["q","p"], {id:"p", group:"new"}), /reorder failed/);
+  assert.deepEqual(store.getState().profiles, [{id:"p", group:"old", sortOrder:0}, {id:"q", sortOrder:1}]);
+  failReorder(undefined);
+  await store.getState().reorderProfiles(["q","p"], {id:"p", group:"new"});
+  assert.deepEqual(store.getState().profiles, [{id:"p", group:"new", sortOrder:1}, {id:"q", sortOrder:0}]);
 });
 test("failed recovery read never masks the original profile mutation error", async () => {
   const { store, failSave, failList, calls } = reset();

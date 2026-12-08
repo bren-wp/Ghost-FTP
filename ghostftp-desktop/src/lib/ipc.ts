@@ -90,8 +90,8 @@ export const ipc = {
     invoke<ConnectionProfile>("duplicate_profile", { id }),
 
   /** Persist a manual rail order: every profile id, in display order. */
-  reorderProfiles: (ids: string[]) =>
-    invoke<void>("reorder_profiles", { ids }),
+  reorderProfiles: (ids: string[], groupChange?: { id: string; group: string | null }) =>
+    invoke<void>("reorder_profiles", { ids, groupChange: groupChange ?? null }),
 
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
 

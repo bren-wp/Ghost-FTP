@@ -41,3 +41,10 @@ assert.match(css, /@container sites-workspace \(max-width: 590px\)/);
 assert.match(css, /\.ghost-sites-empty-actions button:focus-visible/);
 assert.doesNotMatch(css, /grid-template-columns:[^;]*242px[^;]*348px/);
 console.log("Sites responsive panel, empty-state actions and keyboard contracts passed.");
+
+for (const kind of ["favorite", "bookmark", "addTag", "assignGroup"]) {
+  assert.match(ui, new RegExp('await ipc\\.updateSiteOrganization\\([^;]*kind: "' + kind + '"'));
+}
+const ipcSource = read("src/lib/ipc.ts");
+assert.match(ipcSource, /invoke<void>\("update_site_organization", \{ id, change \}\)/);
+assert.match(ipcSource, /invoke<void>\("reorder_profiles", \{ ids, groupChange: groupChange \?\? null \}\)/);
