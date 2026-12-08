@@ -1,6 +1,6 @@
 # Ghost FTP for Windows — complete source feature and acceptance guide
 
-**Current development:** 0.99.28 Preview · published predecessor v0.99.27 · **Platform:** Windows 10/11 x64 · **Stack:** React, TypeScript, Tauri 2, Rust, system WebView · **Release basis:** verified v0.92.2. This document describes available source implementations, not a blanket guarantee that every path works on every Windows installation. Consult the exact commit's six CI gates, real installer smoke artifacts and manual QA.
+**Platform:** Windows 10/11 x64 · **Stack:** React, TypeScript, Tauri 2, Rust, system WebView. See the [current release catalog](../releases/README.md) for the actual published edition and candidate. This guide describes source capabilities, not a guarantee of installed-device acceptance. Consult exact-source CI and native QA.
 
 ## 1. What the application is
 
