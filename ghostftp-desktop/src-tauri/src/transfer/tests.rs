@@ -2598,3 +2598,27 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
         .any(|row| row.0 == "broken" && row.1 == "{invalid"));
     assert!(rows.iter().any(|row| row.0 == "future" && row.1 == future));
 }
+
+#[tokio::test]
+async fn recovered_transfer_cannot_be_armed_for_automatic_retry_or_repeat() {
+    let manager = TransferManager::new();
+    let sessions = crate::session::SessionManager::new();
+    let id = "recovered-transfer";
+    manager.recovered_retry.lock().await.insert(id.into());
+    for error in [
+        manager
+            .validate_scheduled_retry(id, &sessions)
+            .await
+            .unwrap_err(),
+        manager
+            .validate_scheduled_repeat(id, &sessions)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "Recovered transfer requires explicit manual review"
+        );
+    }
+    assert!(manager.recovered_retry.lock().await.contains(id));
+}

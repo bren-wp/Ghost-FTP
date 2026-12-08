@@ -849,18 +849,49 @@ impl Db {
         expected: Option<&str>,
         next: &str,
     ) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        self.scheduler_compare_and_set_with_receipts(key, expected, next, &[])
+    }
+
+    /// The schedule claim and its independent admission receipt must commit
+    /// together. A failed receipt insert/update rolls back the claim.
+    pub(crate) fn scheduler_compare_and_set_with_receipts(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        next: &str,
+        receipts: &[(String, Option<String>, String)],
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_ms();
         let changed = match expected {
-            Some(previous) => conn.execute(
+            Some(previous) => tx.execute(
                 "UPDATE settings SET value = ?2, updated_ms = ?3 WHERE key = ?1 AND value = ?4",
-                rusqlite::params![key, next, now_ms(), previous],
+                rusqlite::params![key, next, now, previous],
             )?,
-            None => conn.execute(
+            None => tx.execute(
                 "INSERT OR IGNORE INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)",
-                rusqlite::params![key, next, now_ms()],
+                rusqlite::params![key, next, now],
             )?,
         };
-        Ok(changed == 1)
+        if changed != 1 {
+            return Ok(false);
+        }
+        for (receipt_key, previous, payload) in receipts {
+            let changed = match previous {
+                Some(previous) => tx.execute(
+                    "UPDATE settings SET value = ?2, updated_ms = ?3 WHERE key = ?1 AND value = ?4",
+                    rusqlite::params![receipt_key, payload, now, previous],
+                )?,
+                None => tx.execute(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![receipt_key, payload, now],
+                )?,
+            };
+            anyhow::ensure!(changed == 1, "Schedule execution receipt conflict");
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Upsert one setting (`value` is a raw JSON string).

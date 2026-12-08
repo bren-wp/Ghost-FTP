@@ -2172,6 +2172,10 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        anyhow::ensure!(
+            !self.recovered_retry.lock().await.contains(id),
+            "Recovered transfer requires explicit manual review"
+        );
         let info = self
             .retry
             .lock()
