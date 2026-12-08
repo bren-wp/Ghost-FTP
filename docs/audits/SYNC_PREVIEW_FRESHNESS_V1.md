@@ -9,3 +9,7 @@
 - Metadata fingerprints are not content hashes, authenticated receipts, or atomic remote conditional mutations. A file can still change after the final check. No claim of race-free remote deletion or full bidirectional sync.
 - Native Rust regression exercises real temporary filesystem trees, changed session, modified operation list, and changed destination metadata without deletion. IMPLEMENTED — VERIFICATION PENDING.
 - Real vendor OAuth acceptance remains BLOCKED: no authorized disposable accounts supplied. Existing provider inventory and protocol CI are not certification of live cloud accounts.
+
+## Strict inventory admission follow-up
+
+Strict synchronization now rejects duplicate normalized relative paths, entries outside the requested parent/root, ambiguous path components, links and special files. It also bounds the inventory to 200,000 entries and 64 MiB of accumulated path bytes. These limits are deliberate fail-closed constraints; the permissive display scan remains separate. No silent partial inventory may drive a destructive plan. New tests cover path containment, duplicate adapter listings and real Unix symlinks. IMPLEMENTED — VERIFICATION PENDING. This does not establish atomic remote mutation, case-insensitive alias safety, content identity, authenticated two-sided baseline or bidirectional execution.
