@@ -515,7 +515,22 @@ pub struct RefreshingToken {
     service: String,
     profile_id: String,
     config: OAuthConfig,
-    tokens: tokio::sync::Mutex<TokenSet>,
+    tokens: tokio::sync::Mutex<RefreshState>,
+}
+
+struct RefreshState {
+    tokens: TokenSet,
+    pending_persistence: bool,
+}
+
+impl RefreshState {
+    fn persist_pending(&mut self, persist: impl FnOnce(&TokenSet) -> Result<()>) -> Result<()> {
+        if self.pending_persistence {
+            persist(&self.tokens)?;
+            self.pending_persistence = false;
+        }
+        Ok(())
+    }
 }
 
 impl RefreshingToken {
@@ -527,35 +542,58 @@ impl RefreshingToken {
             service: service.to_string(),
             profile_id: profile_id.to_string(),
             config,
-            tokens: tokio::sync::Mutex::new(tokens),
+            tokens: tokio::sync::Mutex::new(RefreshState {
+                tokens,
+                pending_persistence: false,
+            }),
         }
     }
 
     /// A valid access token, refreshing + persisting first if it's near expiry.
     pub async fn access_token(&self) -> Result<String> {
         let mut guard = self.tokens.lock().await;
-        if is_expired(&guard) {
+        self.persist_pending(&mut guard)?;
+        if is_expired(&guard.tokens) {
             self.refresh_locked(&mut guard).await?;
         }
-        Ok(guard.access_token.clone())
+        Ok(guard.tokens.access_token.clone())
     }
 
     /// Force a refresh (used after a 401 on a token we thought was still valid).
     pub async fn force_refresh(&self) -> Result<()> {
         let mut guard = self.tokens.lock().await;
+        self.persist_pending(&mut guard)?;
         self.refresh_locked(&mut guard).await
     }
 
-    async fn refresh_locked(&self, guard: &mut TokenSet) -> Result<()> {
+    /// A concurrent request may already have refreshed the rejected token.
+    /// Do not rotate a second time for the same stale 401 response.
+    pub async fn refresh_rejected(&self, rejected: &str) -> Result<()> {
+        let mut guard = self.tokens.lock().await;
+        self.persist_pending(&mut guard)?;
+        if guard.tokens.access_token == rejected || is_expired(&guard.tokens) {
+            self.refresh_locked(&mut guard).await?;
+        }
+        Ok(())
+    }
+
+    fn persist_pending(&self, guard: &mut RefreshState) -> Result<()> {
+        guard.persist_pending(|tokens| store_tokens(&self.service, &self.profile_id, tokens))
+    }
+
+    async fn refresh_locked(&self, guard: &mut RefreshState) -> Result<()> {
         let rt = guard
+            .tokens
             .refresh_token
             .clone()
             .ok_or_else(|| anyhow!("no refresh token — re-authorize this connection"))?;
         let mut fresh = refresh(&self.config, &rt).await?;
-        fresh.client_id = guard.client_id.clone();
-        *guard = fresh;
-        store_tokens(&self.service, &self.profile_id, guard)?;
-        Ok(())
+        fresh.client_id = guard.tokens.client_id.clone();
+        // Keep a rotated refresh token in memory if the vault is temporarily
+        // unavailable, but never hand out its access token before persistence.
+        guard.tokens = fresh;
+        guard.pending_persistence = true;
+        self.persist_pending(guard)
     }
 }
 
@@ -715,6 +753,38 @@ mod tests {
             serde_json::from_str::<TokenSet>(&serde_json::to_string(&new).unwrap()).unwrap(),
             new
         );
+    }
+
+    #[test]
+    fn rotated_tokens_remain_pending_until_vault_write_succeeds() {
+        let mut state = RefreshState {
+            tokens: token_set_from(&serde_json::json!({
+                "access_token": "new-access",
+                "refresh_token": "rotated-refresh",
+                "expires_in": 3600
+            }))
+            .unwrap(),
+            pending_persistence: true,
+        };
+        assert!(state
+            .persist_pending(|_| anyhow::bail!("vault locked"))
+            .is_err());
+        assert!(state.pending_persistence);
+        assert_eq!(
+            state.tokens.refresh_token.as_deref(),
+            Some("rotated-refresh")
+        );
+        state
+            .persist_pending(|tokens| {
+                assert_eq!(tokens.access_token, "new-access");
+                assert_eq!(tokens.refresh_token.as_deref(), Some("rotated-refresh"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(!state.pending_persistence);
+        state
+            .persist_pending(|_| panic!("already persisted"))
+            .unwrap();
     }
 
     #[test]
