@@ -122,3 +122,17 @@ Static trace: `FleetSearch.tsx` → `searchStore.ts` → `ipc.ts` (`search_start
 ## SSH Terminal pane ownership — v1.0.0 candidate
 
 Static trace: `Terminal.tsx` → `terminalsStore.ts` → `terminalRegistry.ts` (`disposePane`) → `ipc.closeTerminal` → native terminal command. A stale/foreign pane close could dispose another tab's native terminal or close the final surviving pane; foreign focus could corrupt subsequent split placement, stale tab activation could select a nonexistent tab, and non-finite drag ratios could invalidate split geometry. Candidate checks ownership and finite ratios before mutation. Seven regression cases execute the actual production store with a disposal spy, wired into `check:ui`. IMPLEMENTED — VERIFICATION PENDING. Native PTY lifecycle and visual acceptance remain NOT RUN. Search store regressions 7/7 PASS on baseline `360b8dcf525f15b5e0813c09fcc34e99afb44521`, Quality run 47948104566 (not native search acceptance).
+
+## v1.0.1 — focused functional control acceptance
+
+Baseline `b3d523c0e711344eebdd7c1d12693bfe6706fe97`: Quality #5155 passed, protocol E2E #5001 and vault/Windows hardening passed; native build #4991 was running at first check.
+
+| Control | UI → IPC → native route | Static finding / correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Cloud Test Connection | CloudStorageConnect → probeCloudStorage → commands::probe_cloud_storage → object listing / WebDAV connect | FAIL: duplicate same-render actions and late picker result; common synchronous lock, verified state invalidation, guarded close/back | NOT RUN | NOT RUN |
+| Cloud Save Connection | CloudStorageConnect → connectionsStore.saveProfile → save_profile → protect_profile_secrets / ProfileStore::upsert | Same lock; save uses current verified ref, releases on rejection | NOT RUN | NOT RUN |
+| GCS Browse | CloudStorageConnect → Tauri native dialog plugin | Picker now owns same action lock; cancel preserves prior input | NOT RUN | NOT RUN |
+| Built-in Editor Save / Ctrl+S | BuiltinCodeEditor → editorWriteText → commands::editor_write_text → EditManager::write_text → watcher upload | FAIL: second local write could supersede unacknowledged save; synchronous lock held until acknowledgement, no Saved label on failed read | NOT RUN | NOT RUN |
+| Built-in Editor Close | BuiltinCodeEditor → editorStore.stopEditing → stop_edit → EditManager::stop | Blocks close during local write; remote upload/discard semantics still require audit | NOT RUN | NOT RUN |
+
+Extended existing CI source-contract checks. They do not prove native runtime behavior. Full controls inventory and real endpoint acceptance still open. No branding/layout redesign.

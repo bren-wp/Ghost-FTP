@@ -114,57 +114,93 @@ export function CloudStorageConnect({
   const [secret, setSecret] = useState("");
   const [keyPath, setKeyPath] = useState("");
   const [showSecret, setShowSecret] = useState(false);
-  const [busy, setBusy] = useState<"idle" | "test" | "save">("idle");
+  const [busy, setBusy] = useState<"idle" | "test" | "save" | "browse">("idle");
+  // A ref closes the interval before React renders the disabled fieldset.
+  const actionRef = useRef(false);
+  const verifiedRef = useRef(false);
+  const begin = (action: "test" | "save" | "browse") => {
+    if (actionRef.current) return false;
+    actionRef.current = true;
+    setBusy(action);
+    return true;
+  };
+  const end = () => {
+    actionRef.current = false;
+    setBusy("idle");
+  };
+  const closeIfIdle = () => { if (!actionRef.current) onClose(); };
+  const backIfIdle = () => { if (!actionRef.current) onBack(); };
+  const invalidate = () => {
+    verifiedRef.current = false;
+    setVerified(false);
+    setMessage("");
+  };
   const [verified, setVerified] = useState(false);
   const [message, setMessage] = useState("");
   const selected = providers.find((item) => item.id === provider)!;
   const supported = provider !== "mega" && provider !== "proton";
-  useDialog(panelRef, { onClose: () => { if (busy === "idle") onClose(); } });
+  useDialog(panelRef, { onClose: closeIfIdle });
 
   const changeProvider = (next: Provider) => {
-    if (busy !== "idle") return;
+    if (actionRef.current) return;
     setProvider(next); setName(""); setBucket(""); setUsername(""); setSecret("");
     setKeyPath(""); setShowSecret(false);
     setRegion(next === "r2" ? "auto" : next === "b2" ? "" : "us-east-1");
-    setEndpoint(""); setVerified(false); setMessage("");
+    setEndpoint(""); invalidate();
   };
   const update = (setter: (value: string) => void, value: string) => {
-    setter(value); setVerified(false); setMessage("");
+    if (actionRef.current) return;
+    setter(value); invalidate();
   };
   const makeProfile = () => buildStorageProfile({
     provider: provider as LiveProvider, id: crypto.randomUUID(), name, bucket, region,
     endpoint, username, secret, keyPath,
   });
   const probe = async () => {
-    if (!supported || busy !== "idle") return;
-    let profile: ConnectionProfile;
-    try { profile = makeProfile(); } catch (error) { toastError(error, "Check cloud connection fields"); return; }
-    setBusy("test");
+    if (!supported || !begin("test")) return;
+    invalidate();
     try {
+      const profile = makeProfile();
       await ipc.probeCloudStorage(profile);
+      verifiedRef.current = true;
       setVerified(true);
       setMessage("Connection verified with live read-only listing or WebDAV PROPFIND.");
       toast.success("Cloud connection verified");
     } catch (error) {
-      setVerified(false);
+      invalidate();
       setMessage("Unable to verify. Check HTTPS, access keys, bucket and listing permissions.");
       toastError(error, "Cloud connection test failed");
-    } finally { setBusy("idle"); }
+    } finally { end(); }
   };
   const save = async () => {
-    if (!supported || busy !== "idle") return;
-    let profile: ConnectionProfile;
-    try { profile = makeProfile(); } catch (error) { toastError(error, "Check cloud connection fields"); return; }
-    setBusy("save");
+    if (!supported || !begin("save")) return;
     try {
+      const profile = makeProfile();
       await saveProfile(profile);
       setSecret(""); setKeyPath("");
-      if (verified) toast.success("Cloud connection saved", profile.name);
+      if (verifiedRef.current) toast.success("Cloud connection saved", profile.name);
       else toast.warning("Saved without verification", "Test the connection before transferring files.");
       onSaved(); onClose();
     } catch (error) {
       toastError(error, "Could not save cloud connection");
-    } finally { setBusy("idle"); }
+    } finally { end(); }
+  };
+  const browseKey = async () => {
+    if (provider !== "gcs" || !begin("browse")) return;
+    try {
+      const value = await openNativeDialog({
+        multiple: false, directory: false,
+        filters: [{ name: "Service account JSON", extensions: ["json"] }],
+      });
+      if (typeof value === "string") {
+        setKeyPath(value);
+        invalidate();
+      }
+    } catch (error) {
+      toastError(error, "Could not select JSON key");
+    } finally {
+      end();
+    }
   };
 
   return (
@@ -178,7 +214,7 @@ export function CloudStorageConnect({
             <p className="text-xs text-text-muted">Select a storage service. Secrets go to the OS credential store, not to profile JSON.</p>
           </div>
           <button type="button" className="ghost-mini-button" aria-label="Close storage setup"
-            disabled={busy !== "idle"} onClick={onClose}><X size={16}/></button>
+            disabled={busy !== "idle"} onClick={closeIfIdle}><X size={16}/></button>
         </header>
         <fieldset disabled={busy !== "idle"} className="space-y-4">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -252,12 +288,9 @@ export function CloudStorageConnect({
                   <div className="mt-1 flex items-center gap-2">
                     <input className="ghost-ref-input min-w-0 flex-1" readOnly value={keyPath}
                       aria-label="Selected service-account key" placeholder="Select a JSON key"/>
-                    <button className="ghost-mini-button" type="button" onClick={() => {
-                      void openNativeDialog({ multiple: false, directory: false,
-                        filters: [{ name: "Service account JSON", extensions: ["json"] }] })
-                        .then((value) => { if (typeof value === "string") update(setKeyPath, value); })
-                        .catch((error) => toastError(error, "Could not select JSON key"));
-                    }}><FolderOpen size={14}/> Browse</button>
+                    <button className="ghost-mini-button" type="button" onClick={() => void browseKey()}>
+                      <FolderOpen size={14}/> {busy === "browse" ? "Browsing…" : "Browse"}
+                    </button>
                   </div>
                   <p className="mt-1">Protect this private key file with operating-system permissions and grant minimal bucket access.</p>
                 </div>
@@ -296,8 +329,8 @@ export function CloudStorageConnect({
           )}
         </fieldset>
         <footer className="mt-5 flex flex-wrap justify-end gap-2">
-          <button type="button" className="ghost-mini-button" disabled={busy !== "idle"} onClick={onBack}>Back to account sign-in</button>
-          <button type="button" className="ghost-mini-button" disabled={busy !== "idle"} onClick={onClose}>Cancel</button>
+          <button type="button" className="ghost-mini-button" disabled={busy !== "idle"} onClick={backIfIdle}>Back to account sign-in</button>
+          <button type="button" className="ghost-mini-button" disabled={busy !== "idle"} onClick={closeIfIdle}>Cancel</button>
           {supported && <>
             <button type="button" className="ghost-mini-button" disabled={busy !== "idle"} onClick={() => void probe()}>
               {busy === "test" ? "Testing…" : "Test Connection"}

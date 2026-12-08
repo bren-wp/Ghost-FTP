@@ -92,3 +92,12 @@ assert.ok(src.includes("ipc.probeCloudStorage(profile)"),
 assert.ok(src.includes("await saveProfile(profile)"),
   "The wizard must save through the existing OS-keychain-protected profile path");
 console.log("Cloud provider setup: S3/B2/R2/GCS/WebDAV/Nextcloud + unsafe endpoint guards passed");
+
+assert.ok(src.includes('if (actionRef.current) return false;'));
+for (const kind of ["test", "save", "browse"]) {
+  assert.ok(src.includes('begin("' + kind + '")'), kind + " must acquire the common synchronous lock");
+}
+assert.ok(src.includes('finally { end(); }') || src.includes('finally {\n      end();'), "always release action lock");
+assert.ok(src.includes("verifiedRef.current = false;"), "field changes invalidate old verification");
+assert.ok(src.includes("if (verifiedRef.current) toast.success"), "save must use current verification state");
+assert.ok(src.includes("onClose: closeIfIdle"), "Escape must respect native picker and IPC");

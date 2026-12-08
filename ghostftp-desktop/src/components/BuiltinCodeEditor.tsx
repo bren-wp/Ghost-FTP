@@ -28,6 +28,7 @@ export function BuiltinCodeEditor(){
   const [replaceNotice,setReplaceNotice]=useState<string|null>(null);
   const [pending,setPending]=useState<{content:string;at:number}|null>(null);
   const [writing,setWriting]=useState(false);
+  const saveInFlight=useRef(false);
   const area=useRef<HTMLTextAreaElement>(null);
   const backdrop=useRef<HTMLPreElement>(null);
   const finder=useRef<HTMLInputElement>(null);
@@ -39,6 +40,8 @@ export function BuiltinCodeEditor(){
   useEffect(()=>{
     if(!id)return;
     let canceled=false;
+    saveInFlight.current=false;
+    setWriting(false);
     setLoading(true);setLoaded(false);setError(null);setContent("");setSaved("");setPending(null);setQuery("");setReplacement("");setReplaceNotice(null);
     void ipc.editorReadText(id).then(text=>{
       if(!canceled){setContent(text);setSaved(text);setLoaded(true);}
@@ -50,26 +53,28 @@ export function BuiltinCodeEditor(){
   useEffect(()=>{
     if(pending&&active&&active.lastSavedAt>=pending.at&&active.lastSavedAt>0){
       setSaved(pending.content);setPending(null);
+      saveInFlight.current=false;
     }
   },[pending,active?.lastSavedAt,active]);
 
   const close=useCallback(()=>{
-    if(!id)return;
-    if((dirty||pending||writing)&&!window.confirm("Some changes are unsaved or still uploading. Discard this editing session?"))return;
+    if(!id||writing||(saveInFlight.current&&!pending))return;
+    if((dirty||pending)&&!window.confirm("Some changes are unsaved or still uploading. Discard this editing session?"))return;
     void stop(id);
   },[id,dirty,pending,writing,stop]);
   useDialog(panel,{onClose:close});
 
   const save=useCallback(async()=>{
-    if(!id||writing||loading||!loaded||!dirty)return;
+    if(!id||saveInFlight.current||pending||writing||loading||!loaded||!dirty)return;
     if(new TextEncoder().encode(content).length>MAX_EDIT_BYTES){setError("2 MiB maximum for built-in editing.");return;}
+    saveInFlight.current=true;
     setWriting(true);setError(null);
     try{
       const at=Date.now();
       await ipc.editorWriteText(id,content);
       setPending({content,at}); // not a confirmed remote save!
-    }catch(err){setError(messageOf(err));}finally{setWriting(false);}
-  },[id,writing,loading,dirty,content]);
+    }catch(err){saveInFlight.current=false;setError(messageOf(err));}finally{setWriting(false);}
+  },[id,pending,writing,loading,loaded,dirty,content]);
 
   const find=useCallback((reverse:boolean)=>{
     const el=area.current;if(!el||!query)return;
@@ -136,11 +141,11 @@ export function BuiltinCodeEditor(){
             <div className="truncate text-xs text-[#92abc5]">{active?.remotePath}</div>
           </div>
           <span className="rounded bg-[#1c3b59] px-2 py-1 font-mono text-xs text-[#8ed7ff]">{lang.toUpperCase()}</span>
-          <button type="button" onClick={()=>void save()} disabled={!loaded||!dirty||writing||loading}
+          <button type="button" onClick={()=>void save()} disabled={!loaded||!dirty||writing||loading||Boolean(pending)}
             className="flex items-center gap-1.5 rounded-md bg-[#237bbb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3290d5] disabled:opacity-40">
             {writing?<Loader2 size={14} className="animate-spin"/>:<Save size={14}/>} Save
           </button>
-          <button type="button" onClick={close} aria-label="Close code editor" className="rounded p-1.5 text-[#a9c0d6] hover:bg-[#1c3b59]"><X size={18}/></button>
+          <button type="button" onClick={close} disabled={writing} aria-label="Close code editor" className="rounded p-1.5 text-[#a9c0d6] hover:bg-[#1c3b59]"><X size={18}/></button>
         </div>
         <div className="flex flex-wrap items-center gap-2 border-b border-[#274162] px-3 py-2">
           <Search size={15} className="text-[#8da6c0]"/>
@@ -177,7 +182,7 @@ export function BuiltinCodeEditor(){
         </div>
         <div className="flex items-center justify-between gap-2 border-t border-[#274162] bg-[#102440] px-4 py-2 text-[11px] text-[#9fb9d0]">
           <span>{content.split("\n").length.toLocaleString()} lines · {new TextEncoder().encode(content).length.toLocaleString()} bytes {content.length>MAX_HIGHLIGHT?"· highlight disabled for large files":""}</span>
-          <span aria-live="polite">{writing?"Writing local copy…":pending?"Awaiting remote upload…":dirty?"Unsaved local changes":"Saved"}</span>
+          <span aria-live="polite">{loading?"Loading…":!loaded?"Not loaded":writing?"Writing local copy…":pending?"Awaiting remote upload…":dirty?"Unsaved local changes":"Saved"}</span>
         </div>
       </div>
     </div>,document.body
