@@ -136,3 +136,8 @@ Baseline `b3d523c0e711344eebdd7c1d12693bfe6706fe97`: Quality #5155 passed, proto
 | Built-in Editor Close | BuiltinCodeEditor → editorStore.stopEditing → stop_edit → EditManager::stop | Blocks close during local write; remote upload/discard semantics still require audit | NOT RUN | NOT RUN |
 
 Extended existing CI source-contract checks. They do not prove native runtime behavior. Full controls inventory and real endpoint acceptance still open. No branding/layout redesign.
+
+| Editor open / View Edit | fileUiAdapter → editorStore → start_edit → EditManager::start | Shared portable download filename validation rejects parent/device/ADS names before creating the workspace; native regression added | NOT RUN | NOT RUN |
+| Agent editor upload acknowledgement | BuiltinCodeEditor / external watcher → EditManager upload_from → Agent WriteChunk / Stat | FAIL: empty save previously sent no write, accepted any Written count; now explicitly truncates empty destination, validates every acknowledgement and final source/destination length | NOT RUN | NOT RUN |
+
+The Agent editor change checks lengths, not cryptographic source identity or atomic remote promotion. Other editor providers still require separate failure/conflict acceptance. Existing native tests extended; new CI pending.

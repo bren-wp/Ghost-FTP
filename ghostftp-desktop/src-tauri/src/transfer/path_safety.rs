@@ -38,7 +38,7 @@ pub(super) fn safe_upload_name(name: &str) -> bool {
 /// Never materialize an untrusted remote leaf as a Windows device name,
 /// alternate data stream, path separator or control-character filename.
 /// Apply the same conservative policy on Linux for portable downloads.
-pub(super) fn safe_local_download_leaf(name: &str) -> bool {
+pub(crate) fn safe_local_download_leaf(name: &str) -> bool {
     if !safe_upload_name(name)
         || name.ends_with('.')
         || name.ends_with(' ')

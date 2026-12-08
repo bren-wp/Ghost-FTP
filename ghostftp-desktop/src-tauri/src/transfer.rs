@@ -1105,11 +1105,10 @@ mod remote_directory;
 use remote_directory::ensure_upload_directory;
 
 mod path_safety;
-pub(crate) use path_safety::require_directory_upload_metadata;
+pub(crate) use path_safety::{require_directory_upload_metadata, safe_local_download_leaf};
 use path_safety::{
     checked_remote_download_relative, ensure_download_subdirectory, inspect_directory_upload_entry,
-    safe_local_download_leaf, safe_upload_name, validate_directory_download_budget,
-    validate_directory_upload_budget,
+    safe_upload_name, validate_directory_download_budget, validate_directory_upload_budget,
 };
 
 const MAX_RENAME_CANDIDATES: usize = 999;
@@ -5787,7 +5786,7 @@ fn supports_byte_resume(session: &Session) -> bool {
 ///
 /// Only the daemon's structured OS-level not-found signal proves absence.
 /// Policy, permission, network and generic operational failures propagate.
-async fn agent_stat(
+pub(crate) async fn agent_stat(
     session: &Arc<crate::session::AgentSession>,
     path: &str,
 ) -> Result<(u64, bool)> {
