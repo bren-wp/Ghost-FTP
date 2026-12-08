@@ -1,5 +1,14 @@
 <!-- Ghost FTP by Brendigo -->
 
+## 1.0.1 — 8 December 2026 (development candidate)
+
+- Preserve distinct legacy scheduler snapshots and changed source data after successful native migration; retain empty malformed records without automatically dispatching transfers.
+- Add regression tests and an initial 30-area production acceptance register. Full native acceptance and publication remain pending.
+
+## 1.0.0 — 8 December 2026 (published Stable distribution)
+
+- See [release notes](docs/releases/1.0.0.md) for development changes and remaining independent acceptance gaps. GitHub Releases confirms the 19-asset publication; existing release files and tags remain immutable.
+
 ## 0.99.99 — 4 December 2026 (development candidate)
 
 - Remove user-facing repository links and reject GitHub destinations in the product external-link command; retain official product support and signed-update verification.
