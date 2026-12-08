@@ -364,6 +364,16 @@ original user data and staged restore were preserved for repair"
             };
             app.manage(state);
 
+            // Reconcile disposable preview files without blocking window startup.
+            // Preview IPC shares the same once gate and retries on failure.
+            let preview = app.state::<AppState>().preview.clone();
+            let preview_db = app.state::<AppState>().db.clone();
+            tauri::async_runtime::spawn(async move {
+                if preview.ensure_reconciled(&preview_db).await.is_err() {
+                    tracing::warn!("Thumbnail cache reconciliation failed; preview will retry");
+                }
+            });
+
             // Inspect unfinished filesystem intents without delaying the main
             // window or authorizing any post-crash filesystem mutations.
             let recovery_db = app.state::<AppState>().db.clone();

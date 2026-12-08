@@ -31,7 +31,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use futures::StreamExt;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use crate::session::Session;
 
@@ -55,6 +55,7 @@ const GLOBAL_PREVIEW_CONCURRENCY: usize = 4;
 /// reuse the same artifact without a re-fetch.
 const THUMB_MAX_EDGE: u32 = 160;
 const MAX_CACHED_PNG_BYTES: u64 = 512 * 1024;
+const MAX_CACHE_INVENTORY: u32 = 100_000;
 
 /// Owns the thumbnail cache dir and the per-connection fetch gates. One instance
 /// lives in `AppState`.
@@ -65,6 +66,7 @@ pub struct PreviewManager {
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     pipeline: Arc<Semaphore>,
     cache_commit: Mutex<()>,
+    reconciled: OnceCell<()>,
 }
 
 impl PreviewManager {
@@ -76,6 +78,7 @@ impl PreviewManager {
             gates: Mutex::new(HashMap::new()),
             pipeline: Arc::new(Semaphore::new(GLOBAL_PREVIEW_CONCURRENCY)),
             cache_commit: Mutex::new(()),
+            reconciled: OnceCell::new(),
         }
     }
 
@@ -93,6 +96,81 @@ impl PreviewManager {
 
     fn cache_file(&self, key: &str) -> PathBuf {
         self.cache_dir.join(format!("{key}.png"))
+    }
+
+    /// Reconcile disposable cache artifacts before serving any preview. The
+    /// startup task and first IPC request share this single retryable gate.
+    pub(crate) async fn ensure_reconciled(&self, db: &crate::db::Db) -> Result<()> {
+        self.reconciled
+            .get_or_try_init(|| async {
+                let _cache = self.cache_commit.lock().await;
+                self.reconcile_cache(db).await
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn reconcile_cache(&self, db: &crate::db::Db) -> Result<()> {
+        let root = tokio::fs::symlink_metadata(&self.cache_dir).await?;
+        anyhow::ensure!(
+            root.file_type().is_dir() && !is_reparse_point(&root),
+            "invalid thumbnail cache directory"
+        );
+        let rows = db.thumb_inventory(MAX_CACHE_INVENTORY)?;
+        let mut files = HashMap::new();
+        let mut temps = Vec::new();
+        let mut entries = tokio::fs::read_dir(&self.cache_dir).await?;
+        let mut count = 0u32;
+        while let Some(entry) = entries.next_entry().await? {
+            count += 1;
+            anyhow::ensure!(
+                count <= MAX_CACHE_INVENTORY,
+                "thumbnail directory inventory limit exceeded"
+            );
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let metadata = tokio::fs::symlink_metadata(entry.path()).await?;
+            // Never recurse, follow links, or delete unknown files.
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                continue;
+            }
+            if let Some(key) = name.strip_suffix(".png").filter(|key| valid_cache_key(key)) {
+                files.insert(key.to_owned(), metadata.len());
+            } else if let Some(stem) = name.strip_suffix(".tmp") {
+                if uuid::Uuid::parse_str(stem).is_ok_and(|id| id.to_string() == stem) {
+                    temps.push(entry.path());
+                }
+            }
+        }
+
+        let mut used = 0u64;
+        let mut invalid = Vec::new();
+        for (key, bytes) in rows {
+            let size = u64::try_from(bytes).ok();
+            let keep = valid_cache_key(&key)
+                && size.is_some_and(|size| {
+                    (8..=MAX_CACHED_PNG_BYTES).contains(&size)
+                        && files.get(&key) == Some(&size)
+                        && used.saturating_add(size) <= CACHE_BUDGET_BYTES
+                });
+            if keep {
+                if let Some(size) = files.remove(&key) {
+                    used += size;
+                }
+            } else {
+                invalid.push(key);
+            }
+        }
+
+        // If scanning or SQLite fails, no filesystem mutation has occurred.
+        // A crash after commit leaves only unindexed artifacts for the next run.
+        db.thumb_remove_keys(&invalid)?;
+        for path in files.keys().map(|key| self.cache_file(key)).chain(temps) {
+            remove_cache_artifact(&path).await?;
+        }
+        Ok(())
     }
 
     /// Produce a small PNG thumbnail for a remote (or local) image, base64-encoded
@@ -113,6 +191,7 @@ impl PreviewManager {
             bail!("file too large for preview ({file_size} bytes)");
         }
 
+        self.ensure_reconciled(db).await?;
         let key = cache_key(session_id, path, THUMB_MAX_EDGE, signal);
         let file = self.cache_file(&key);
 
@@ -217,8 +296,37 @@ fn valid_cache_key(key: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+async fn remove_cache_artifact(path: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_file() && !is_reparse_point(&meta) => {
+            tokio::fs::remove_file(path).await?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 async fn read_cached_png(path: &Path) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
+    let metadata = tokio::fs::symlink_metadata(path).await?;
+    anyhow::ensure!(
+        metadata.file_type().is_file() && !is_reparse_point(&metadata),
+        "invalid cached thumbnail"
+    );
     let file = tokio::fs::File::open(path).await?;
     anyhow::ensure!(file.metadata().await?.is_file(), "invalid cached thumbnail");
     let mut bytes = Vec::new();
@@ -670,6 +778,48 @@ mod tests {
             "stable inputs → stable key"
         );
         assert_eq!(a.len(), 64, "hex sha-256");
+    }
+
+    #[tokio::test]
+    async fn cache_reconciliation_preserves_valid_entries_and_removes_crash_artifacts() {
+        let root = std::env::temp_dir().join(format!("ghostftp-reconcile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cache = root.join("cache");
+        let mgr = PreviewManager::new(cache.clone());
+        let database = root.join("state.db");
+        let valid = cache_key("session", "/valid", 160, "1");
+        let missing = cache_key("session", "/missing", 160, "1");
+        let orphan = cache_key("session", "/orphan", 160, "1");
+        let truncated = cache_key("session", "/truncated", 160, "1");
+        let temp = cache.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let png = tiny_png();
+        {
+            let db = crate::db::Db::open(&database).unwrap();
+            for key in [&valid, &missing, &truncated] {
+                db.thumb_record(key, "session", png.len() as u64, CACHE_BUDGET_BYTES)
+                    .unwrap();
+            }
+            std::fs::write(mgr.cache_file(&valid), &png).unwrap();
+            std::fs::write(mgr.cache_file(&orphan), &png).unwrap();
+            std::fs::write(mgr.cache_file(&truncated), b"partial").unwrap();
+            std::fs::write(&temp, b"partial").unwrap();
+            std::fs::write(cache.join("keep.txt"), b"user").unwrap();
+        }
+        let db = crate::db::Db::open(&database).unwrap();
+        mgr.ensure_reconciled(&db).await.unwrap();
+        assert!(db.thumb_touch(&valid).unwrap());
+        assert!(!db.thumb_touch(&missing).unwrap());
+        assert!(!db.thumb_touch(&truncated).unwrap());
+        assert_eq!(std::fs::read(mgr.cache_file(&valid)).unwrap(), png);
+        assert!(!mgr.cache_file(&orphan).exists());
+        assert!(!mgr.cache_file(&truncated).exists());
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(cache.join("keep.txt")).unwrap(), b"user");
+        let reopened = PreviewManager::new(cache);
+        reopened.ensure_reconciled(&db).await.unwrap();
+        assert!(db.thumb_touch(&valid).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

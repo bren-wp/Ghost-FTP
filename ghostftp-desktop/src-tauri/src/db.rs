@@ -1396,6 +1396,34 @@ impl Db {
         Ok(evicted)
     }
 
+    /// Bounded snapshot in retention order for startup cache reconciliation.
+    pub(crate) fn thumb_inventory(&self, limit: u32) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key, bytes FROM thumb_cache ORDER BY used_ms DESC, key ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([i64::from(limit) + 1], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(rows.len() <= limit as usize, "thumbnail inventory limit exceeded");
+        Ok(rows)
+    }
+
+    /// Remove invalid index rows together. The files are disposable cache
+    /// artifacts; only delete them after this transaction commits.
+    pub(crate) fn thumb_remove_keys(&self, keys: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM thumb_cache WHERE key = ?1")?;
+            for key in keys {
+                stmt.execute([key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Drop the index rows for a session's thumbnails, returning their `key`s so
     /// the caller can delete the files. Used when a connection is removed.
     pub fn thumb_clear_session(&self, session_id: &str) -> Result<Vec<String>> {

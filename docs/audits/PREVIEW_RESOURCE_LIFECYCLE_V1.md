@@ -9,3 +9,7 @@ New frontend tests exercise 10,000 sequential session IDs, queued abort/double r
 ## Cache durability follow-up
 
 The five preceding preview regression tests passed on 2c3d524 (Quality run 47958256531). Cache insertion and LRU eviction now share a SQLite transaction, with budget checks and deterministic ties. Cache commits are serialized, failed index writes remove the newly written disposable cache file, eviction paths accept only generated hex keys, and cache reads and local preview reads have explicit byte limits. New tests cover rollback, cache key validation and oversized cache reads. IMPLEMENTED — VERIFICATION PENDING. Filesystem/SQLite crash atomicity and orphan reconciliation remain incomplete; no native benchmark or complete audit is claimed.
+
+## Startup cache reconciliation
+
+Transactional cache regression tests passed on f9b9ad5 (Quality run 47960453154). A bounded startup reconciliation now runs asynchronously, sharing a retryable once gate with preview admission. It removes missing or inconsistent index rows transactionally before removing orphan generated PNGs and UUID temporary files, retains valid recent rows within budget, and preserves unrelated files, symlinks and reparse points. It checks metadata sizes at startup; PNG signature is checked on cache access. New restart regression uses a real reopened SQLite database. IMPLEMENTED — VERIFICATION PENDING. No claim of power-loss testing, protection against hostile concurrent filesystem replacement, or full application benchmarks.
