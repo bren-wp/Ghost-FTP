@@ -159,7 +159,8 @@ impl PreviewManager {
             "encoded thumbnail exceeds cache limit"
         );
         self.write_atomic(&file, &png).await?;
-        let evicted = match db.thumb_record(&key, session_id, png.len() as u64, CACHE_BUDGET_BYTES) {
+        let evicted = match db.thumb_record(&key, session_id, png.len() as u64, CACHE_BUDGET_BYTES)
+        {
             Ok(evicted) => evicted,
             Err(error) => {
                 let _ = tokio::fs::remove_file(&file).await;
@@ -210,7 +211,10 @@ impl PreviewManager {
 }
 
 fn valid_cache_key(key: &str) -> bool {
-    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 async fn read_cached_png(path: &Path) -> Result<Vec<u8>> {

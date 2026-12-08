@@ -1376,8 +1376,9 @@ impl Db {
         // Evict oldest-used first, but never the row we just wrote.
         let mut over = total - budget_bytes;
         let mut evicted = Vec::new();
-        let mut stmt = tx
-            .prepare("SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC, key ASC")?;
+        let mut stmt = tx.prepare(
+            "SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC, key ASC",
+        )?;
         let victims: Vec<(String, i64)> = stmt
             .query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
