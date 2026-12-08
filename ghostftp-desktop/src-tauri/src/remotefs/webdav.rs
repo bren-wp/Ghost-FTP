@@ -111,18 +111,42 @@ impl RemoteFs for WebdavFs {
         Ok(())
     }
 
-    async fn delete(&self, path: &str, _recursive: bool) -> Result<()> {
-        // WebDAV DELETE on a collection removes the whole tree by spec, so the
-        // `recursive` flag needs no separate handling here.
+    async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+        super::validate_remote_delete_path(path)?;
         let url = self.session.url_for(path, false);
+        let collection = self.session.url_for(path, true);
         let resp = self
             .session
-            .request(Method::DELETE, url)
+            .request(Method::DELETE, url.clone())
             .send()
             .await
             .with_context(|| format!("DELETE {path}"))?;
+
+        // Apache may canonicalize a collection with a trailing slash. Keep
+        // the HTTP client's redirect policy disabled and retry only the exact
+        // locally constructed collection URL after explicit recursive intent.
+        let resp = if recursive
+            && is_collection_redirect(
+                resp.status(),
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok()),
+                &url,
+                &collection,
+            )
+        {
+            self.session
+                .request(Method::DELETE, collection)
+                .send()
+                .await
+                .with_context(|| format!("DELETE collection {path}"))?
+        } else {
+            resp
+        };
         let status = resp.status();
-        if !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND) {
+        if status == reqwest::StatusCode::MULTI_STATUS
+            || !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND)
+        {
             return Err(anyhow!("delete {path} failed: HTTP {}", status.as_u16()));
         }
         Ok(())
@@ -161,6 +185,22 @@ impl RemoteFs for WebdavFs {
             change_signal: ChangeSignal::Etag,
         }
     }
+}
+
+/// Permit only the canonical slash variant of the same authenticated resource.
+/// Never use an arbitrary server-provided URL as a destructive request target.
+fn is_collection_redirect(
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    original: &url::Url,
+    collection: &url::Url,
+) -> bool {
+    original != collection
+        && matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
+        )
+        && location.and_then(|value| original.join(value).ok()).as_ref() == Some(collection)
 }
 
 /// Which prop's text we're currently accumulating inside a `<response>`.
@@ -538,6 +578,54 @@ pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_redirect_requires_exact_same_resource() {
+        let original = url::Url::parse("https://dav.example.org/share/dir").unwrap();
+        let collection = url::Url::parse("https://dav.example.org/share/dir/").unwrap();
+        for status in [
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            reqwest::StatusCode::PERMANENT_REDIRECT,
+        ] {
+            for location in ["/share/dir/", "https://dav.example.org/share/dir/"] {
+                assert!(is_collection_redirect(
+                    status,
+                    Some(location),
+                    &original,
+                    &collection,
+                ));
+            }
+            for location in [
+                "/share/",
+                "/share/other/",
+                "https://other.example.org/share/dir/",
+                "http://dav.example.org/share/dir/",
+                "https://dav.example.org:8443/share/dir/",
+                "/share/dir/?token=unexpected",
+                "/share/dir/#fragment",
+                "https://user@dav.example.org/share/dir/",
+            ] {
+                assert!(!is_collection_redirect(
+                    status,
+                    Some(location),
+                    &original,
+                    &collection,
+                ));
+            }
+            assert!(!is_collection_redirect(
+                status,
+                None,
+                &original,
+                &collection,
+            ));
+        }
+        assert!(!is_collection_redirect(
+            reqwest::StatusCode::FOUND,
+            Some("/share/dir/"),
+            &original,
+            &collection,
+        ));
+    }
 
     // A Nextcloud-style multistatus: `d:` prefix, full-path hrefs, quoted etags,
     // one collection (the requested dir, dropped as self) + a subdir + a file.
