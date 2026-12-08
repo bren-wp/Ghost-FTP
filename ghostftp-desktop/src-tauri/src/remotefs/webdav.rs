@@ -170,6 +170,7 @@ enum Field {
     ContentLength,
     LastModified,
     Etag,
+    Status,
 }
 
 /// Parse a WebDAV `multistatus` (207) body into directory entries, resolving each
@@ -197,9 +198,12 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
     // Per-response accumulators.
     let mut href: Option<String> = None;
     let mut is_collection = false;
-    let mut size: u64 = 0;
+    let mut size: Option<u64> = None;
     let mut etag: Option<String> = None;
     let mut modified: Option<i64> = None;
+    let mut successful_propstat = false;
+    let mut propstat_status: Option<u16> = None;
+    let mut previous_props = None;
 
     let mut in_resourcetype = false;
     let mut capture: Option<Field> = None;
@@ -224,9 +228,28 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                     b"response" => {
                         href = None;
                         is_collection = false;
-                        size = 0;
+                        size = None;
                         etag = None;
                         modified = None;
+                        successful_propstat = false;
+                        propstat_status = None;
+                        previous_props = None;
+                    }
+                    b"propstat" => {
+                        anyhow::ensure!(previous_props.is_none(), "nested WebDAV propstat");
+                        previous_props = Some((
+                            is_collection,
+                            size,
+                            etag.take(),
+                            modified.take(),
+                        ));
+                        is_collection = false;
+                        size = None;
+                        propstat_status = None;
+                    }
+                    b"status" => {
+                        capture = Some(Field::Status);
+                        buf.clear();
                     }
                     b"href" => {
                         capture = Some(Field::Href);
@@ -292,7 +315,7 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                         // Only overwrite on a real value: a 404 propstat block
                         // re-declares the prop empty and must not clobber the 200.
                         if let Ok(n) = buf.trim().parse::<u64>() {
-                            size = n;
+                            size = Some(n);
                         }
                         capture = None;
                     }
@@ -309,30 +332,74 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                         }
                         capture = None;
                     }
+                    b"status" => {
+                        let code = buf
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|code| code.parse::<u16>().ok())
+                            .context("invalid WebDAV status")?;
+                        if previous_props.is_some() {
+                            anyhow::ensure!(
+                                propstat_status.replace(code).is_none(),
+                                "duplicate WebDAV propstat status"
+                            );
+                        } else {
+                            anyhow::ensure!(
+                                (200..300).contains(&code),
+                                "WebDAV resource status {code} prevents a complete listing"
+                            );
+                        }
+                        capture = None;
+                    }
+                    b"propstat" => {
+                        let (old_collection, old_size, old_etag, old_modified) = previous_props
+                            .take()
+                            .context("WebDAV propstat ended without a start")?;
+                        let code = propstat_status
+                            .take()
+                            .context("missing WebDAV propstat status")?;
+                        if (200..300).contains(&code) {
+                            successful_propstat = true;
+                            is_collection |= old_collection;
+                            size = size.or(old_size);
+                            etag = etag.take().or(old_etag);
+                            modified = modified.or(old_modified);
+                        } else {
+                            // Failed properties must never replace successful metadata.
+                            is_collection = old_collection;
+                            size = old_size;
+                            etag = old_etag;
+                            modified = old_modified;
+                        }
+                    }
                     b"resourcetype" => in_resourcetype = false,
                     b"response" => {
+                        anyhow::ensure!(
+                            successful_propstat && previous_props.is_none(),
+                            "WebDAV response lacks successful property metadata"
+                        );
                         response_count += 1;
                         anyhow::ensure!(
                             response_count <= MAX_WEBDAV_RESPONSES,
                             "WebDAV response count limit exceeded"
                         );
                         if let Some(h) = href.take() {
-                            if let Some((entry_path, name)) = href_to_path(&h, base_path) {
-                                if entry_path != request_norm {
-                                    out.push(DirEntry {
-                                        name,
-                                        path: entry_path,
-                                        kind: if is_collection {
-                                            FileKind::Directory
-                                        } else {
-                                            FileKind::File
-                                        },
-                                        size,
-                                        modified,
-                                        mode: None,
-                                        etag: etag.take(),
-                                    });
-                                }
+                            let (entry_path, name) = href_to_path(&h, base_path)
+                                .context("WebDAV listing contains an invalid or out-of-root href")?;
+                            if entry_path != request_norm {
+                                out.push(DirEntry {
+                                    name,
+                                    path: entry_path,
+                                    kind: if is_collection {
+                                        FileKind::Directory
+                                    } else {
+                                        FileKind::File
+                                    },
+                                    size: size.unwrap_or(0),
+                                    modified,
+                                    mode: None,
+                                    etag: etag.take(),
+                                });
                             }
                         } else {
                             return Err(anyhow!("invalid WebDAV response: missing href"));
@@ -604,6 +671,24 @@ mod tests {
             "/"
         )
         .is_err());
+    }
+
+    #[test]
+    fn rejects_failed_resources_and_invalid_href_in_complete_xml() {
+        let failed = APACHE.replace("HTTP/1.1 200 OK", "HTTP/1.1 403 Forbidden");
+        assert!(parse_multistatus(&failed, "/share/", "/").is_err());
+        let invalid = APACHE.replace("/share/notes.txt", "/share/%2e%2e/notes.txt");
+        assert!(parse_multistatus(&invalid, "/share/", "/").is_err());
+        let failed_prop = NEXTCLOUD.replace(
+            "<d:getcontentlength/></d:prop>",
+            "<d:getcontentlength>9999</d:getcontentlength></d:prop>",
+        );
+        let entries =
+            parse_multistatus(&failed_prop, "/remote.php/dav/files/alice/", "/docs").unwrap();
+        assert_eq!(
+            entries.iter().find(|e| e.name == "report final.pdf").unwrap().size,
+            2048
+        );
     }
 
     #[test]
