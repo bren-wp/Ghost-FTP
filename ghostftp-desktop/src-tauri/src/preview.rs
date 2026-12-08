@@ -54,6 +54,7 @@ const GLOBAL_PREVIEW_CONCURRENCY: usize = 4;
 /// caching a little larger keeps a Retina grid crisp and lets list/detail rows
 /// reuse the same artifact without a re-fetch.
 const THUMB_MAX_EDGE: u32 = 160;
+const MAX_CACHED_PNG_BYTES: u64 = 512 * 1024;
 
 /// Owns the thumbnail cache dir and the per-connection fetch gates. One instance
 /// lives in `AppState`.
@@ -63,6 +64,7 @@ pub struct PreviewManager {
     /// concurrency cap.
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     pipeline: Arc<Semaphore>,
+    cache_commit: Mutex<()>,
 }
 
 impl PreviewManager {
@@ -73,6 +75,7 @@ impl PreviewManager {
             cache_dir,
             gates: Mutex::new(HashMap::new()),
             pipeline: Arc::new(Semaphore::new(GLOBAL_PREVIEW_CONCURRENCY)),
+            cache_commit: Mutex::new(()),
         }
     }
 
@@ -114,12 +117,14 @@ impl PreviewManager {
         let file = self.cache_file(&key);
 
         // Cache hit: the index knows the key *and* the file is still on disk.
-        if db.thumb_touch(&key).unwrap_or(false) {
-            if let Ok(bytes) = tokio::fs::read(&file).await {
-                return Ok(b64(&bytes));
+        {
+            let _cache = self.cache_commit.lock().await;
+            if db.thumb_touch(&key).unwrap_or(false) {
+                if let Ok(bytes) = read_cached_png(&file).await {
+                    return Ok(b64(&bytes));
+                }
+                // Missing or oversized cache entries are regenerated.
             }
-            // Index/file drift (cache dir cleared out-of-band) — fall through and
-            // regenerate; thumb_record below re-asserts the row.
         }
 
         // Bound the entire read/decode pipeline, including concurrent sessions.
@@ -148,12 +153,23 @@ impl PreviewManager {
         .context("thumbnail decode task")??;
 
         // Cache: write atomically, index, then evict LRU down to budget.
+        let _cache = self.cache_commit.lock().await;
+        anyhow::ensure!(
+            png.len() as u64 <= MAX_CACHED_PNG_BYTES,
+            "encoded thumbnail exceeds cache limit"
+        );
         self.write_atomic(&file, &png).await?;
-        let evicted = db
-            .thumb_record(&key, session_id, png.len() as u64, CACHE_BUDGET_BYTES)
-            .unwrap_or_default();
+        let evicted = match db.thumb_record(&key, session_id, png.len() as u64, CACHE_BUDGET_BYTES) {
+            Ok(evicted) => evicted,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&file).await;
+                return Err(error).context("record thumbnail cache entry");
+            }
+        };
         for k in evicted {
-            let _ = tokio::fs::remove_file(self.cache_file(&k)).await;
+            if valid_cache_key(&k) {
+                let _ = tokio::fs::remove_file(self.cache_file(&k)).await;
+            }
         }
 
         Ok(b64(&png))
@@ -162,19 +178,27 @@ impl PreviewManager {
     /// Drop every cached thumbnail for a session (its connection was removed).
     #[allow(dead_code)]
     pub async fn clear_session(&self, db: &crate::db::Db, session_id: &str) {
+        let _cache = self.cache_commit.lock().await;
         for k in db.thumb_clear_session(session_id).unwrap_or_default() {
-            let _ = tokio::fs::remove_file(self.cache_file(&k)).await;
+            if valid_cache_key(&k) {
+                let _ = tokio::fs::remove_file(self.cache_file(&k)).await;
+            }
         }
-        self.gates.lock().await.remove(session_id);
+        // Never split an active gate while a decoder still owns a permit.
+        self.gates
+            .lock()
+            .await
+            .retain(|_, gate| Arc::strong_count(gate) > 1);
     }
 
     /// Write `bytes` to `dest` via a uniquely-named temp file + rename, so two
     /// concurrent fetches of the same key can't half-write each other's file.
     async fn write_atomic(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
         let tmp = self.cache_dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        tokio::fs::write(&tmp, bytes)
-            .await
-            .with_context(|| format!("write thumb temp {}", tmp.display()))?;
+        if let Err(error) = tokio::fs::write(&tmp, bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(error).with_context(|| format!("write thumb temp {}", tmp.display()));
+        }
         match tokio::fs::rename(&tmp, dest).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -183,6 +207,25 @@ impl PreviewManager {
             }
         }
     }
+}
+
+fn valid_cache_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+async fn read_cached_png(path: &Path) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    anyhow::ensure!(file.metadata().await?.is_file(), "invalid cached thumbnail");
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHED_PNG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_CACHED_PNG_BYTES && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "invalid cached thumbnail"
+    );
+    Ok(bytes)
 }
 
 /// The cache filename stem: a hex SHA-256 over the invalidation-relevant inputs.
@@ -586,6 +629,28 @@ mod tests {
     #[test]
     fn downscale_rejects_non_image_bytes() {
         assert!(downscale_png(b"not an image at all", 160).is_err());
+    }
+
+    #[tokio::test]
+    async fn cache_read_rejects_oversized_and_non_png_files() {
+        let path = std::env::temp_dir().join(format!("ghostftp-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, tiny_png()).unwrap();
+        assert_eq!(read_cached_png(&path).await.unwrap(), tiny_png());
+        std::fs::write(&path, b"not png").unwrap();
+        assert!(read_cached_png(&path).await.is_err());
+        let mut oversized = tiny_png();
+        oversized.resize(MAX_CACHED_PNG_BYTES as usize + 1, 0);
+        std::fs::write(&path, oversized).unwrap();
+        assert!(read_cached_png(&path).await.is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cache_keys_cannot_escape_thumbnail_directory() {
+        assert!(valid_cache_key(&cache_key("session", "/image", 160, "1")));
+        assert!(!valid_cache_key("../user-data"));
+        assert!(!valid_cache_key(&"A".repeat(64)));
+        assert!(!valid_cache_key(&"g".repeat(64)));
     }
 
     #[test]

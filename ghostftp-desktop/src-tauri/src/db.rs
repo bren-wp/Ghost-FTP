@@ -1351,28 +1351,33 @@ impl Db {
         bytes: u64,
         budget_bytes: u64,
     ) -> Result<Vec<String>> {
+        anyhow::ensure!(bytes <= budget_bytes, "thumbnail exceeds cache budget");
+        let bytes = i64::try_from(bytes).context("thumbnail size exceeds SQLite range")?;
         let now = now_ms();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO thumb_cache (key, session_id, bytes, created_ms, used_ms)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(key) DO UPDATE SET bytes = excluded.bytes, used_ms = excluded.used_ms",
-            rusqlite::params![key, session_id, bytes as i64, now],
+            rusqlite::params![key, session_id, bytes, now],
         )?;
 
         let total: i64 =
-            conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM thumb_cache", [], |r| {
+            tx.query_row("SELECT COALESCE(SUM(bytes), 0) FROM thumb_cache", [], |r| {
                 r.get(0)
             })?;
-        if (total as u64) <= budget_bytes {
+        let total = u64::try_from(total).context("negative thumbnail cache total")?;
+        if total <= budget_bytes {
+            tx.commit()?;
             return Ok(Vec::new());
         }
 
         // Evict oldest-used first, but never the row we just wrote.
-        let mut over = total as u64 - budget_bytes;
+        let mut over = total - budget_bytes;
         let mut evicted = Vec::new();
-        let mut stmt = conn
-            .prepare("SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC")?;
+        let mut stmt = tx
+            .prepare("SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC, key ASC")?;
         let victims: Vec<(String, i64)> = stmt
             .query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1381,10 +1386,12 @@ impl Db {
             if over == 0 {
                 break;
             }
-            conn.execute("DELETE FROM thumb_cache WHERE key = ?1", [&k])?;
-            over = over.saturating_sub(b as u64);
+            tx.execute("DELETE FROM thumb_cache WHERE key = ?1", [&k])?;
+            over = over.saturating_sub(u64::try_from(b).context("negative thumbnail size")?);
             evicted.push(k);
         }
+        anyhow::ensure!(over == 0, "thumbnail cache budget could not be satisfied");
+        tx.commit()?;
         Ok(evicted)
     }
 
@@ -1919,6 +1926,25 @@ mod tests {
         assert_eq!(all["appTheme"], "\"tokyo\"");
         assert_eq!(all["accentColor"], "\"#ff0000\"");
         assert_eq!(all["terminalFontSize"], "13");
+    }
+
+    #[test]
+    fn thumbnail_eviction_failure_rolls_back_insert_and_preserves_old_rows() {
+        let db = Db::open_in_memory().unwrap();
+        db.thumb_record("old", "session", 60, 100).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_thumb_delete BEFORE DELETE ON thumb_cache
+                 BEGIN SELECT RAISE(ABORT, 'injected eviction failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(db.thumb_record("new", "session", 60, 100).is_err());
+        assert!(db.thumb_touch("old").unwrap());
+        assert!(!db.thumb_touch("new").unwrap());
+        assert!(db.thumb_record("oversize", "session", 101, 100).is_err());
+        assert!(!db.thumb_touch("oversize").unwrap());
     }
 
     #[test]

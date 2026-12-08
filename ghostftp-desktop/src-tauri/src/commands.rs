@@ -1082,14 +1082,30 @@ pub async fn read_file_preview(session_id: String, path: String) -> Result<Strin
         return Err("preview is only supported for local files".into());
     }
     let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
         let meta = std::fs::metadata(&path)?;
-        if meta.len() > MAX_PREVIEW_BYTES {
+        if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or oversized preview file",
+            ));
+        }
+        let file = std::fs::File::open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid preview file",
+            ));
+        }
+        let mut data = Vec::new();
+        file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_PREVIEW_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "file too large for preview",
             ));
         }
-        std::fs::read(&path)
+        Ok(data)
     })
     .await
     .map_err(err)?
