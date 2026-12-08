@@ -18,12 +18,23 @@ const create = initializer => {
 };
 const calls = { disconnect: [], health: [], connect: [], terminal: [], info: [], errors: [] };
 let close, probe;
+let persistedProfiles, saveFailureId, reorderFailure, listFailure;
 const ipc = {
   disconnect: sid => { calls.disconnect.push(sid); return close.promise; },
   checkSessionHealth: sid => { calls.health.push(sid); return probe.promise; },
   connect: async id => { calls.connect.push(id); return "replacement"; },
   bridgeSetActiveSession: async () => {},
-  listProfiles: async () => state.profiles,
+  listProfiles: async () => {
+    if (listFailure) throw listFailure;
+    return persistedProfiles ?? state.profiles;
+  },
+  saveProfile: async p => {
+    if (p.id === saveFailureId) throw Error("save failed");
+    persistedProfiles = (persistedProfiles ?? state.profiles).map(old => old.id === p.id ? p : old);
+  },
+  reorderProfiles: async () => {
+    if (reorderFailure) throw reorderFailure;
+  },
 };
 const toast = { info: (...args) => calls.info.push(args), success: () => {} };
 const toastError = (...args) => calls.errors.push(args);
@@ -38,12 +49,18 @@ function deferred() {
 export function reset() {
   for (const key of Object.keys(calls)) calls[key].length = 0;
   close = deferred(); probe = deferred();
+  persistedProfiles = undefined; saveFailureId = undefined;
+  reorderFailure = undefined; listFailure = undefined;
   useConnections.setState({
     profiles: [{ id: "p", name: "Site", protocol: "sftp" }],
     sessions: [{ sessionId: "s", profileId: "p", health: "healthy" }],
     activeSessionId: "s", activeProfileId: "p", connecting: false, error: null,
   });
-  return { calls, close, probe, store: useConnections };
+  return { calls, close, probe, store: useConnections,
+    failSave: id => { saveFailureId = id; },
+    failReorder: error => { reorderFailure = error; },
+    failList: error => { listFailure = error; },
+  };
 }
 `;
 const { outputText, diagnostics } = ts.transpileModule(harness + source.slice(begin), {
@@ -97,4 +114,25 @@ test("connect requested during teardown waits and opens a fresh session", async 
   assert.deepEqual(calls.health, ["replacement"]);
   probe.resolve({ healthy: true });
   await Promise.resolve();
+});
+
+test("partial group save refreshes committed profiles and propagates the original failure", async () => {
+  const { store, failSave } = reset();
+  store.setState({ profiles: [{id:"p", group:"old"}, {id:"q", group:"old"}] });
+  failSave("q");
+  await assert.rejects(store.getState().saveProfiles([{id:"p", group:"new"}, {id:"q", group:"new"}]), /save failed/);
+  assert.deepEqual(store.getState().profiles, [{id:"p", group:"new"}, {id:"q", group:"old"}]);
+});
+test("failed reorder reloads the committed group change", async () => {
+  const { store, failReorder } = reset();
+  failReorder(Error("reorder failed"));
+  await assert.rejects(store.getState().reorderProfiles(["p"], {id:"p", group:"new"}), /reorder failed/);
+  assert.equal(store.getState().profiles[0].group, "new");
+});
+test("failed recovery read never masks the original profile mutation error", async () => {
+  const { store, failSave, failList, calls } = reset();
+  failSave("p");
+  failList(Error("read failed"));
+  await assert.rejects(store.getState().saveProfiles([{id:"p", group:"new"}]), /save failed/);
+  assert.equal(calls.errors.length, 1);
 });

@@ -154,3 +154,17 @@ CI now parses the production desktop and shared file-ui TS/TSX sources, emits JS
 | On-demand Free up space | SyncSettings → virtualFsFreeUpSpace → virtualfs_free_up_space → virtual filesystem | Eviction used only render-state guard, could overlap a pair mutation; shares synchronous per-row mutation gate now. | NOT RUN (Windows feature builds) | N/A for native Windows-only on-demand provider |
 
 Existing check-sync-ordering suite extended with source contracts; no claim of native mirror/eviction execution. The static inventory is bound to the exact checked-out Git HEAD.
+
+## v1.0.1 — Site Manager, File Manager and Transfer Center increment
+
+Baseline `75660ad8c368847e71cd7be3ee9e16fa1b6f8b8a`: #5160 frontend and inventory passed, native Rust job canceled by superseding commit; #5161 frontend and workspace tests passed at first observation (remaining checks running).
+
+| Control | UI → IPC → native route | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Export Sites | SiteManagerDialog → native save picker → exportProfiles → commands::export_profiles | Shared action gate prevents duplicate picker and overlap with site mutations | NOT RUN | NOT RUN |
+| Site bandwidth Apply limit | SiteBandwidthLimit → transferProfileThrottle → commands::transfer_profile_throttle | Synchronous write guard; IPC rejection unlocks retry | NOT RUN | NOT RUN |
+| Group rename / reorder | connectionsStore.saveProfiles/reorderProfiles → save_profile/reorder_profiles | Partial durable writes now trigger reload, preserve original rejection; missing re-home target rejected. Not an atomic multi-profile transaction. | NOT RUN | NOT RUN |
+| Add file / folder transfer and Export History | TransferCenterDialog → native picker → enqueueUploads/exportHistory → start_upload/export_transfer_history | Common synchronous picker gate held through native operation; cancellation and errors release; existing session identity check retained | NOT RUN | NOT RUN |
+| File permissions / duplicate | shared FilePane → fileUiAdapter → chmodPath/duplicate | Chmod hidden unless capabilities explicitly permit it; delayed duplicate failure cannot overwrite another directory's error | NOT RUN | NOT RUN |
+
+Three actual connection-store failure/recovery regressions added to the existing test suite. No destructive history clearing, credential changes or layout redesign. Full runtime coverage remains open.

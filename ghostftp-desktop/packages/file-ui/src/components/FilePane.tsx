@@ -845,7 +845,7 @@ export function FilePane({
     if (
       single?.kind === "file" &&
       sessionId !== LOCAL_SESSION &&
-      caps?.canChmod !== false
+      caps?.canChmod === true
     ) {
       items.push({
         label: "Change permissions (chmod)…",
@@ -917,7 +917,7 @@ export function FilePane({
       await fs.duplicate(sessionId, entry.path, entry.kind);
       await load(path);
     } catch (e) {
-      setError(errorText(e));
+      if (isCurrentScope()) setError(errorText(e));
     }
   };
 

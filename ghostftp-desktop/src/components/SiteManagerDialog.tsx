@@ -42,7 +42,7 @@ interface Props {
 }
 
 type View = "all" | "favorites" | "recent" | "bookmarks" | string;
-type Action = "save" | "test" | "connect" | "duplicate" | "delete" | "favorite" | null;
+type Action = "save" | "test" | "connect" | "duplicate" | "delete" | "favorite" | "export" | null;
 
 
 const DIRECT_EDIT_PROTOCOLS = new Set<Protocol>(["sftp", "ftp", "ftps"]);
@@ -187,7 +187,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
 
   const select = (id: string) => {
     if (id === selectedId) return;
-    if (editing || action) {
+    if (editing || actionRef.current) {
       toast.info("Finish editing", "Save or cancel changes before selecting a different site.");
       return;
     }
@@ -277,6 +277,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
       toast.info("Nothing to export", "Create or import a site profile first.");
       return;
     }
+    if (editing || !beginAction("export")) return;
     try {
       const path = await saveDialog({
         title: "Export Ghost FTP sites",
@@ -288,6 +289,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
       toast.success("Sites exported", `${count} profile${count === 1 ? "" : "s"} saved securely without credentials.`);
     } catch (error) {
       toastError(error, "Couldn't export sites");
+    } finally {
+      endAction();
     }
   };
 
@@ -432,6 +435,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
               <button
                 type="button"
                 className="ghost-mini-button"
+                disabled={Boolean(action) || editing}
                 onClick={() => void exportSites()}
               >
                 <Upload size={14} /> Export
@@ -866,6 +870,7 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
   const [saved, setSaved] = useState<number | null>(null);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  const saveInFlight = useRef(false);
   const [loadError, setLoadError] = useState(false);
   useEffect(() => {
     let active = true;
@@ -883,7 +888,8 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
   const rate = Number(value);
   const valid = value.trim() !== "" && Number.isSafeInteger(rate) && rate >= 0 && rate <= 1048576;
   const save = async () => {
-    if (busy || disabled || saved === null || !valid || rate === saved) return;
+    if (saveInFlight.current || busy || disabled || saved === null || !valid || rate === saved) return;
+    saveInFlight.current = true;
     setBusy(true);
     try {
       const confirmed = await ipc.transferProfileThrottle(profileId, rate);
@@ -893,6 +899,7 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
     } catch (error) {
       toastError(error, "Couldn't save site bandwidth limit");
     } finally {
+      saveInFlight.current = false;
       setBusy(false);
     }
   };

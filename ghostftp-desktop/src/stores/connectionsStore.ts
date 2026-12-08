@@ -148,16 +148,39 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   },
 
   saveProfiles: async (ps) => {
-    for (const p of ps) await ipc.saveProfile(p);
+    try {
+      for (const p of ps) await ipc.saveProfile(p);
+    } catch (error) {
+      // Earlier writes may already be durable. Reflect the actual native
+      // snapshot rather than leaving stale group names after a partial save.
+      try {
+        await get().loadProfiles();
+      } catch (refreshError) {
+        toastError(refreshError, "Couldn't refresh saved sites");
+      }
+      throw error;
+    }
     await get().loadProfiles();
   },
 
   reorderProfiles: async (ids, groupChange) => {
-    if (groupChange) {
-      const p = get().profiles.find((x) => x.id === groupChange.id);
-      if (p) await ipc.saveProfile({ ...p, group: groupChange.group });
+    try {
+      if (groupChange) {
+        const p = get().profiles.find((x) => x.id === groupChange.id);
+        if (!p) throw new Error("The selected site is no longer available.");
+        await ipc.saveProfile({ ...p, group: groupChange.group });
+      }
+      await ipc.reorderProfiles(ids);
+    } catch (error) {
+      // Re-homing and reordering are separate native commits. Never claim
+      // rollback, and reload even when the second operation failed.
+      try {
+        await get().loadProfiles();
+      } catch (refreshError) {
+        toastError(refreshError, "Couldn't refresh saved sites");
+      }
+      throw error;
     }
-    await ipc.reorderProfiles(ids);
     await get().loadProfiles();
   },
 
