@@ -228,8 +228,8 @@ export const ipc = {
     signal: string
   ) => invoke<string>("preview_thumbnail", { sessionId, path, fileSize, signal }),
 
-  openTerminal: (sessionId: SessionId, cols: number, rows: number) =>
-    invoke<string>("open_terminal", { sessionId, cols, rows }),
+  openTerminal: (sessionId: SessionId, cols: number, rows: number, requestId: string) =>
+    invoke<string>("open_terminal", { sessionId, cols, rows, requestId }),
 
   terminalWrite: (terminalId: string, data: string) =>
     invoke<void>("terminal_write", { terminalId, data }),

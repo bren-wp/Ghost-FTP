@@ -1120,6 +1120,7 @@ pub async fn open_terminal(
     session_id: String,
     cols: u32,
     rows: u32,
+    request_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -1131,7 +1132,11 @@ pub async fn open_terminal(
         .get_ssh(&session_id)
         .await
         .ok_or_else(|| "FTP sessions have no shell".to_string())?;
-    state.ptys.open(&ssh, cols, rows, app).await.map_err(err)
+    state
+        .ptys
+        .open(&ssh, cols, rows, request_id, app)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]

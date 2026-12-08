@@ -839,11 +839,13 @@ import type { FileKind } from "@ghostftp/file-ui";
 
 export interface TerminalDataEvent {
   terminalId: string;
+  requestId: string;
   data: string;
 }
 
 export interface TerminalExitEvent {
   terminalId: string;
+  requestId: string;
   code: number | null;
 }
 

@@ -94,6 +94,7 @@ enum PtyCommand {
 #[serde(rename_all = "camelCase")]
 struct TerminalDataEvent {
     terminal_id: String,
+    request_id: String,
     data: String,
 }
 
@@ -101,6 +102,7 @@ struct TerminalDataEvent {
 #[serde(rename_all = "camelCase")]
 struct TerminalExitEvent {
     terminal_id: String,
+    request_id: String,
     code: Option<i32>,
 }
 
@@ -126,9 +128,11 @@ impl PtyManager {
         session: &Arc<SshSession>,
         cols: u32,
         rows: u32,
+        request_id: String,
         app: AppHandle,
     ) -> Result<String> {
         validate_pty_size(cols, rows)?;
+        Uuid::parse_str(&request_id).map_err(|_| anyhow!("invalid terminal request ID"))?;
         // Reserve before opening the remote channel: concurrent opens cannot
         // bypass the terminal session limit.
         let slot = self
@@ -188,6 +192,7 @@ impl PtyManager {
                                         "terminal://data",
                                         TerminalDataEvent {
                                             terminal_id: id_for_task.clone(),
+                                            request_id: request_id.clone(),
                                             data: text,
                                         },
                                     );
@@ -200,6 +205,7 @@ impl PtyManager {
                                         "terminal://data",
                                         TerminalDataEvent {
                                             terminal_id: id_for_task.clone(),
+                                            request_id: request_id.clone(),
                                             data: text,
                                         },
                                     );
@@ -223,6 +229,7 @@ impl PtyManager {
                         "terminal://data",
                         TerminalDataEvent {
                             terminal_id: id_for_task.clone(),
+                            request_id: request_id.clone(),
                             data: tail.to_string(),
                         },
                     );
@@ -233,6 +240,7 @@ impl PtyManager {
                 "terminal://exit",
                 TerminalExitEvent {
                     terminal_id: id_for_task,
+                    request_id,
                     code: exit_code,
                 },
             );
@@ -283,6 +291,26 @@ impl PtyManager {
 #[cfg(test)]
 mod ipc_security_tests {
     use super::*;
+    #[test]
+    fn terminal_events_preserve_open_request_correlation() {
+        let request_id = Uuid::new_v4().to_string();
+        let data = serde_json::to_value(TerminalDataEvent {
+            terminal_id: "native-id".into(),
+            request_id: request_id.clone(),
+            data: "prompt".into(),
+        })
+        .unwrap();
+        let exit = serde_json::to_value(TerminalExitEvent {
+            terminal_id: "native-id".into(),
+            request_id: request_id.clone(),
+            code: Some(0),
+        })
+        .unwrap();
+        assert_eq!(data["requestId"], request_id);
+        assert_eq!(exit["requestId"], request_id);
+        assert_eq!(data["terminalId"], exit["terminalId"]);
+    }
+
     #[test]
     fn terminal_utf8_decoder_preserves_split_multibyte_output() {
         let mut decoder = Utf8OutputDecoder::default();

@@ -168,3 +168,11 @@ Baseline `75660ad8c368847e71cd7be3ee9e16fa1b6f8b8a`: #5160 frontend and inventor
 | File permissions / duplicate | shared FilePane → fileUiAdapter → chmodPath/duplicate | Chmod hidden unless capabilities explicitly permit it; delayed duplicate failure cannot overwrite another directory's error | NOT RUN | NOT RUN |
 
 Three actual connection-store failure/recovery regressions added to the existing test suite. No destructive history clearing, credential changes or layout redesign. Full runtime coverage remains open.
+
+## SSH Terminal startup correlation
+
+| Control | UI → IPC → native route | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Open shell / split / Open terminal here | terminalRegistry.acquirePane → ipc.openTerminal → commands::open_terminal → PtyManager::open | Native prompt and exit can precede IPC resolution. Fresh UUID request correlation carried by data/exit events; an early exit must not be overwritten by Ready or dispatch the initial command. Exited pane clears its native terminal ID. | NOT RUN | NOT RUN |
+
+Rust event serialization regression and frontend source contract added. This is not a real SSH timing test; native PTY closure and full keyboard/paste/resize acceptance remain open.
