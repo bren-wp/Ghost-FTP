@@ -237,12 +237,7 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                     }
                     b"propstat" => {
                         anyhow::ensure!(previous_props.is_none(), "nested WebDAV propstat");
-                        previous_props = Some((
-                            is_collection,
-                            size,
-                            etag.take(),
-                            modified.take(),
-                        ));
+                        previous_props = Some((is_collection, size, etag.take(), modified.take()));
                         is_collection = false;
                         size = None;
                         propstat_status = None;
@@ -384,8 +379,9 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                             "WebDAV response count limit exceeded"
                         );
                         if let Some(h) = href.take() {
-                            let (entry_path, name) = href_to_path(&h, base_path)
-                                .context("WebDAV listing contains an invalid or out-of-root href")?;
+                            let (entry_path, name) = href_to_path(&h, base_path).context(
+                                "WebDAV listing contains an invalid or out-of-root href",
+                            )?;
                             if entry_path != request_norm {
                                 out.push(DirEntry {
                                     name,
@@ -686,7 +682,11 @@ mod tests {
         let entries =
             parse_multistatus(&failed_prop, "/remote.php/dav/files/alice/", "/docs").unwrap();
         assert_eq!(
-            entries.iter().find(|e| e.name == "report final.pdf").unwrap().size,
+            entries
+                .iter()
+                .find(|e| e.name == "report final.pdf")
+                .unwrap()
+                .size,
             2048
         );
     }
