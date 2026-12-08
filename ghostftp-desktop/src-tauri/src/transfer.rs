@@ -1458,7 +1458,24 @@ impl TransferManager {
 
     async fn reset_for_new_run(&self, id: &str, repeat_size: Option<u64>) -> Result<()> {
         let _ledger = self.ledger_serial.lock().await;
-        let snapshot = {
+        let retry = if self.db.is_some() {
+            Some(
+                self.persisted_retry
+                    .lock()
+                    .await
+                    .get(id)
+                    .cloned()
+                    .context("Transfer recovery descriptor is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let priority = self
+            .priority_overrides()
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        {
             let mut transfers = self.transfers.lock().await;
             let transfer = transfers
                 .get_mut(id)
@@ -1470,18 +1487,36 @@ impl TransferManager {
                 ) || (repeat_size.is_some() && transfer.status == TransferStatus::Done),
                 "transfer is not eligible for this retry"
             );
+            let mut snapshot = transfer.clone();
             if let Some(size) = repeat_size {
-                transfer.size = size;
-                transfer.started_at = now_ts();
+                snapshot.size = size;
+                snapshot.started_at = now_ts();
             }
-            transfer.delta = None;
-            transfer.status = TransferStatus::Queued;
-            transfer.transferred = 0;
-            transfer.error = None;
-            transfer.retry_attempt = None;
-            transfer.clone()
-        };
-        self.persist_snapshot(snapshot, true).await;
+            snapshot.delta = None;
+            snapshot.status = TransferStatus::Queued;
+            snapshot.transferred = 0;
+            snapshot.error = None;
+            snapshot.retry_attempt = None;
+
+            // Unlike best-effort progress snapshots, admission must commit
+            // before a new worker or an in-memory Queued row can be published.
+            if let (Some(db), Some(retry)) = (&self.db, retry) {
+                let envelope = PersistedTransferEnvelope {
+                    schema: TRANSFER_LEDGER_SCHEMA,
+                    transfer: snapshot.clone(),
+                    retry,
+                    priority,
+                };
+                let payload = serde_json::to_string(&envelope)?;
+                db.transfer_ledger_upsert(id, &payload)
+                    .context("Could not save the transfer retry")?;
+            }
+            *transfer = snapshot;
+        }
+        self.persisted_at
+            .lock()
+            .await
+            .insert(id.to_owned(), Instant::now());
         Ok(())
     }
 

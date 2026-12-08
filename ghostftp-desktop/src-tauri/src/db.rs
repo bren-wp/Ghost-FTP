@@ -1153,6 +1153,21 @@ impl Db {
         Ok(())
     }
 
+    /// Inject an SQLite write failure without deleting the previous ledger row.
+    #[cfg(test)]
+    pub(crate) fn set_test_transfer_ledger_write_failure(&self, fail: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if fail {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_transfer_ledger_insert BEFORE INSERT ON transfer_ledger
+                 BEGIN SELECT RAISE(ABORT, 'injected ledger write failure'); END;",
+            )?;
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS fail_transfer_ledger_insert;")?;
+        }
+        Ok(())
+    }
+
     /// Load every durable transfer snapshot, newest first.
     pub fn transfer_ledger_list(&self) -> Result<Vec<(String, String, i64)>> {
         let conn = self.conn.lock().unwrap();

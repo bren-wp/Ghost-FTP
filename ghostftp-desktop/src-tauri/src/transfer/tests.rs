@@ -1032,6 +1032,66 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
 }
 
 #[tokio::test]
+async fn failed_retry_ledger_write_preserves_terminal_state_and_previous_payload() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "retry-write-failure";
+    mgr.persisted_retry.lock().await.insert(
+        id.into(),
+        PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        },
+    );
+    let mut original = terminal_race_test_row(id, TransferStatus::Error);
+    original.transferred = 512;
+    original.error = Some("previous failure".into());
+    mgr.insert(original.clone()).await;
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    for repeat_size in [None, Some(2048)] {
+        assert!(mgr.reset_for_new_run(id, repeat_size).await.is_err());
+        let current = mgr.snapshot(id).await.unwrap();
+        assert_eq!(current.status, original.status);
+        assert_eq!(current.size, original.size);
+        assert_eq!(current.transferred, original.transferred);
+        assert_eq!(current.error, original.error);
+        assert_eq!(current.started_at, original.started_at);
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(mgr.queue_state().await.waiting.is_empty());
+    }
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.reset_for_retry(id).await.unwrap();
+    let current = mgr.snapshot(id).await.unwrap();
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(current.status, TransferStatus::Queued);
+    assert_eq!(durable.transfer.status, current.status);
+    assert_eq!(durable.transfer.transferred, 0);
+    assert!(durable.transfer.error.is_none());
+}
+
+#[tokio::test]
+async fn durable_retry_requires_original_recovery_descriptor() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "missing-retry-descriptor";
+    mgr.insert(terminal_race_test_row(id, TransferStatus::Canceled))
+        .await;
+    assert!(mgr.reset_for_retry(id).await.is_err());
+    assert_eq!(
+        mgr.snapshot(id).await.unwrap().status,
+        TransferStatus::Canceled
+    );
+    assert!(mgr.queue_state().await.waiting.is_empty());
+    assert!(db.transfer_ledger_list().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn concurrent_user_retries_only_allow_one_terminal_to_queued_reset() {
     let mgr = Arc::new(TransferManager::new());
     mgr.insert(terminal_race_test_row("one-retry", TransferStatus::Error))
