@@ -141,3 +141,7 @@ Extended existing CI source-contract checks. They do not prove native runtime be
 | Agent editor upload acknowledgement | BuiltinCodeEditor / external watcher → EditManager upload_from → Agent WriteChunk / Stat | FAIL: empty save previously sent no write, accepted any Written count; now explicitly truncates empty destination, validates every acknowledgement and final source/destination length | NOT RUN | NOT RUN |
 
 The Agent editor change checks lengths, not cryptographic source identity or atomic remote promotion. Other editor providers still require separate failure/conflict acceptance. Existing native tests extended; new CI pending.
+
+## Per-control inventory and runtime evidence
+
+CI now parses the production desktop and shared file-ui TS/TSX sources, emits JSX controls and event expressions, direct IPC call sites, literal keyboard listener locations, typed IPC wrappers and registered Rust handlers into the `GhostFTP-Functional-Control-Inventory` artifact. It rejects unregistered literal commands or unknown direct wrapper calls. Indirect handlers, store actions and dynamic behavior require trace review; the inventory deliberately defaults both native platform statuses to NOT_RUN. Same-file IPC candidates are not claimed as resolved per-control dataflow. The actual cloud wizard callbacks are additionally exercised with mocked delayed IPC and picker results (double click, cross-action exclusion, rejection, retry, stale verification and picker isolation); native endpoint/UI execution remains pending.
