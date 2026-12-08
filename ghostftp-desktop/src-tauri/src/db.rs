@@ -493,7 +493,9 @@ impl Db {
     /// Independent, lifetime ownership of the desktop transfer engine and
     /// scheduler. Acquire before applying staged restores or opening the DB.
     pub(crate) fn transfer_engine_lock_at(root: &Path) -> Result<RecoveryLock> {
-        let root = root.canonicalize().context("resolve transfer data directory")?;
+        let root = root
+            .canonicalize()
+            .context("resolve transfer data directory")?;
         Self::private_native_lock(&root.join("ghostftp.transfer-engine.lock"))
             .context("Could not acquire exclusive Ghost FTP transfer engine ownership")
     }
@@ -2155,10 +2157,8 @@ mod tests {
 
     #[test]
     fn transfer_owner_is_exclusive_but_allows_independent_recovery_transactions() {
-        let root = std::env::temp_dir().join(format!(
-            "ghostftp-transfer-owner-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-transfer-owner-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let owner = Db::transfer_engine_lock_at(&root).unwrap();
         assert!(Db::transfer_engine_lock_at(&root).is_err());
