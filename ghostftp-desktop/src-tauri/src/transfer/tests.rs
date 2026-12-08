@@ -1270,6 +1270,57 @@ async fn new_transfer_ledger_failure_prevents_live_admission() {
 }
 
 #[tokio::test]
+async fn pause_and_resume_require_durable_ledger_transition() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "pause-persistence";
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: "profile".into(),
+        destination_binding: None,
+        authorization: None,
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    mgr.admit_new_transfer(
+        &terminal_race_test_row(id, TransferStatus::Queued),
+        descriptor,
+    )
+    .await
+    .unwrap();
+    let gate = PauseGate::new();
+    mgr.pauses.lock().await.insert(id.into(), gate.clone());
+    mgr.waiting.lock().await.push_back(id.into());
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    assert!(mgr.commit_pause_state(id, true).await.is_err());
+    assert!(!gate.is_paused());
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Queued);
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.commit_pause_state(id, true).await.unwrap();
+    assert!(gate.is_paused());
+    mgr.update(id, |t| t.status = TransferStatus::Transferring)
+        .await;
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Paused);
+    let paused = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&paused[0].1).unwrap();
+    assert_eq!(durable.transfer.status, TransferStatus::Paused);
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    assert!(mgr.commit_pause_state(id, false).await.is_err());
+    assert!(gate.is_paused());
+    assert_eq!(db.transfer_ledger_list().unwrap(), paused);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.commit_pause_state(id, false).await.unwrap();
+    assert!(!gate.is_paused());
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Queued);
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(durable.transfer.status, TransferStatus::Queued);
+    assert!(mgr.commit_pause_state(id, false).await.is_err());
+}
+
+#[tokio::test]
 async fn durable_retry_requires_original_recovery_descriptor() {
     let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
     let mgr = TransferManager::with_db(db.clone());

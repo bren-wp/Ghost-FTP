@@ -1531,7 +1531,13 @@ impl TransferManager {
                 if is_terminal_transfer_status(transfer.status) {
                     return None;
                 }
+                let was_paused = transfer.status == TransferStatus::Paused;
                 f(transfer);
+                // Worker progress and dispatch callbacks must not erase a
+                // committed user pause before explicit resume opens its gate.
+                if was_paused && !is_terminal_transfer_status(transfer.status) {
+                    transfer.status = TransferStatus::Paused;
+                }
                 Some(transfer.clone())
             })
         };
@@ -2369,22 +2375,81 @@ impl TransferManager {
         Err(RestartFromPause.into())
     }
 
-    /// Pause a queued or transferring transfer. A running one parks at the
-    /// next chunk boundary; a queued one is skipped by admission until resumed.
-    pub async fn pause(&self, id: &str, app: &AppHandle) -> Result<()> {
-        match self.get(id).await.map(|t| t.status) {
-            Some(TransferStatus::Transferring) | Some(TransferStatus::Queued) => {}
-            _ => anyhow::bail!("transfer {id} is not running or queued"),
-        }
+    /// Persist the requested pause/resume state before changing the gate or
+    /// publishing success. Caller holds the transfer-scoped lifecycle gate.
+    async fn commit_pause_state(&self, id: &str, paused: bool) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
+        let _ledger = self.ledger_serial.lock().await;
+        // Hold queue membership stable through the commit. Admission uses
+        // waiting -> pauses; never invert this lock order.
+        let waiting = self.waiting.lock().await;
         let gate = self
             .pauses
             .lock()
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transfer {id} not found"))?;
-        gate.set(true);
-        self.update(id, |t| t.status = TransferStatus::Paused).await;
+            .context("Transfer pause gate is unavailable")?;
+        let mut snapshot = self.get(id).await.context("Transfer not found")?;
+        if paused {
+            anyhow::ensure!(
+                matches!(
+                    snapshot.status,
+                    TransferStatus::Queued | TransferStatus::Transferring
+                ),
+                "Transfer is not running or queued"
+            );
+            snapshot.status = TransferStatus::Paused;
+        } else {
+            anyhow::ensure!(
+                snapshot.status == TransferStatus::Paused,
+                "Transfer is not paused"
+            );
+            snapshot.status = if waiting.iter().any(|queued| queued == id) {
+                TransferStatus::Queued
+            } else {
+                TransferStatus::Transferring
+            };
+        }
+        if let Some(db) = &self.db {
+            let retry = self
+                .persisted_retry
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .context("Transfer recovery descriptor is unavailable")?;
+            let priority = self
+                .priority_overrides()
+                .get(id)
+                .copied()
+                .unwrap_or_default();
+            let envelope = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer: snapshot.clone(),
+                retry,
+                priority,
+            };
+            let payload = serde_json::to_string(&envelope)?;
+            db.transfer_ledger_upsert(id, &payload)
+                .context("Could not save transfer pause or resume")?;
+        }
+        self.transfers.lock().await.insert(id.to_owned(), snapshot);
+        gate.set(paused);
+        drop(waiting);
+        self.persisted_at
+            .lock()
+            .await
+            .insert(id.to_owned(), Instant::now());
+        self.failed_progress_at.lock().await.remove(id);
+        Ok(())
+    }
+
+    /// A running transfer parks at its next safe chunk boundary.
+    pub async fn pause(&self, id: &str, app: &AppHandle) -> Result<()> {
+        let _admission = self.transfer_admission()?;
+        let _retry = self.retry_serial.lock(id).await;
+        self.commit_pause_state(id, true).await?;
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
@@ -2392,35 +2457,14 @@ impl TransferManager {
         Ok(())
     }
 
-    /// Resume a paused transfer. Backends with byte-range support retain the
-    /// committed offset; unsupported backends are reset by the runner before
-    /// the next attempt. A queued transfer simply re-enters FIFO admission.
+    /// Resume a paused transfer without publishing a non-durable state.
     pub async fn resume(&self, id: &str, app: &AppHandle) -> Result<()> {
         let _admission = self.transfer_admission()?;
-        if self.get(id).await.map(|t| t.status) != Some(TransferStatus::Paused) {
-            anyhow::bail!("transfer {id} is not paused");
-        }
-        let still_queued = self.waiting.lock().await.iter().any(|x| x == id);
-        let gate = self
-            .pauses
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transfer {id} not found"))?;
-        self.update(id, |t| {
-            t.status = if still_queued {
-                TransferStatus::Queued
-            } else {
-                TransferStatus::Transferring
-            };
-        })
-        .await;
-        gate.set(false);
+        let _retry = self.retry_serial.lock(id).await;
+        self.commit_pause_state(id, false).await?;
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
-        // Wake admission waiters: a queued row may have become runnable.
         self.bump_queue(app).await;
         Ok(())
     }

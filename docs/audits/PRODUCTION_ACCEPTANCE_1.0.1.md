@@ -112,3 +112,6 @@ Inspect all persisted ledger rows before normalizing or pruning. Unreadable/unsu
 
 ### Real protocol stress extension
 Extended existing authenticated loopback network roundtrips from 1/4/8 to 1/4/8/16/32 independent workers, with full SHA-256 and length checks on Linux FTP/FTPS/SFTP and Windows FTP. Increased only disposable fixture capacity; no security policy bypass. Real full-queue 32-job test, actual 10,000-file transfer, >4 GiB opt-in, physical disk/network interruption and native service remain unverified.
+
+### Durable Pause/Resume control
+Per-transfer lifecycle gate serializes pause and resume with cancel, retry and finalization. A shared native transition commits the exact ledger snapshot before updating the row and pause gate; queued membership is held stable. Late worker progress/dispatch no longer overwrites a committed Paused status. Fault injection asserts both rejected pause and rejected resume preserve previous durable bytes and gate state, then verifies successful retry. Pause is still a chunk-boundary request, not proof every socket has already parked; full queue pause and native service persistence remain open.
