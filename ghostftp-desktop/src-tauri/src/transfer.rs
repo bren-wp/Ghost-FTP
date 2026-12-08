@@ -973,6 +973,8 @@ pub struct TransferManager {
     /// Throttle progress persistence to avoid turning a fast transfer into a
     /// high-frequency SQLite writer. State transitions still flush immediately.
     persisted_at: Mutex<HashMap<String, Instant>>,
+    /// Bound failed progress write attempts independently of successful writes.
+    failed_progress_at: Mutex<HashMap<String, Instant>>,
     /// Bumped on every queue change so admission waiters re-check their turn.
     queue_gen: watch::Sender<u64>,
     /// Global bandwidth cap every copy loop draws from per chunk.
@@ -1357,6 +1359,7 @@ impl TransferManager {
             pending_terminal: Mutex::new(HashMap::new()),
             retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
+            failed_progress_at: Mutex::new(HashMap::new()),
             queue_gen: watch::channel(0).0,
             bucket: Arc::new(TokenBucket::new()),
             profile_bandwidth,
@@ -1527,6 +1530,7 @@ impl TransferManager {
             .lock()
             .await
             .insert(id.to_owned(), Instant::now());
+        self.failed_progress_at.lock().await.remove(id);
         Ok(())
     }
 
@@ -1679,7 +1683,7 @@ impl TransferManager {
                 // Order the repaired event after any original terminal
                 // event and before a subsequent retry or cancellation.
                 let _retry = self.retry_serial.lock(&id).await;
-                self.reconcile_terminal(&id, Some(&app)).await;
+                let _ = self.reconcile_terminal(&id, Some(&app)).await;
             }
         }
     }
@@ -1758,10 +1762,19 @@ impl TransferManager {
 
         if !force {
             let now = Instant::now();
-            let persisted_at = self.persisted_at.lock().await;
-            if persisted_at
+            let committed = self.persisted_at.lock().await.get(&transfer.id).copied();
+            let failed = self
+                .failed_progress_at
+                .lock()
+                .await
                 .get(&transfer.id)
-                .is_some_and(|last| now.duration_since(*last) < TRANSFER_LEDGER_PROGRESS_INTERVAL)
+                .copied();
+            // Avoid hammering a full or unavailable disk on every chunk,
+            // without treating the failed attempt as a committed checkpoint.
+            if [committed, failed]
+                .into_iter()
+                .flatten()
+                .any(|last| now.duration_since(last) < TRANSFER_LEDGER_PROGRESS_INTERVAL)
             {
                 return;
             }
@@ -1791,21 +1804,29 @@ impl TransferManager {
             retry,
             priority,
         };
-        if let Ok(payload) = serde_json::to_string(&envelope) {
-            if db
-                .transfer_ledger_upsert(&envelope.transfer.id, &payload)
-                .is_ok()
-            {
-                // A failed write must never advance the successful-write
-                // throttle marker and suppress the next progress checkpoint.
-                self.persisted_at
-                    .lock()
-                    .await
-                    .insert(envelope.transfer.id.clone(), Instant::now());
-                if is_terminal_transfer_status(envelope.transfer.status) {
-                    self.prune_terminal_history().await;
-                }
+        let saved = serde_json::to_string(&envelope)
+            .ok()
+            .is_some_and(|payload| {
+                db.transfer_ledger_upsert(&envelope.transfer.id, &payload)
+                    .is_ok()
+            });
+        if saved {
+            self.persisted_at
+                .lock()
+                .await
+                .insert(envelope.transfer.id.clone(), Instant::now());
+            self.failed_progress_at
+                .lock()
+                .await
+                .remove(&envelope.transfer.id);
+            if is_terminal_transfer_status(envelope.transfer.status) {
+                self.prune_terminal_history().await;
             }
+        } else {
+            self.failed_progress_at
+                .lock()
+                .await
+                .insert(envelope.transfer.id.clone(), Instant::now());
         }
     }
 
@@ -1875,6 +1896,7 @@ impl TransferManager {
             let mut pauses = self.pauses.lock().await;
             let mut cancels = self.cancels.lock().await;
             let mut persisted_at = self.persisted_at.lock().await;
+            let mut failed_progress_at = self.failed_progress_at.lock().await;
             for id in &stale {
                 retry.remove(id);
                 persisted_retry.remove(id);
@@ -1882,6 +1904,7 @@ impl TransferManager {
                 pauses.remove(id);
                 cancels.remove(id);
                 persisted_at.remove(id);
+                failed_progress_at.remove(id);
                 self.priority_overrides().remove(id);
             }
         }

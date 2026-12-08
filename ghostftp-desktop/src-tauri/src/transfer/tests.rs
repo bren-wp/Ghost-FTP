@@ -1032,6 +1032,40 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
 }
 
 #[tokio::test]
+async fn failed_progress_checkpoint_keeps_commit_marker_and_bounds_retry_attempts() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "progress-write-failure";
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: "profile".into(),
+        destination_binding: None,
+        authorization: None,
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+    mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+    let before = db.transfer_ledger_list().unwrap();
+    let committed = Instant::now() - TRANSFER_LEDGER_PROGRESS_INTERVAL;
+    mgr.persisted_at.lock().await.insert(id.into(), committed);
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    row.transferred = 256;
+    mgr.persist_snapshot(row.clone(), true).await;
+    assert_eq!(mgr.persisted_at.lock().await.get(id), Some(&committed));
+    assert!(mgr.failed_progress_at.lock().await.contains_key(id));
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    // A forced lifecycle checkpoint bypasses progress backoff.
+    mgr.persist_snapshot(row, true).await;
+    assert!(!mgr.failed_progress_at.lock().await.contains_key(id));
+    assert!(mgr.persisted_at.lock().await[id] >= committed);
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(durable.transfer.transferred, 256);
+}
+
+#[tokio::test]
 async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_replay() {
     let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
     let mgr = TransferManager::with_db(db.clone());

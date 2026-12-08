@@ -92,3 +92,7 @@ Limitations: the pending map does not survive sudden process/power loss. If both
 Same-transfer finalization now holds the Retry/Cancel gate through event emission and old worker removal. Reconciliation acquires the same gate before taking the ledger lock. This prevents a repaired status from overtaking the first error event and an old finalizer from removing a newly registered worker after Retry. Different transfer IDs retain separate gates.
 
 Best-effort progress checkpoints now advance their throttle timestamp only after SQLite acknowledges the write. Previously an unsuccessful write advanced the marker and suppressed a subsequent checkpoint. The static security contract now checks the terminal reconciliation methods, admission gate and fault-injection regression names. Exact-head tests pending; this does not add durable cross-restart pending results or OS service support.
+
+## Failed progress checkpoint backoff
+
+Separate successful-checkpoint and failed-attempt timestamps ensure an unavailable/full disk is not hammered on every progress chunk. Failed writes preserve the last committed marker, and non-forced progress writes remain limited to the existing one-second interval. Forced lifecycle checkpoints bypass that interval. Added a SQLite failure-injection regression verifying the previous payload and committed timestamp survive failure, and a successful forced checkpoint clears the failure marker. This is a bounded retry policy, not measured performance acceptance.
