@@ -4,6 +4,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
@@ -155,6 +156,11 @@ pub struct ProfileStore {
     // Preserve the last recoverable snapshot until the user explicitly
     // repairs storage; never silently replace malformed files with [].
     recovery_required: Option<String>,
+    // Once promotion starts, an error may mean disk and memory differ.
+    // Block reads and further writes in this instance until reopened.
+    promotion_unconfirmed: AtomicBool,
+    #[cfg(test)]
+    fail_after_promotion: AtomicBool,
 }
 
 /// A crash after moving profiles.json aside, but before installing the new
@@ -302,15 +308,30 @@ impl ProfileStore {
             path,
             inner: Arc::new(Mutex::new(profiles)),
             recovery_required,
+            promotion_unconfirmed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_after_promotion: AtomicBool::new(false),
         })
     }
 
+    fn ensure_promotion_confirmed(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.promotion_unconfirmed.load(Ordering::Acquire),
+            "Profile save could not be confirmed. Restart Ghost FTP and verify saved sites before making further changes."
+        );
+        Ok(())
+    }
+
     pub async fn list(&self) -> Result<Vec<ConnectionProfile>> {
-        Ok(self.inner.lock().await.clone())
+        let current = self.inner.lock().await;
+        self.ensure_promotion_confirmed()?;
+        Ok(current.clone())
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<ConnectionProfile>> {
-        Ok(self.inner.lock().await.iter().find(|p| p.id == id).cloned())
+        let current = self.inner.lock().await;
+        self.ensure_promotion_confirmed()?;
+        Ok(current.iter().find(|p| p.id == id).cloned())
     }
 
     pub async fn upsert(&self, profile: ConnectionProfile) -> Result<()> {
@@ -402,6 +423,7 @@ impl ProfileStore {
     }
 
     fn write(&self, profiles: &[ConnectionProfile]) -> Result<()> {
+        self.ensure_promotion_confirmed()?;
         if let Some(reason) = &self.recovery_required {
             bail!("{reason}");
         }
@@ -476,6 +498,9 @@ impl ProfileStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error).context("inspect profile backup"),
         };
+        // From here, a failed operation may have changed the primary. Do
+        // not let another mutation publish a stale in-memory snapshot.
+        self.promotion_unconfirmed.store(true, Ordering::Release);
         if primary_exists {
             std::fs::rename(&self.path, &previous)
                 .context("preserve previous profile store without touching backup")?;
@@ -486,6 +511,10 @@ impl ProfileStore {
                     .context("profile promotion failed; previous store requires manual recovery")?;
             }
             return Err(error).context("promote complete profile store");
+        }
+        #[cfg(test)]
+        if self.fail_after_promotion.load(Ordering::Acquire) {
+            bail!("injected failure after profile promotion");
         }
         // A successfully promoted current store is now available. Keep the
         // immediate predecessor in .previous until .bak is safely installed.
@@ -517,6 +546,7 @@ impl ProfileStore {
                 .and_then(|dir| dir.sync_all())
                 .context("sync profile directory metadata")?;
         }
+        self.promotion_unconfirmed.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -993,6 +1023,41 @@ mod recovery_tests {
         assert_eq!(a.sort_order, Some(1));
         assert_eq!(b.group.as_deref(), Some("Old"));
         assert_eq!(b.sort_order, Some(0));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_profile_promotion_blocks_stale_reads_and_writes() {
+        let dir = temp_profile_dir();
+        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Site", "protocol": "sftp",
+            "host": "files.example.invalid", "port": 22,
+            "username": "operator", "auth": {"kind": "agent"}
+        }))
+        .unwrap();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        store.upsert(profile).await.unwrap();
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        store.fail_after_promotion.store(true, Ordering::Release);
+        assert!(store
+            .update_organization("p", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .is_err());
+        let promoted = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert_ne!(before, promoted);
+        assert!(store.list().await.is_err());
+        assert!(store.get("p").await.is_err());
+        assert!(store.delete("p").await.is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), promoted);
+        let previous = interrupted_profile_predecessor(&dir).unwrap().unwrap();
+        assert_eq!(std::fs::read(previous).unwrap(), before);
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        assert_eq!(
+            reopened.get("p").await.unwrap().unwrap().favorite,
+            Some(true)
+        );
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
