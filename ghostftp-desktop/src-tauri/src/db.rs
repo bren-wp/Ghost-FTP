@@ -156,6 +156,12 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE download_recovery ADD COLUMN destination_key TEXT;
      CREATE UNIQUE INDEX download_recovery_destination_idx
         ON download_recovery(destination_key) WHERE destination_key IS NOT NULL;",
+    // v11 — terminal result evidence. Never authorizes network replay.
+    "CREATE TABLE transfer_terminal_journal (
+        id         TEXT PRIMARY KEY,
+        payload    TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// A persisted per-file sync record — what the source looked like the last time
@@ -1153,6 +1159,66 @@ impl Db {
         Ok(())
     }
 
+    /// Preserve the first terminal intent. A conflicting result must never
+    /// replace an unresolved result, even if another writer races this one.
+    pub(crate) fn terminal_journal_begin(&self, id: &str, payload: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO transfer_terminal_journal (id, payload, created_ms)
+             VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![id, payload, now_ms()],
+        )?;
+        let existing: String = tx.query_row(
+            "SELECT payload FROM transfer_terminal_journal WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(existing == payload, "Conflicting terminal journal evidence");
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The terminal snapshot and retirement of its exact journal intent
+    /// commit together or neither does. Only called for live process results.
+    pub(crate) fn terminal_journal_commit(&self, id: &str, payload: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            tx.execute(
+                "DELETE FROM transfer_terminal_journal WHERE id = ?1 AND payload = ?2",
+                rusqlite::params![id, payload],
+            )? == 1,
+            "Terminal journal evidence changed"
+        );
+        tx.execute(
+            "INSERT INTO transfer_ledger (id, payload, updated_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_ms = excluded.updated_ms",
+            rusqlite::params![id, payload, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn terminal_journal_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM transfer_terminal_journal ORDER BY id")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        ids.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub(crate) fn terminal_journal_contains(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Inject an SQLite write failure without deleting the previous ledger row.
     #[cfg(test)]
     pub(crate) fn set_test_transfer_ledger_write_failure(&self, fail: bool) -> Result<()> {
@@ -1189,7 +1255,11 @@ impl Db {
 
     pub fn transfer_ledger_delete(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+        conn.execute(
+            "DELETE FROM transfer_ledger WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+            [id],
+        )?;
         Ok(())
     }
 
@@ -1199,6 +1269,8 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id FROM transfer_ledger
+              WHERE NOT EXISTS (SELECT 1 FROM transfer_terminal_journal
+                                WHERE transfer_terminal_journal.id = transfer_ledger.id)
               ORDER BY updated_ms DESC, id ASC
               LIMIT -1 OFFSET ?1",
         )?;
@@ -1207,7 +1279,11 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         for id in stale {
-            conn.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+            conn.execute(
+            "DELETE FROM transfer_ledger WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+            [id],
+        )?;
         }
         Ok(())
     }

@@ -967,6 +967,9 @@ pub struct TransferManager {
     /// Actual terminal results awaiting durable persistence. Never replay
     /// network work to repair a failed local ledger write.
     pending_terminal: Mutex<HashMap<String, Transfer>>,
+    /// Journal evidence from an earlier process is not live authorization.
+    restart_terminal: HashSet<String>,
+    terminal_journal_unavailable: bool,
     /// Serialize Retry and Cancel for the same transfer without blocking
     /// unrelated transfers on slow network preparation or vault I/O.
     retry_serial: RetryGates,
@@ -1066,6 +1069,7 @@ fn safe_transfer_failure(error: &anyhow::Error) -> &'static str {
 
 // Preserve the intentionally actionable own-process recovery status verbatim.
 // Unlike a remote error, this is a fixed internal literal with no secrets.
+const RESTART_TERMINAL_MESSAGE: &str = "A previous transfer has unresolved final status evidence. Verify the destination before starting a new transfer.";
 const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final status could not be saved. Keep Ghost FTP open until the status is saved; do not retry yet.";
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
 
@@ -1246,9 +1250,18 @@ impl TransferManager {
         let mut persisted_retry = HashMap::new();
         let mut queue_priorities = HashMap::new();
         let mut recovered_retry = HashSet::new();
+        let mut restart_terminal = HashSet::new();
+        let mut terminal_journal_unavailable = false;
         let profile_bandwidth = Arc::new(ProfileBandwidth::from_db(db.as_deref()));
 
         if let Some(store) = db.as_ref() {
+            match store.terminal_journal_ids() {
+                Ok(ids) => restart_terminal.extend(ids),
+                Err(_) => {
+                    terminal_journal_unavailable = true;
+                    tracing::warn!("Terminal journal unavailable; recovery remains blocked");
+                }
+            }
             // A recovery intent is evidence, never authorization to delete or
             // restore a path after the process has lost its original handles.
             match store.download_recovery_list() {
@@ -1269,6 +1282,20 @@ impl TransferManager {
                     };
                     if envelope.schema != TRANSFER_LEDGER_SCHEMA || envelope.transfer.id != row_id {
                         tracing::warn!("Unsupported transfer history retained for recovery");
+                        continue;
+                    }
+
+                    // Preserve both records without trusting a previous
+                    // process's mutable journal as completion authorization.
+                    if terminal_journal_unavailable || restart_terminal.contains(&row_id) {
+                        envelope.transfer.status = TransferStatus::Error;
+                        envelope.transfer.error = Some(RESTART_TERMINAL_MESSAGE.into());
+                        envelope.transfer.retry_attempt = None;
+                        if envelope.priority != TransferPriority::Normal {
+                            queue_priorities.insert(row_id.clone(), envelope.priority);
+                        }
+                        persisted_retry.insert(row_id.clone(), envelope.retry);
+                        transfers.insert(row_id, envelope.transfer);
                         continue;
                     }
 
@@ -1357,6 +1384,8 @@ impl TransferManager {
             db,
             ledger_serial: Mutex::new(()),
             pending_terminal: Mutex::new(HashMap::new()),
+            restart_terminal,
+            terminal_journal_unavailable,
             retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
             failed_progress_at: Mutex::new(HashMap::new()),
@@ -1401,6 +1430,16 @@ impl TransferManager {
             self.pending_terminal.lock().await.is_empty(),
             PENDING_TERMINAL_MESSAGE
         );
+        anyhow::ensure!(
+            !self.terminal_journal_unavailable && self.restart_terminal.is_empty(),
+            RESTART_TERMINAL_MESSAGE
+        );
+        if let Some(db) = &self.db {
+            anyhow::ensure!(
+                db.terminal_journal_ids()?.is_empty(),
+                RESTART_TERMINAL_MESSAGE
+            );
+        }
         let rows_idle = self
             .transfers
             .lock()
@@ -1587,6 +1626,13 @@ impl TransferManager {
             !self.pending_terminal.lock().await.contains_key(id),
             PENDING_TERMINAL_MESSAGE
         );
+        anyhow::ensure!(
+            !self.terminal_journal_unavailable && !self.restart_terminal.contains(id),
+            RESTART_TERMINAL_MESSAGE
+        );
+        if let Some(db) = &self.db {
+            anyhow::ensure!(!db.terminal_journal_contains(id)?, RESTART_TERMINAL_MESSAGE);
+        }
         Ok(())
     }
 
@@ -1603,11 +1649,6 @@ impl TransferManager {
             .get(&transfer.id)
             .cloned()
             .context("Transfer recovery descriptor is unavailable")?;
-        if transfer.status == TransferStatus::Done {
-            retry
-                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
-                .await?;
-        }
         let priority = self
             .priority_overrides()
             .get(&transfer.id)
@@ -1620,7 +1661,14 @@ impl TransferManager {
             priority,
         };
         let payload = serde_json::to_string(&envelope)?;
-        db.transfer_ledger_upsert(&transfer.id, &payload)
+        db.terminal_journal_begin(&transfer.id, &payload)?;
+        if transfer.status == TransferStatus::Done {
+            envelope
+                .retry
+                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+                .await?;
+        }
+        db.terminal_journal_commit(&transfer.id, &payload)
             .context("Could not save final transfer status")?;
         Ok(())
     }
@@ -1704,6 +1752,10 @@ impl TransferManager {
             "Transfer ID already exists"
         );
         if let Some(db) = &self.db {
+            anyhow::ensure!(
+                !db.terminal_journal_contains(&transfer.id)?,
+                RESTART_TERMINAL_MESSAGE
+            );
             let envelope = PersistedTransferEnvelope {
                 schema: TRANSFER_LEDGER_SCHEMA,
                 transfer: transfer.clone(),
@@ -1833,7 +1885,17 @@ impl TransferManager {
     /// Bound terminal history where cleanup is safe. Keep active rows and
     /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
-        let pending: HashSet<_> = self.pending_terminal.lock().await.keys().cloned().collect();
+        if self.terminal_journal_unavailable {
+            return;
+        }
+        let mut pending: HashSet<_> = self.pending_terminal.lock().await.keys().cloned().collect();
+        pending.extend(self.restart_terminal.iter().cloned());
+        if let Some(db) = &self.db {
+            let Ok(ids) = db.terminal_journal_ids() else {
+                return;
+            };
+            pending.extend(ids);
+        }
         let candidates = {
             let transfers = self.transfers.lock().await;
             let mut terminal: Vec<(String, i64)> = transfers
@@ -1928,6 +1990,7 @@ impl TransferManager {
         id: &str,
         profile: &crate::profiles::ConnectionProfile,
     ) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
         let descriptor = self
             .persisted_retry
             .lock()
@@ -1943,6 +2006,7 @@ impl TransferManager {
 
     /// Check the actual live session again before attaching the descriptor.
     pub async fn attach_recovered_session(&self, id: &str, session: Arc<Session>) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
         let descriptor = self
             .persisted_retry
             .lock()

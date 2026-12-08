@@ -1066,6 +1066,56 @@ async fn failed_progress_checkpoint_keeps_commit_marker_and_bounds_retry_attempt
 }
 
 #[tokio::test]
+async fn terminal_journal_survives_reopen_without_authorizing_replay() {
+    let dir = std::env::temp_dir().join(format!("ghostftp-terminal-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ghostftp.db");
+    let id = "unresolved-terminal";
+    let before;
+    {
+        let db = Arc::new(crate::db::Db::open(&path).unwrap());
+        db.settings_set("theme", "\"dark\"").unwrap();
+        let mgr = TransferManager::with_db(db.clone());
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        };
+        let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+        row.transferred = row.size;
+        mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+        before = db.transfer_ledger_list().unwrap();
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        let visible = mgr.finish_transfer(id, Ok(())).await.unwrap();
+        assert_eq!(visible.status, TransferStatus::Error);
+        assert!(db.terminal_journal_contains(id).unwrap());
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    }
+    {
+        let db = Arc::new(crate::db::Db::open(&path).unwrap());
+        let mgr = TransferManager::with_db(db.clone());
+        let visible = mgr.snapshot(id).await.unwrap();
+        assert_eq!(visible.status, TransferStatus::Error);
+        assert_eq!(visible.error.as_deref(), Some(RESTART_TERMINAL_MESSAGE));
+        assert!(mgr.reset_for_retry(id).await.is_err());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        assert!(mgr.begin_update_maintenance().await.is_err());
+        assert!(mgr.queue_state().await.waiting.is_empty());
+        db.transfer_ledger_prune(0).unwrap();
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(db.terminal_journal_contains(id).unwrap());
+        assert_eq!(
+            db.settings_get("theme").unwrap().as_deref(),
+            Some("\"dark\"")
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_replay() {
     let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
     let mgr = TransferManager::with_db(db.clone());
@@ -1113,11 +1163,13 @@ async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_repla
         assert!(mgr.begin_update_maintenance().await.is_err());
         assert!(mgr.finish_transfer(id, Ok(())).await.is_none());
         assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        assert!(db.terminal_journal_contains(id).unwrap());
         db.set_test_transfer_ledger_write_failure(false).unwrap();
         let repaired = mgr.reconcile_terminal(id, None).await.unwrap();
         assert_eq!(repaired.status, expected);
         assert_eq!(repaired.transferred, row.transferred);
         assert!(mgr.ensure_terminal_saved(id).await.is_ok());
+        assert!(!db.terminal_journal_contains(id).unwrap());
         assert!(mgr.reconcile_terminal(id, None).await.is_none());
         let durable = db
             .transfer_ledger_list()
