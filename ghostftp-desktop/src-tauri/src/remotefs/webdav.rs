@@ -662,8 +662,9 @@ mod tests {
         assert_eq!(clean_etag(""), "");
     }
 
-    /// End-to-end against a real WebDAV server. Skipped unless GHOSTFTP_WEBDAV_URL is
-    /// set; run with `cargo test -p ghostftp -- --ignored webdav` after starting one
+    /// End-to-end against a real HTTPS WebDAV server. Explicitly ignored by the
+    /// default unit suite; requesting it without credentials is a failure.
+    /// Run with `cargo test --lib live_webdav_roundtrip -- --ignored` after starting one
     /// (e.g. wsgidav). Exercises connect → mkcol → put → list → get → move →
     /// delete through Ghost FTP's own WebdavFs/WebdavSession, not just the parser.
     #[tokio::test]
@@ -673,12 +674,13 @@ mod tests {
         use crate::session::webdav::webdav_connect;
         use reqwest::Method;
 
-        let Ok(url) = std::env::var("GHOSTFTP_WEBDAV_URL") else {
-            eprintln!("skip: GHOSTFTP_WEBDAV_URL unset");
-            return;
-        };
+        let url = std::env::var("GHOSTFTP_WEBDAV_URL").expect("required live HTTPS endpoint");
         let user = std::env::var("GHOSTFTP_WEBDAV_USER").unwrap_or_default();
-        let pass = std::env::var("GHOSTFTP_WEBDAV_PASS").unwrap_or_default();
+        let pass = std::env::var("GHOSTFTP_WEBDAV_PASS").expect("required live password/token");
+        assert!(
+            !pass.is_empty(),
+            "live WebDAV requires authenticated access"
+        );
 
         let profile = ConnectionProfile {
             icon: None,
@@ -714,58 +716,98 @@ mod tests {
         let sess = Arc::new(webdav_connect(&profile).await.expect("connect"));
         let fs = WebdavFs::new(sess.clone());
 
-        // Clean slate.
-        let _ = fs.delete("/ghostftp-test", true).await;
-        fs.create_dir("/ghostftp-test").await.expect("mkcol");
+        // Never delete a predictable path or an existing user's collection.
+        let name = format!("ghostftp-e2e-{}", uuid::Uuid::new_v4().simple());
+        let root = format!("/{name}");
+        let original = format!("{root}/hello.txt");
+        let occupied = format!("{root}/occupied.txt");
+        let renamed = format!("{root}/renamed.txt");
 
-        // PUT a file through the session (same path the transfer manager uses).
-        let put = sess
-            .request(Method::PUT, sess.url_for("/ghostftp-test/hello.txt", false))
-            .body("hi there")
-            .send()
-            .await
-            .expect("put send");
-        assert!(put.status().is_success(), "PUT status {}", put.status());
+        let mut invalid = profile.clone();
+        invalid.auth = AuthMethod::Password {
+            password: uuid::Uuid::new_v4().to_string(),
+        };
+        assert!(
+            webdav_connect(&invalid).await.is_err(),
+            "server accepted deliberately invalid credentials"
+        );
 
-        // LIST sees it, with the right kind + size.
-        let entries = fs.list_dir("/ghostftp-test").await.expect("list");
-        let hello = entries
-            .iter()
-            .find(|e| e.name == "hello.txt")
-            .expect("hello.txt listed");
-        assert_eq!(hello.kind, FileKind::File);
-        assert_eq!(hello.size, 8);
-        assert_eq!(hello.path, "/ghostftp-test/hello.txt");
+        fs.create_dir(&root).await.expect("mkcol unique fixture");
+        let result: Result<()> = async {
+            for (path, payload) in [
+                (original.as_str(), "hi there"),
+                (occupied.as_str(), "preserve existing file"),
+            ] {
+                let response = sess
+                    .request(Method::PUT, sess.url_for(path, false))
+                    .header("If-None-Match", "*")
+                    .body(payload)
+                    .send()
+                    .await?;
+                anyhow::ensure!(response.status().is_success(), "fixture PUT failed");
+            }
 
-        // GET round-trips the bytes.
-        let got = sess
-            .request(Method::GET, sess.url_for("/ghostftp-test/hello.txt", false))
-            .send()
-            .await
-            .expect("get send")
-            .text()
-            .await
-            .expect("get body");
-        assert_eq!(got, "hi there");
+            let entries = fs.list_dir(&root).await?;
+            let hello = entries
+                .iter()
+                .find(|e| e.name == "hello.txt")
+                .context("hello.txt missing from listing")?;
+            anyhow::ensure!(
+                hello.kind == FileKind::File && hello.size == 8 && hello.path == original,
+                "unexpected WebDAV listing metadata"
+            );
 
-        // MOVE (rename) then confirm the swap.
-        fs.rename("/ghostftp-test/hello.txt", "/ghostftp-test/renamed.txt")
-            .await
-            .expect("move");
-        let entries = fs
-            .list_dir("/ghostftp-test")
-            .await
-            .expect("list after move");
-        assert!(entries.iter().any(|e| e.name == "renamed.txt"));
-        assert!(!entries.iter().any(|e| e.name == "hello.txt"));
+            anyhow::ensure!(
+                fs.rename(&original, &occupied).await.is_err(),
+                "MOVE replaced an occupied destination"
+            );
+            for (path, expected) in [
+                (original.as_str(), "hi there"),
+                (occupied.as_str(), "preserve existing file"),
+            ] {
+                let response = sess
+                    .request(Method::GET, sess.url_for(path, false))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                anyhow::ensure!(response.text().await? == expected, "file contents changed");
+            }
 
-        // DELETE the file, then the collection.
-        fs.delete("/ghostftp-test/renamed.txt", false)
-            .await
-            .expect("delete file");
-        fs.delete("/ghostftp-test", true).await.expect("delete dir");
-        let root = fs.list_dir("/").await.expect("list root");
-        assert!(!root.iter().any(|e| e.name == "ghostftp-test"));
+            fs.rename(&original, &renamed).await?;
+            let fresh = Arc::new(webdav_connect(&profile).await?);
+            let fresh_fs = WebdavFs::new(fresh.clone());
+            let entries = fresh_fs.list_dir(&root).await?;
+            anyhow::ensure!(
+                entries.iter().any(|e| e.name == "renamed.txt")
+                    && !entries.iter().any(|e| e.name == "hello.txt"),
+                "rename not visible after reconnect"
+            );
+            let got = fresh
+                .request(Method::GET, fresh.url_for(&renamed, false))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            anyhow::ensure!(got == "hi there", "reconnected download differs");
+
+            fresh_fs.delete(&renamed, false).await?;
+            fresh_fs.delete(&occupied, false).await?;
+            anyhow::ensure!(
+                fresh_fs.list_dir(&root).await?.is_empty(),
+                "deleted fixture files remain visible"
+            );
+            Ok(())
+        }
+        .await;
+
+        // Always attempt cleanup, even when a test operation failed. The only
+        // recursive delete targets the collection created successfully above.
+        let cleanup = fs.delete(&root, true).await;
+        result.expect("live WebDAV operations");
+        cleanup.expect("delete unique fixture");
+        let entries = fs.list_dir("/").await.expect("list root");
+        assert!(!entries.iter().any(|e| e.name == name));
 
         eprintln!("live_webdav_roundtrip: OK");
     }
