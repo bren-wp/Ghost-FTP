@@ -159,3 +159,21 @@ test("refreshes on opposite sides of a queued mutation never coalesce", async ()
   await second;
   assert.deepEqual(useSync.getState().pairs, [{id:"new"}]);
 });
+
+test("manual sync dialog locks dismissal and plan inputs during IPC", () => {
+  const source = readFileSync(new URL("../src/components/SyncDialog.tsx", import.meta.url), "utf8");
+  assert.match(source, /if \(!requestInFlight.current\) onClose\(\)/);
+  assert.match(source, /useDialog\(panelRef, \{ onClose: closeIfIdle \}\)/);
+  assert.equal((source.match(/onClick=\{closeIfIdle\}/g) ?? []).length, 2);
+  assert.equal((source.match(/if \(!requestInFlight.current\) \{\s*set(?:Direction|Strategy)\(/g) ?? []).length, 4);
+  assert.match(source, /await ipc.syncExecute\(sessionId, currentPlan\);\s*onClose\(\)/);
+});
+test("on-demand eviction shares the pair mutation gate", () => {
+  const source = readFileSync(new URL("../src/components/SyncSettings.tsx", import.meta.url), "utf8");
+  const begin = source.indexOf("const freeUpSpace = async");
+  const end = source.indexOf("return (", begin);
+  const action = source.slice(begin, end);
+  assert.match(action, /if \(mutationInFlight.current\) return;\s*mutationInFlight.current = true;/);
+  assert.match(action, /await ipc.virtualFsFreeUpSpace\(pair.id\)/);
+  assert.match(action, /finally \{\s*mutationInFlight.current = false;/);
+});

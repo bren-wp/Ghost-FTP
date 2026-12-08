@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Ghost FTP by Brendigo — static inventory, never native runtime certification.
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -96,7 +97,7 @@ for (const file of files) {
 }
 const report = {
   schema: 1,
-  head: process.env.GITHUB_SHA ?? null,
+  head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
   scope: "Static JSX controls, direct ipc call sites and literal DOM keyboard listeners. Indirect props/store calls and actual runtime results require manual tracing.",
   sourceFiles: files.length,
   registeredNativeHandlers: [...handlers.values()].sort(),

@@ -50,7 +50,10 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(panelRef, { onClose });
+  const closeIfIdle = () => {
+    if (!requestInFlight.current) onClose();
+  };
+  useDialog(panelRef, { onClose: closeIfIdle });
 
   // The remote pane can be browsing into a path that doesn't make sense as
   // a sync root (e.g. an object-store flat prefix). We don't gate on that
@@ -123,7 +126,8 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           )}
           <div className="flex-1" />
           <button
-            onClick={onClose}
+            onClick={closeIfIdle}
+            disabled={planning || executing}
             className="rounded-md px-2 py-0.5 text-[11px] text-text-muted hover:bg-bg-hover hover:text-text"
           >
             Close
@@ -141,13 +145,25 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
                 <DirectionButton
                   active={direction === "localToRemote"}
-                  onClick={() => setDirection("localToRemote")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setDirection("localToRemote");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<ArrowRight size={12} />}
                   label="Local → Remote"
                 />
                 <DirectionButton
                   active={direction === "remoteToLocal"}
-                  onClick={() => setDirection("remoteToLocal")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setDirection("remoteToLocal");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<ArrowLeft size={12} />}
                   label="Remote → Local"
                 />
@@ -160,14 +176,26 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
                 <DirectionButton
                   active={strategy === "additive"}
-                  onClick={() => setStrategy("additive")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setStrategy("additive");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<Plus size={12} />}
                   label="Additive"
                   hint="copy only"
                 />
                 <DirectionButton
                   active={strategy === "mirror"}
-                  onClick={() => setStrategy("mirror")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setStrategy("mirror");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<Trash2 size={12} />}
                   label="Mirror"
                   hint="includes deletes"
@@ -220,7 +248,8 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={onClose}
+              onClick={closeIfIdle}
+            disabled={planning || executing}
               className="rounded-md border border-border bg-bg-panel px-3 py-1.5 text-xs hover:bg-bg-hover"
             >
               Cancel
@@ -284,8 +313,10 @@ function DirectionButton({
   label,
   hint,
   danger,
+  disabled,
 }: {
   active: boolean;
+  disabled: boolean;
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
@@ -296,8 +327,9 @@ function DirectionButton({
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       className={cn(
-        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors",
+        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors disabled:opacity-40",
         active
           ? danger
             ? "bg-danger-soft text-text ring-1 ring-inset ring-danger/40"

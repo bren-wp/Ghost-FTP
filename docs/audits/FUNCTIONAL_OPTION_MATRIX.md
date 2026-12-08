@@ -145,3 +145,12 @@ The Agent editor change checks lengths, not cryptographic source identity or ato
 ## Per-control inventory and runtime evidence
 
 CI now parses the production desktop and shared file-ui TS/TSX sources, emits JSX controls and event expressions, direct IPC call sites, literal keyboard listener locations, typed IPC wrappers and registered Rust handlers into the `GhostFTP-Functional-Control-Inventory` artifact. It rejects unregistered literal commands or unknown direct wrapper calls. Indirect handlers, store actions and dynamic behavior require trace review; the inventory deliberately defaults both native platform statuses to NOT_RUN. Same-file IPC candidates are not claimed as resolved per-control dataflow. The actual cloud wizard callbacks are additionally exercised with mocked delayed IPC and picker results (double click, cross-action exclusion, rejection, retry, stale verification and picker isolation); native endpoint/UI execution remains pending.
+
+## Sync & Backup control isolation
+
+| Control | UI → IPC → native route | Static finding / correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Sync Plan / Re-plan / Execute | SyncDialog → syncPlan/syncExecute → commands::sync_execute → validate_manual_preview / execute_sync_plan → TransferManager | Close/Escape previously dismissed in-flight execution while destructive work continued; direction/strategy could change during request. Guard dismissal and plan inputs, invalidate plan on changes. Existing native plan revalidation remains mandatory. | NOT RUN | NOT RUN |
+| On-demand Free up space | SyncSettings → virtualFsFreeUpSpace → virtualfs_free_up_space → virtual filesystem | Eviction used only render-state guard, could overlap a pair mutation; shares synchronous per-row mutation gate now. | NOT RUN (Windows feature builds) | N/A for native Windows-only on-demand provider |
+
+Existing check-sync-ordering suite extended with source contracts; no claim of native mirror/eviction execution. The static inventory is bound to the exact checked-out Git HEAD.
