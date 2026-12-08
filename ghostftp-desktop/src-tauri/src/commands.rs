@@ -110,6 +110,20 @@ pub async fn save_profile(
     Ok(())
 }
 
+/// Organization-only updates must not deserialize or rewrite credentials.
+#[tauri::command]
+pub async fn update_site_organization(
+    id: String,
+    change: crate::profiles::SiteOrganizationChange,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .profiles
+        .update_organization(&id, change)
+        .await
+        .map_err(err)
+}
+
 /// Persist the rail's drag-and-drop order: `ids` is every profile id in the
 /// desired display order; each gets `sort_order` = its index in one write.
 #[tauri::command]

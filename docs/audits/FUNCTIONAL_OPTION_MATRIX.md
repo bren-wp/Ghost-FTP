@@ -176,3 +176,11 @@ Three actual connection-store failure/recovery regressions added to the existing
 | Open shell / split / Open terminal here | terminalRegistry.acquirePane → ipc.openTerminal → commands::open_terminal → PtyManager::open | Native prompt and exit can precede IPC resolution. Fresh UUID request correlation carried by data/exit events; an early exit must not be overwritten by Ready or dispatch the initial command. Exited pane clears its native terminal ID. | NOT RUN | NOT RUN |
 
 Rust event serialization regression and frontend source contract added. This is not a real SSH timing test; native PTY closure and full keyboard/paste/resize acceptance remain open.
+
+## Credential-free site organization
+
+| Control | UI → IPC → native | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Favorite, Bookmark, Add Tag, Assign Folder | SiteManagerDialog → updateSiteOrganization → update_site_organization → ProfileStore::update_organization | Narrow typed changes on latest mutex-protected metadata, no full stale profile replacement or credential vault mutation. Reject missing IDs and invalid labels; merge tags without duplicates. Publish in-memory snapshot after write. | NOT RUN | NOT RUN |
+
+Native regression covers preserved host, port, last-used, key reference, tags, failed write and reopen. This is a single metadata write, not a full power-loss or cross-process transaction guarantee: existing profile-file promotion/backup rotation and vault+metadata saves still require independent acceptance.

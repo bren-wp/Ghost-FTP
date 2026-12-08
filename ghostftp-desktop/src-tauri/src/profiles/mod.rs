@@ -121,6 +121,25 @@ pub struct ConnectionProfile {
     pub jump_username: Option<String>,
 }
 
+/// Narrow, credential-free changes to existing saved-site organization.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SiteOrganizationChange {
+    Favorite { value: bool },
+    Bookmark { value: bool },
+    AddTag { value: String },
+    AssignGroup { value: String },
+}
+
+fn organization_label(value: &str) -> Result<String> {
+    let value = value.trim();
+    anyhow::ensure!(
+        !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control),
+        "Invalid site organization label"
+    );
+    Ok(value.to_string())
+}
+
 // JSON metadata file in the app data dir. Passwords and private-key passphrases
 // are stripped by the command layer into the OS credential store before writes.
 pub struct ProfileStore {
@@ -299,6 +318,38 @@ impl ProfileStore {
             *g = previous;
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// Modify only organization fields on the latest native snapshot. Never
+    /// replace connection identity or invoke credential-vault operations.
+    pub async fn update_organization(
+        &self,
+        id: &str,
+        change: SiteOrganizationChange,
+    ) -> Result<()> {
+        let mut current = self.inner.lock().await;
+        let mut next = current.clone();
+        let profile = next
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .context("Saved site no longer exists")?;
+        match change {
+            SiteOrganizationChange::Favorite { value } => profile.favorite = Some(value),
+            SiteOrganizationChange::Bookmark { value } => profile.bookmarked = Some(value),
+            SiteOrganizationChange::AddTag { value } => {
+                let value = organization_label(&value)?;
+                let tags = profile.tags.get_or_insert_with(Vec::new);
+                if !tags.contains(&value) {
+                    tags.push(value);
+                }
+            }
+            SiteOrganizationChange::AssignGroup { value } => {
+                profile.group = Some(organization_label(&value)?);
+            }
+        }
+        self.write(&next)?;
+        *current = next;
         Ok(())
     }
 
@@ -803,6 +854,77 @@ mod recovery_tests {
             .unwrap()
             .contains("SENSITIVE_SENTINEL"));
         drop(recovered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn organization_updates_preserve_connection_metadata_and_reject_failed_writes() {
+        let dir = temp_profile_dir();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        let original: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Current site", "protocol": "sftp",
+            "host": "current.example.invalid", "port": 2222, "username": "operator",
+            "auth": {"kind": "keyref", "keyRef": "grant-key:p"},
+            "lastUsed": 123, "tags": ["existing"]
+        }))
+        .unwrap();
+        store.upsert(original).await.unwrap();
+        store
+            .update_organization("p", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .unwrap();
+        store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AddTag {
+                    value: "  existing  ".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AssignGroup {
+                    value: "Work".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert!(store
+            .update_organization("missing", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .is_err());
+        assert!(store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AddTag {
+                    value: "bad\nlabel".into(),
+                },
+            )
+            .await
+            .is_err());
+        let backup = dir.join("profiles.json.bak");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(store
+            .update_organization("p", SiteOrganizationChange::Bookmark { value: true })
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), before);
+        assert_eq!(store.get("p").await.unwrap().unwrap().bookmarked, None);
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        let saved = reopened.get("p").await.unwrap().unwrap();
+        assert_eq!(saved.host, "current.example.invalid");
+        assert_eq!(saved.port, 2222);
+        assert_eq!(saved.last_used, Some(123));
+        assert_eq!(saved.favorite, Some(true));
+        assert_eq!(saved.group.as_deref(), Some("Work"));
+        assert_eq!(saved.tags, Some(vec!["existing".to_string()]));
+        assert!(matches!(saved.auth, AuthMethod::KeyRef { key_ref } if key_ref == "grant-key:p"));
+        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

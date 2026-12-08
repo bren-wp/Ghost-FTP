@@ -54,6 +54,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
   const connect = useConnections((s) => s.connect);
   const sessions = useConnections((s) => s.sessions);
   const saveProfile = useConnections((s) => s.saveProfile);
+  const loadProfiles = useConnections((s) => s.loadProfiles);
   const duplicateProfile = useConnections((s) => s.duplicateProfile);
   const deleteProfile = useConnections((s) => s.deleteProfile);
   const openNewConnection = useLayout((s) => s.openNewConnection);
@@ -238,7 +239,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
   const toggleBookmark = async () => {
     if (!selected || editing || action || !beginAction("save")) return;
     try {
-      await saveProfile({ ...selected, bookmarked: !selected.bookmarked });
+      await ipc.updateSiteOrganization(selected.id, { kind: "bookmark", value: !selected.bookmarked });
+      await loadProfiles();
       toast.info(
         selected.bookmarked ? "Bookmark removed" : "Bookmarked",
         selected.name
@@ -328,11 +330,12 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
     if (!beginAction("save")) return;
     try {
       if (addingMeta === "tag") {
-        const nextTags = Array.from(new Set([...(selected.tags ?? []), value]));
-        await saveProfile({ ...selected, tags: nextTags });
+        await ipc.updateSiteOrganization(selected.id, { kind: "addTag", value });
+        await loadProfiles();
         setView(`tag:${value}`);
       } else {
-        await saveProfile({ ...selected, group: value });
+        await ipc.updateSiteOrganization(selected.id, { kind: "assignGroup", value });
+        await loadProfiles();
         setView(`folder:${value}`);
       }
       setMetaValue("");
@@ -349,7 +352,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
     if (editing || action || !beginAction("favorite")) return;
     setFavoriteBusyId(profile.id);
     try {
-      await saveProfile({ ...profile, favorite: !profile.favorite });
+      await ipc.updateSiteOrganization(profile.id, { kind: "favorite", value: !profile.favorite });
+      await loadProfiles();
       toast.info(
         profile.favorite ? "Removed from favorites" : "Added to favorites",
         profile.name

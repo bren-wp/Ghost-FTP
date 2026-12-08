@@ -477,6 +477,7 @@ original user data and staged restore were preserved for repair"
             commands::export_profiles,
             commands::save_profile,
             commands::reorder_profiles,
+            commands::update_site_organization,
             commands::duplicate_profile,
             commands::delete_profile,
             commands::ssh_key_defaults,

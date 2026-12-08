@@ -81,6 +81,11 @@ export const ipc = {
   saveProfile: (profile: ConnectionProfile) =>
     invoke<void>("save_profile", { profile }),
 
+  updateSiteOrganization: (id: string, change:
+    | { kind: "favorite" | "bookmark"; value: boolean }
+    | { kind: "addTag" | "assignGroup"; value: string }
+  ) => invoke<void>("update_site_organization", { id, change }),
+
   duplicateProfile: (id: string) =>
     invoke<ConnectionProfile>("duplicate_profile", { id }),
 
