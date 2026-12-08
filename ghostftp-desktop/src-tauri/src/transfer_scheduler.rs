@@ -530,7 +530,10 @@ fn select_due_jobs<T: TimeZone>(
         .filter(|record| {
             record.outcome != "claimed"
                 && !in_flight.contains(&record.id)
-                && record.config.due(now.clone()).is_ok_and(|due| due.is_some())
+                && record
+                    .config
+                    .due(now.clone())
+                    .is_ok_and(|due| due.is_some())
         })
         .take(limit)
         .collect()

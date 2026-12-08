@@ -1073,7 +1073,6 @@ mod download_staging;
 mod recovery_authorization;
 mod remote_upload_staging;
 mod retry_gate;
-use retry_gate::RetryGates;
 use download_staging::{
     cleanup_failed_download_staging, cleanup_owned_regular_staging_file,
     create_new_delta_upload_patch, create_new_download_staging, download_staging_path,
@@ -1090,6 +1089,7 @@ use remote_upload_staging::{
     promote_remote_upload, verify_ftp_upload_staging_size, verify_local_upload_snapshot,
     LocalUploadSnapshot,
 };
+use retry_gate::RetryGates;
 
 mod remote_directory;
 use remote_directory::ensure_upload_directory;
