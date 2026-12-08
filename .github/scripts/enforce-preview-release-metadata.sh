@@ -9,8 +9,48 @@ CURRENT="$(node -p 'require("./version.json").version')"
 MODE="$GHOSTFTP_METADATA_EVENT"
 case "$MODE" in push|schedule|successful-release|release-edited|manual) ;; *) exit 1 ;; esac
 
+# Explicitly known historical editions may have disappeared from public inventory.
+# Only paired HTTP 404 responses are quarantined. No missing current/predecessor,
+# inconsistent remote state or transport/permission error can use this exception.
+is_not_found() {
+  grep -Fxq 'gh: Not Found (HTTP 404)' <<< "$1"
+}
+
+historical_available() {
+  local tag="$1" tag_result release_result tag_missing=false release_missing=false
+  if [ "$tag" = "v$CURRENT" ] || [ "$tag" = "v$(node -p 'require("./version.json").previousPublishedVersion')" ]; then
+    echo "::error::Historical exception cannot apply to the current or predecessor release." >&2
+    exit 1
+  fi
+  case "$tag" in
+    v0.95.53|v0.99.0|v0.99.1|v0.99.20|v0.99.21|v0.99.24|v0.99.25|v0.99.37|v0.99.38|v0.99.41) ;;
+    *) echo "::error::Unexpected historical exception candidate $tag" >&2; exit 1 ;;
+  esac
+  if ! tag_result="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1)"; then
+    if is_not_found "$tag_result"; then tag_missing=true
+    else printf '%s\n' "$tag_result" >&2; exit 1; fi
+  fi
+  if ! release_result="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1)"; then
+    if is_not_found "$release_result"; then release_missing=true
+    else printf '%s\n' "$release_result" >&2; exit 1; fi
+  fi
+  if [ "$tag_missing" = true ] && [ "$release_missing" = true ]; then
+    echo "::warning::Historical $tag unavailable (both tag and release returned HTTP 404); archived evidence retained, integrity not verified. No remote mutation."
+    return 1
+  fi
+  if [ "$tag_missing" != "$release_missing" ]; then
+    echo "::error::Historical $tag has inconsistent tag/release availability; manual provenance review required." >&2
+    exit 1
+  fi
+  return 0
+}
+
 enforce_preview() {
   local version="$1" sha="$2" tag="v$1" release id name after expected_pre
+  case "$version" in
+    0.95.53|0.99.0|0.99.1|0.99.20|0.99.21|0.99.25)
+      if ! historical_available "$tag"; then return 0; fi ;;
+  esac
   expected_pre="$(node --input-type=module -e 'import {requiresStable} from "./.github/scripts/check-release-channel.mjs"; console.log(!requiresStable(process.argv[1]))' "$version")"
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
   [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
@@ -94,6 +134,7 @@ enforce_preview "0.99.21" "8b68b7bb7ae2a1ac35779ac4f7f965597fcc114d"
 audit_incomplete_v09924() {
   local tag="v0.99.24" sha="f36026188b3defedb9464ad04e4c234afb8a399b"
   local release expected actual observed
+  if ! historical_available "$tag"; then return 0; fi
   test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" = "$sha"
   release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
   test "$(jq -r '.draft' <<< "$release")" = false
@@ -122,15 +163,21 @@ PREVIOUS="$(node -p 'require("./version.json").previousPublishedVersion')"
 repair_recent() {
   local version="$1" pinned_sha="${2:-}" tag="v$1"
   local release sha source_version tmp checksum
-  # A push runs before the release workflow. No public current release exists
-  # yet: that is expected, not evidence of a successful publication.
-  if [ "$version" = "$CURRENT" ] && [ "$MODE" != "successful-release" ]; then
-    if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" >/dev/null 2>&1; then
+  if [ "$version" != "$PREVIOUS" ] && [ "$version" != "$CURRENT" ]; then
+    case "$version" in
+      0.99.37|0.99.38) if ! historical_available "$tag"; then return 0; fi ;;
+    esac
+  fi
+  # Before publication only the current release may be absent, and only on
+  # an explicit HTTP 404. Other failures and missing predecessors stay fatal.
+  if ! release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1)"; then
+    if [ "$version" = "$CURRENT" ] && [ "$MODE" != "successful-release" ] && is_not_found "$release"; then
       echo "::notice::$tag not yet publicly visible; release workflow is responsible for publishing it."
       return 0
     fi
+    printf '%s\n' "$release" >&2
+    exit 1
   fi
-  release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
   sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
   [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Non-commit tag for $tag" >&2; exit 1; }
   if [ -n "$pinned_sha" ] && [ "$sha" != "$pinned_sha" ]; then
@@ -180,10 +227,8 @@ repair_v09941_asset_name() {
   local checksum="GhostFTP-v0.99.41-SHA256SUMS.txt"
   local checksum_digest="0bc07fa0acb79f427dab8bb075ad19d5561046416c5ab1ea787cd7bc5c264cda"
   local release normalized tmp patched current
-  # Older source unit fixtures may predate the publication of this release.
-  if ! release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"; then
-    return 0
-  fi
+  if ! historical_available "$tag"; then return 0; fi
+  release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
   if jq -e --arg name "$expected_name" '[.assets[] | select(.name == $name)] | length == 1' <<< "$release" >/dev/null; then
     return 0
   fi
