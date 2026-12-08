@@ -1108,10 +1108,16 @@ mod tests {
         #[cfg(not(windows))]
         let script = "cat <<'EOF'\nhello 'world'\nline2\nEOF";
 
+        // Match the detached job test's Windows cold-start allowance: hosted
+        // runners can take over 30 seconds to launch PowerShell under load.
+        // This is a test-only request deadline; production timeout clamping
+        // and the verbatim output and exit-code checks remain unchanged.
+        let timeout_ms = if cfg!(windows) { 60_000 } else { 30_000 };
+
         let resp = handle(
             Request::Exec {
                 command: script.to_string(),
-                timeout_ms: 30_000,
+                timeout_ms,
                 max_bytes: 65_536,
             },
             policy,
