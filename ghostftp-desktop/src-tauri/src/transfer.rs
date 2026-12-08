@@ -1578,6 +1578,47 @@ impl TransferManager {
         Some(snapshot)
     }
 
+    /// Publish an initial row only after the durable ledger accepts it.
+    /// The caller holds the transfer-scoped Retry/Cancel gate through worker
+    /// registration. No external operation is started by this method.
+    async fn admit_new_transfer(
+        &self,
+        transfer: &Transfer,
+        descriptor: PersistedRetryInfo,
+    ) -> Result<()> {
+        let _ledger = self.ledger_serial.lock().await;
+        let mut descriptors = self.persisted_retry.lock().await;
+        let mut transfers = self.transfers.lock().await;
+        anyhow::ensure!(
+            !transfers.contains_key(&transfer.id) && !descriptors.contains_key(&transfer.id),
+            "Transfer ID already exists"
+        );
+        if let Some(db) = &self.db {
+            let envelope = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer: transfer.clone(),
+                retry: descriptor.clone(),
+                priority: TransferPriority::Normal,
+            };
+            let payload = serde_json::to_string(&envelope)?;
+            db.transfer_ledger_upsert(&transfer.id, &payload)
+                .context("Could not save the new transfer")?;
+        }
+        descriptors.insert(transfer.id.clone(), descriptor);
+        transfers.insert(transfer.id.clone(), transfer.clone());
+        drop(transfers);
+        drop(descriptors);
+        self.persisted_at
+            .lock()
+            .await
+            .insert(transfer.id.clone(), Instant::now());
+        if is_terminal_transfer_status(transfer.status) {
+            self.prune_terminal_history().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn insert(&self, t: Transfer) {
         let _ledger = self.ledger_serial.lock().await;
         self.transfers.lock().await.insert(t.id.clone(), t.clone());
@@ -2637,11 +2678,8 @@ impl TransferManager {
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
         };
-        self.persisted_retry
-            .lock()
-            .await
-            .insert(id.clone(), descriptor);
-        self.insert(transfer.clone()).await;
+        let _retry = self.retry_serial.lock(&id).await;
+        self.admit_new_transfer(&transfer, descriptor).await?;
         let _ = app.emit("transfer://added", &transfer);
 
         if skip {
@@ -2969,11 +3007,8 @@ impl TransferManager {
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
         };
-        self.persisted_retry
-            .lock()
-            .await
-            .insert(id.clone(), descriptor);
-        self.insert(transfer.clone()).await;
+        let _retry = self.retry_serial.lock(&id).await;
+        self.admit_new_transfer(&transfer, descriptor).await?;
         let _ = app.emit("transfer://added", &transfer);
 
         if skip {
