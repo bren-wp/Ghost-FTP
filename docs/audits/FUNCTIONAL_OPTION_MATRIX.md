@@ -122,3 +122,69 @@ Static trace: `FleetSearch.tsx` → `searchStore.ts` → `ipc.ts` (`search_start
 ## SSH Terminal pane ownership — v1.0.0 candidate
 
 Static trace: `Terminal.tsx` → `terminalsStore.ts` → `terminalRegistry.ts` (`disposePane`) → `ipc.closeTerminal` → native terminal command. A stale/foreign pane close could dispose another tab's native terminal or close the final surviving pane; foreign focus could corrupt subsequent split placement, stale tab activation could select a nonexistent tab, and non-finite drag ratios could invalidate split geometry. Candidate checks ownership and finite ratios before mutation. Seven regression cases execute the actual production store with a disposal spy, wired into `check:ui`. IMPLEMENTED — VERIFICATION PENDING. Native PTY lifecycle and visual acceptance remain NOT RUN. Search store regressions 7/7 PASS on baseline `360b8dcf525f15b5e0813c09fcc34e99afb44521`, Quality run 47948104566 (not native search acceptance).
+
+## v1.0.1 — focused functional control acceptance
+
+Baseline `b3d523c0e711344eebdd7c1d12693bfe6706fe97`: Quality #5155 passed, protocol E2E #5001 and vault/Windows hardening passed; native build #4991 was running at first check.
+
+| Control | UI → IPC → native route | Static finding / correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Cloud Test Connection | CloudStorageConnect → probeCloudStorage → commands::probe_cloud_storage → object listing / WebDAV connect | FAIL: duplicate same-render actions and late picker result; common synchronous lock, verified state invalidation, guarded close/back | NOT RUN | NOT RUN |
+| Cloud Save Connection | CloudStorageConnect → connectionsStore.saveProfile → save_profile → protect_profile_secrets / ProfileStore::upsert | Same lock; save uses current verified ref, releases on rejection | NOT RUN | NOT RUN |
+| GCS Browse | CloudStorageConnect → Tauri native dialog plugin | Picker now owns same action lock; cancel preserves prior input | NOT RUN | NOT RUN |
+| Built-in Editor Save / Ctrl+S | BuiltinCodeEditor → editorWriteText → commands::editor_write_text → EditManager::write_text → watcher upload | FAIL: second local write could supersede unacknowledged save; synchronous lock held until acknowledgement, no Saved label on failed read | NOT RUN | NOT RUN |
+| Built-in Editor Close | BuiltinCodeEditor → editorStore.stopEditing → stop_edit → EditManager::stop | Blocks close during local write; remote upload/discard semantics still require audit | NOT RUN | NOT RUN |
+
+Extended existing CI source-contract checks. They do not prove native runtime behavior. Full controls inventory and real endpoint acceptance still open. No branding/layout redesign.
+
+| Editor open / View Edit | fileUiAdapter → editorStore → start_edit → EditManager::start | Shared portable download filename validation rejects parent/device/ADS names before creating the workspace; native regression added | NOT RUN | NOT RUN |
+| Agent editor upload acknowledgement | BuiltinCodeEditor / external watcher → EditManager upload_from → Agent WriteChunk / Stat | FAIL: empty save previously sent no write, accepted any Written count; now explicitly truncates empty destination, validates every acknowledgement and final source/destination length | NOT RUN | NOT RUN |
+
+The Agent editor change checks lengths, not cryptographic source identity or atomic remote promotion. Other editor providers still require separate failure/conflict acceptance. Existing native tests extended; new CI pending.
+
+## Per-control inventory and runtime evidence
+
+CI now parses the production desktop and shared file-ui TS/TSX sources, emits JSX controls and event expressions, direct IPC call sites, literal keyboard listener locations, typed IPC wrappers and registered Rust handlers into the `GhostFTP-Functional-Control-Inventory` artifact. It rejects unregistered literal commands or unknown direct wrapper calls. Indirect handlers, store actions and dynamic behavior require trace review; the inventory deliberately defaults both native platform statuses to NOT_RUN. Same-file IPC candidates are not claimed as resolved per-control dataflow. The actual cloud wizard callbacks are additionally exercised with mocked delayed IPC and picker results (double click, cross-action exclusion, rejection, retry, stale verification and picker isolation); native endpoint/UI execution remains pending.
+
+## Sync & Backup control isolation
+
+| Control | UI → IPC → native route | Static finding / correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Sync Plan / Re-plan / Execute | SyncDialog → syncPlan/syncExecute → commands::sync_execute → validate_manual_preview / execute_sync_plan → TransferManager | Close/Escape previously dismissed in-flight execution while destructive work continued; direction/strategy could change during request. Guard dismissal and plan inputs, invalidate plan on changes. Existing native plan revalidation remains mandatory. | NOT RUN | NOT RUN |
+| On-demand Free up space | SyncSettings → virtualFsFreeUpSpace → virtualfs_free_up_space → virtual filesystem | Eviction used only render-state guard, could overlap a pair mutation; shares synchronous per-row mutation gate now. | NOT RUN (Windows feature builds) | N/A for native Windows-only on-demand provider |
+
+Existing check-sync-ordering suite extended with source contracts; no claim of native mirror/eviction execution. The static inventory is bound to the exact checked-out Git HEAD.
+
+## v1.0.1 — Site Manager, File Manager and Transfer Center increment
+
+Baseline `75660ad8c368847e71cd7be3ee9e16fa1b6f8b8a`: #5160 frontend and inventory passed, native Rust job canceled by superseding commit; #5161 frontend and workspace tests passed at first observation (remaining checks running).
+
+| Control | UI → IPC → native route | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Export Sites | SiteManagerDialog → native save picker → exportProfiles → commands::export_profiles | Shared action gate prevents duplicate picker and overlap with site mutations | NOT RUN | NOT RUN |
+| Site bandwidth Apply limit | SiteBandwidthLimit → transferProfileThrottle → commands::transfer_profile_throttle | Synchronous write guard; IPC rejection unlocks retry | NOT RUN | NOT RUN |
+| Group rename / reorder | connectionsStore.saveProfiles/reorderProfiles → save_profile/reorder_profiles | Partial durable writes now trigger reload, preserve original rejection; missing re-home target rejected. Not an atomic multi-profile transaction. | NOT RUN | NOT RUN |
+| Add file / folder transfer and Export History | TransferCenterDialog → native picker → enqueueUploads/exportHistory → start_upload/export_transfer_history | Common synchronous picker gate held through native operation; cancellation and errors release; existing session identity check retained | NOT RUN | NOT RUN |
+| File permissions / duplicate | shared FilePane → fileUiAdapter → chmodPath/duplicate | Chmod hidden unless capabilities explicitly permit it; delayed duplicate failure cannot overwrite another directory's error | NOT RUN | NOT RUN |
+
+Three actual connection-store failure/recovery regressions added to the existing test suite. No destructive history clearing, credential changes or layout redesign. Full runtime coverage remains open.
+
+## SSH Terminal startup correlation
+
+| Control | UI → IPC → native route | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Open shell / split / Open terminal here | terminalRegistry.acquirePane → ipc.openTerminal → commands::open_terminal → PtyManager::open | Native prompt and exit can precede IPC resolution. Fresh UUID request correlation carried by data/exit events; an early exit must not be overwritten by Ready or dispatch the initial command. Exited pane clears its native terminal ID. | NOT RUN | NOT RUN |
+
+Rust event serialization regression and frontend source contract added. This is not a real SSH timing test; native PTY closure and full keyboard/paste/resize acceptance remain open.
+
+## Credential-free site organization
+
+| Control | UI → IPC → native | Correction | Windows native | Linux native |
+|---|---|---|---|---|
+| Favorite, Bookmark, Add Tag, Assign Folder | SiteManagerDialog → updateSiteOrganization → update_site_organization → ProfileStore::update_organization | Narrow typed changes on latest mutex-protected metadata, no full stale profile replacement or credential vault mutation. Reject missing IDs and invalid labels; merge tags without duplicates. Publish in-memory snapshot after write. | NOT RUN | NOT RUN |
+
+Native regression covers preserved host, port, last-used, key reference, tags, failed write and reopen. This is a single metadata write, not a full power-loss or cross-process transaction guarantee: existing profile-file promotion/backup rotation and vault+metadata saves still require independent acceptance.
+
+Combined re-home and reorder now call one native `reorder_profiles` transaction over the latest metadata snapshot. Reject duplicate/stale IDs and a moved site absent from the requested order; preserve unrelated metadata and avoid credential operations. Native tests verify failure before promotion, identical previous on-disk bytes, and successful reopen. Frontend mocked IPC regression verifies rejection leaves group/order unchanged and subsequent retry commits both. Existing multi-profile full save and post-promotion recovery remain independent work.
+
+Profile promotion ambiguity guard: if file promotion or subsequent backup rotation/durability steps fail after the promotion boundary, the same ProfileStore instance refuses stale reads and further writes. Regression injects a post-promotion failure, verifies both the new primary and old predecessor bytes survive, rejects stale read/delete, and reopens the primary. Conservative lockout requires restart and review; no automatic recovery of conflicting predecessor snapshots, multi-process writer lock, vault rollback, or power-loss certification is claimed.

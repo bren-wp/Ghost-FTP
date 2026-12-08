@@ -52,20 +52,27 @@ const defaults = (): TransferScheduleData => ({
   transferId: null, armed: false, lastRunAt: 0, repeatCompleted: false,
 });
 
-function normalize(input: Partial<TransferScheduleData>): TransferScheduleData {
-  const mode = input.mode === "once" || input.mode === "daily" ||
-    input.mode === "weekly" || input.mode === "off" ? input.mode : "off";
-  const transferId = typeof input.transferId === "string" && input.transferId ? input.transferId : null;
-  return {
-    mode,
-    date: validDateInput(input.date) ? input.date : localDateInputValue(),
-    time: validClock(input.time) ? input.time : "13:00",
-    transferId,
-    armed: Boolean(input.armed && mode !== "off" && transferId),
-    repeatCompleted: false,
-    lastRunAt: typeof input.lastRunAt === "number" && Number.isSafeInteger(input.lastRunAt)
-      ? Math.max(0, input.lastRunAt) : 0,
-  };
+function parseLegacySchedule(input: unknown): TransferScheduleData {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("Invalid legacy schedule record");
+  }
+  const record = input as Record<string, unknown>;
+  const known = new Set(["mode", "date", "time", "transferId", "armed", "lastRunAt", "repeatCompleted"]);
+  const { mode, date, time, transferId, armed, lastRunAt, repeatCompleted } = record;
+  if (Object.keys(record).some(key => !known.has(key)) ||
+      (mode !== "off" && mode !== "once" && mode !== "daily" && mode !== "weekly") ||
+      !validDateInput(date) || !validClock(time) ||
+      (transferId !== null && (typeof transferId !== "string" ||
+        transferId.length === 0 || new TextEncoder().encode(transferId).length > 128)) ||
+      typeof armed !== "boolean" ||
+      (armed && (mode === "off" || transferId === null)) ||
+      typeof lastRunAt !== "number" || !Number.isSafeInteger(lastRunAt) || lastRunAt < 0 ||
+      (repeatCompleted !== undefined && typeof repeatCompleted !== "boolean")) {
+    // Do not repair unknown fields or invalid values by silently replacing
+    // them with defaults and deleting the only original copy.
+    throw new Error("Invalid legacy schedule record");
+  }
+  return { mode, date, time, transferId, armed, lastRunAt, repeatCompleted: repeatCompleted === true };
 }
 
 function dataFromState(state: TransferScheduleState): TransferScheduleData {
@@ -97,15 +104,13 @@ async function initializeNativeSchedule() {
     useTransferSchedule.setState({ ...defaults(), ready: true, jobs: [], jobId: null, revision: null, outcome: null });
     return;
   }
-  const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
-  if (!raw) { useTransferSchedule.setState({ready: true}); return; }
+  const preferred = localStorage.getItem(STORAGE_KEY);
+  const sourceKey = preferred === null ? LEGACY_KEY : STORAGE_KEY;
+  const raw = preferred ?? localStorage.getItem(LEGACY_KEY);
+  if (raw === null) { useTransferSchedule.setState({ready: true}); return; }
   let config: TransferScheduleData;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Invalid legacy schedule record");
-    }
-    config = normalize(parsed as Partial<TransferScheduleData>);
+    config = parseLegacySchedule(JSON.parse(raw));
   } catch {
     // Invalid legacy data must not prevent use of the healthy native scheduler.
     // Preserve both legacy keys verbatim; never arm or migrate an unknown record.
@@ -123,8 +128,11 @@ async function initializeNativeSchedule() {
   const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null, null);
   adopt(migrated);
   try {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(LEGACY_KEY);
+    // Only retire the exact imported snapshot. The other key may contain
+    // different user data, and an awaited IPC write may overlap a legacy edit.
+    if (localStorage.getItem(sourceKey) === raw) {
+      localStorage.removeItem(sourceKey);
+    }
   } catch (error) {
     console.warn("Could not remove migrated transfer schedule", messageOf(error));
   }

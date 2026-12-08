@@ -237,6 +237,9 @@ pub fn run() {
             // previous run swaps in atomically on this launch.
             let data_dir = handle.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            // Never normalize a ledger or promote a pending backup while
+            // another native engine still owns this installation's queue.
+            let engine_owner = db::Db::transfer_engine_lock_at(&data_dir)?;
             match backup::preflight_pending_restore(&data_dir) {
                 Ok(()) => backup::apply_pending_restore(&data_dir)?,
                 Err(error) => {
@@ -349,7 +352,10 @@ original user data and staged restore were preserved for repair"
                 sessions: Arc::new(session::SessionManager::new()),
                 ptys: Arc::new(terminal::PtyManager::new()),
                 profiles: profile_store,
-                transfers: Arc::new(transfer::TransferManager::with_db(db.clone())),
+                transfers: Arc::new(transfer::TransferManager::with_engine_owner(
+                    db.clone(),
+                    engine_owner,
+                )),
                 editors: Arc::new(editor::EditManager::new()),
                 bridge: Arc::new(bridge::BridgeState::load_or_create(&handle).unwrap_or_default()),
                 agent_host: Arc::new(agent_host::AgentHost::load(&handle)?),
@@ -414,6 +420,14 @@ original user data and staged restore were preserved for repair"
             let scheduler_handle = app.handle().clone();
             tauri::async_runtime::spawn(transfer_scheduler::run(scheduler_handle));
 
+            let transfers = app.state::<AppState>().transfers.clone();
+            let reconciliation_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                transfers
+                    .reconcile_terminal_loop(reconciliation_handle)
+                    .await;
+            });
+
             // Bring the Agent Bridge back up if the user left its master switch
             // on, so the integrated agent bridge resumes after application restart.
             // Spawned off the async runtime so the sync setup() returns at once.
@@ -469,6 +483,7 @@ original user data and staged restore were preserved for repair"
             commands::export_profiles,
             commands::save_profile,
             commands::reorder_profiles,
+            commands::update_site_organization,
             commands::duplicate_profile,
             commands::delete_profile,
             commands::ssh_key_defaults,
@@ -538,6 +553,8 @@ original user data and staged restore were preserved for repair"
             commands::import_putty,
             commands::save_imported_profiles,
             commands::sync_plan,
+            commands::sync_three_way_preview,
+            commands::sync_three_way_checkpoint,
             commands::sync_execute,
             commands::start_edit,
             commands::stop_edit,

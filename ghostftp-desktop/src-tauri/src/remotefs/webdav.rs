@@ -111,18 +111,41 @@ impl RemoteFs for WebdavFs {
         Ok(())
     }
 
-    async fn delete(&self, path: &str, _recursive: bool) -> Result<()> {
-        // WebDAV DELETE on a collection removes the whole tree by spec, so the
-        // `recursive` flag needs no separate handling here.
+    async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+        super::validate_remote_delete_path(path)?;
         let url = self.session.url_for(path, false);
+        let collection = self.session.url_for(path, true);
         let resp = self
             .session
-            .request(Method::DELETE, url)
+            .request(Method::DELETE, url.clone())
             .send()
             .await
             .with_context(|| format!("DELETE {path}"))?;
+
+        // Apache may canonicalize a collection with a trailing slash. Keep
+        // the HTTP client's redirect policy disabled and retry only the exact
+        // locally constructed collection URL after explicit recursive intent.
+        let resp = if recursive
+            && is_collection_redirect(
+                resp.status(),
+                resp.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok()),
+                &url,
+                &collection,
+            ) {
+            self.session
+                .request(Method::DELETE, collection)
+                .send()
+                .await
+                .with_context(|| format!("DELETE collection {path}"))?
+        } else {
+            resp
+        };
         let status = resp.status();
-        if !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND) {
+        if status == reqwest::StatusCode::MULTI_STATUS
+            || !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND)
+        {
             return Err(anyhow!("delete {path} failed: HTTP {}", status.as_u16()));
         }
         Ok(())
@@ -163,6 +186,25 @@ impl RemoteFs for WebdavFs {
     }
 }
 
+/// Permit only the canonical slash variant of the same authenticated resource.
+/// Never use an arbitrary server-provided URL as a destructive request target.
+fn is_collection_redirect(
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    original: &url::Url,
+    collection: &url::Url,
+) -> bool {
+    original != collection
+        && matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
+        )
+        && location
+            .and_then(|value| original.join(value).ok())
+            .as_ref()
+            == Some(collection)
+}
+
 /// Which prop's text we're currently accumulating inside a `<response>`.
 #[derive(PartialEq)]
 enum Field {
@@ -170,6 +212,7 @@ enum Field {
     ContentLength,
     LastModified,
     Etag,
+    Status,
 }
 
 /// Parse a WebDAV `multistatus` (207) body into directory entries, resolving each
@@ -197,9 +240,12 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
     // Per-response accumulators.
     let mut href: Option<String> = None;
     let mut is_collection = false;
-    let mut size: u64 = 0;
+    let mut size: Option<u64> = None;
     let mut etag: Option<String> = None;
     let mut modified: Option<i64> = None;
+    let mut successful_propstat = false;
+    let mut propstat_status: Option<u16> = None;
+    let mut previous_props = None;
 
     let mut in_resourcetype = false;
     let mut capture: Option<Field> = None;
@@ -224,9 +270,23 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                     b"response" => {
                         href = None;
                         is_collection = false;
-                        size = 0;
+                        size = None;
                         etag = None;
                         modified = None;
+                        successful_propstat = false;
+                        propstat_status = None;
+                        previous_props = None;
+                    }
+                    b"propstat" => {
+                        anyhow::ensure!(previous_props.is_none(), "nested WebDAV propstat");
+                        previous_props = Some((is_collection, size, etag.take(), modified.take()));
+                        is_collection = false;
+                        size = None;
+                        propstat_status = None;
+                    }
+                    b"status" => {
+                        capture = Some(Field::Status);
+                        buf.clear();
                     }
                     b"href" => {
                         capture = Some(Field::Href);
@@ -292,7 +352,7 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                         // Only overwrite on a real value: a 404 propstat block
                         // re-declares the prop empty and must not clobber the 200.
                         if let Ok(n) = buf.trim().parse::<u64>() {
-                            size = n;
+                            size = Some(n);
                         }
                         capture = None;
                     }
@@ -309,30 +369,75 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Result<V
                         }
                         capture = None;
                     }
+                    b"status" => {
+                        let code = buf
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|code| code.parse::<u16>().ok())
+                            .context("invalid WebDAV status")?;
+                        if previous_props.is_some() {
+                            anyhow::ensure!(
+                                propstat_status.replace(code).is_none(),
+                                "duplicate WebDAV propstat status"
+                            );
+                        } else {
+                            anyhow::ensure!(
+                                (200..300).contains(&code),
+                                "WebDAV resource status {code} prevents a complete listing"
+                            );
+                        }
+                        capture = None;
+                    }
+                    b"propstat" => {
+                        let (old_collection, old_size, old_etag, old_modified) = previous_props
+                            .take()
+                            .context("WebDAV propstat ended without a start")?;
+                        let code = propstat_status
+                            .take()
+                            .context("missing WebDAV propstat status")?;
+                        if (200..300).contains(&code) {
+                            successful_propstat = true;
+                            is_collection |= old_collection;
+                            size = size.or(old_size);
+                            etag = etag.take().or(old_etag);
+                            modified = modified.or(old_modified);
+                        } else {
+                            // Failed properties must never replace successful metadata.
+                            is_collection = old_collection;
+                            size = old_size;
+                            etag = old_etag;
+                            modified = old_modified;
+                        }
+                    }
                     b"resourcetype" => in_resourcetype = false,
                     b"response" => {
+                        anyhow::ensure!(
+                            successful_propstat && previous_props.is_none(),
+                            "WebDAV response lacks successful property metadata"
+                        );
                         response_count += 1;
                         anyhow::ensure!(
                             response_count <= MAX_WEBDAV_RESPONSES,
                             "WebDAV response count limit exceeded"
                         );
                         if let Some(h) = href.take() {
-                            if let Some((entry_path, name)) = href_to_path(&h, base_path) {
-                                if entry_path != request_norm {
-                                    out.push(DirEntry {
-                                        name,
-                                        path: entry_path,
-                                        kind: if is_collection {
-                                            FileKind::Directory
-                                        } else {
-                                            FileKind::File
-                                        },
-                                        size,
-                                        modified,
-                                        mode: None,
-                                        etag: etag.take(),
-                                    });
-                                }
+                            let (entry_path, name) = href_to_path(&h, base_path).context(
+                                "WebDAV listing contains an invalid or out-of-root href",
+                            )?;
+                            if entry_path != request_norm {
+                                out.push(DirEntry {
+                                    name,
+                                    path: entry_path,
+                                    kind: if is_collection {
+                                        FileKind::Directory
+                                    } else {
+                                        FileKind::File
+                                    },
+                                    size: size.unwrap_or(0),
+                                    modified,
+                                    mode: None,
+                                    etag: etag.take(),
+                                });
                             }
                         } else {
                             return Err(anyhow!("invalid WebDAV response: missing href"));
@@ -476,6 +581,54 @@ pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn collection_redirect_requires_exact_same_resource() {
+        let original = url::Url::parse("https://dav.example.org/share/dir").unwrap();
+        let collection = url::Url::parse("https://dav.example.org/share/dir/").unwrap();
+        for status in [
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            reqwest::StatusCode::PERMANENT_REDIRECT,
+        ] {
+            for location in ["/share/dir/", "https://dav.example.org/share/dir/"] {
+                assert!(is_collection_redirect(
+                    status,
+                    Some(location),
+                    &original,
+                    &collection,
+                ));
+            }
+            for location in [
+                "/share/",
+                "/share/other/",
+                "https://other.example.org/share/dir/",
+                "http://dav.example.org/share/dir/",
+                "https://dav.example.org:8443/share/dir/",
+                "/share/dir/?token=unexpected",
+                "/share/dir/#fragment",
+                "https://user@dav.example.org/share/dir/",
+            ] {
+                assert!(!is_collection_redirect(
+                    status,
+                    Some(location),
+                    &original,
+                    &collection,
+                ));
+            }
+            assert!(!is_collection_redirect(
+                status,
+                None,
+                &original,
+                &collection,
+            ));
+        }
+        assert!(!is_collection_redirect(
+            reqwest::StatusCode::FOUND,
+            Some("/share/dir/"),
+            &original,
+            &collection,
+        ));
+    }
+
     // A Nextcloud-style multistatus: `d:` prefix, full-path hrefs, quoted etags,
     // one collection (the requested dir, dropped as self) + a subdir + a file.
     const NEXTCLOUD: &str = r#"<?xml version="1.0"?>
@@ -607,6 +760,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_failed_resources_and_invalid_href_in_complete_xml() {
+        let failed = APACHE.replace("HTTP/1.1 200 OK", "HTTP/1.1 403 Forbidden");
+        assert!(parse_multistatus(&failed, "/share/", "/").is_err());
+        let invalid = APACHE.replace("/share/notes.txt", "/share/%2e%2e/notes.txt");
+        assert!(parse_multistatus(&invalid, "/share/", "/").is_err());
+        let failed_prop = NEXTCLOUD.replace(
+            "<d:getcontentlength/></d:prop>",
+            "<d:getcontentlength>9999</d:getcontentlength></d:prop>",
+        );
+        let entries =
+            parse_multistatus(&failed_prop, "/remote.php/dav/files/alice/", "/docs").unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.name == "report final.pdf")
+                .unwrap()
+                .size,
+            2048
+        );
+    }
+
+    #[test]
     fn webdav_listing_rejects_unbounded_responses_and_nesting() {
         let mut body = vec![0u8; MAX_WEBDAV_LISTING_BYTES];
         assert!(append_bounded_xml(&mut body, b"x").is_err());
@@ -662,8 +837,9 @@ mod tests {
         assert_eq!(clean_etag(""), "");
     }
 
-    /// End-to-end against a real WebDAV server. Skipped unless GHOSTFTP_WEBDAV_URL is
-    /// set; run with `cargo test -p ghostftp -- --ignored webdav` after starting one
+    /// End-to-end against a real HTTPS WebDAV server. Explicitly ignored by the
+    /// default unit suite; requesting it without credentials is a failure.
+    /// Run with `cargo test --lib live_webdav_roundtrip -- --ignored` after starting one
     /// (e.g. wsgidav). Exercises connect → mkcol → put → list → get → move →
     /// delete through Ghost FTP's own WebdavFs/WebdavSession, not just the parser.
     #[tokio::test]
@@ -673,12 +849,13 @@ mod tests {
         use crate::session::webdav::webdav_connect;
         use reqwest::Method;
 
-        let Ok(url) = std::env::var("GHOSTFTP_WEBDAV_URL") else {
-            eprintln!("skip: GHOSTFTP_WEBDAV_URL unset");
-            return;
-        };
+        let url = std::env::var("GHOSTFTP_WEBDAV_URL").expect("required live HTTPS endpoint");
         let user = std::env::var("GHOSTFTP_WEBDAV_USER").unwrap_or_default();
-        let pass = std::env::var("GHOSTFTP_WEBDAV_PASS").unwrap_or_default();
+        let pass = std::env::var("GHOSTFTP_WEBDAV_PASS").expect("required live password/token");
+        assert!(
+            !pass.is_empty(),
+            "live WebDAV requires authenticated access"
+        );
 
         let profile = ConnectionProfile {
             icon: None,
@@ -714,58 +891,98 @@ mod tests {
         let sess = Arc::new(webdav_connect(&profile).await.expect("connect"));
         let fs = WebdavFs::new(sess.clone());
 
-        // Clean slate.
-        let _ = fs.delete("/ghostftp-test", true).await;
-        fs.create_dir("/ghostftp-test").await.expect("mkcol");
+        // Never delete a predictable path or an existing user's collection.
+        let name = format!("ghostftp-e2e-{}", uuid::Uuid::new_v4().simple());
+        let root = format!("/{name}");
+        let original = format!("{root}/hello.txt");
+        let occupied = format!("{root}/occupied.txt");
+        let renamed = format!("{root}/renamed.txt");
 
-        // PUT a file through the session (same path the transfer manager uses).
-        let put = sess
-            .request(Method::PUT, sess.url_for("/ghostftp-test/hello.txt", false))
-            .body("hi there")
-            .send()
-            .await
-            .expect("put send");
-        assert!(put.status().is_success(), "PUT status {}", put.status());
+        let mut invalid = profile.clone();
+        invalid.auth = AuthMethod::Password {
+            password: uuid::Uuid::new_v4().to_string(),
+        };
+        assert!(
+            webdav_connect(&invalid).await.is_err(),
+            "server accepted deliberately invalid credentials"
+        );
 
-        // LIST sees it, with the right kind + size.
-        let entries = fs.list_dir("/ghostftp-test").await.expect("list");
-        let hello = entries
-            .iter()
-            .find(|e| e.name == "hello.txt")
-            .expect("hello.txt listed");
-        assert_eq!(hello.kind, FileKind::File);
-        assert_eq!(hello.size, 8);
-        assert_eq!(hello.path, "/ghostftp-test/hello.txt");
+        fs.create_dir(&root).await.expect("mkcol unique fixture");
+        let result: Result<()> = async {
+            for (path, payload) in [
+                (original.as_str(), "hi there"),
+                (occupied.as_str(), "preserve existing file"),
+            ] {
+                let response = sess
+                    .request(Method::PUT, sess.url_for(path, false))
+                    .header("If-None-Match", "*")
+                    .body(payload)
+                    .send()
+                    .await?;
+                anyhow::ensure!(response.status().is_success(), "fixture PUT failed");
+            }
 
-        // GET round-trips the bytes.
-        let got = sess
-            .request(Method::GET, sess.url_for("/ghostftp-test/hello.txt", false))
-            .send()
-            .await
-            .expect("get send")
-            .text()
-            .await
-            .expect("get body");
-        assert_eq!(got, "hi there");
+            let entries = fs.list_dir(&root).await?;
+            let hello = entries
+                .iter()
+                .find(|e| e.name == "hello.txt")
+                .context("hello.txt missing from listing")?;
+            anyhow::ensure!(
+                hello.kind == FileKind::File && hello.size == 8 && hello.path == original,
+                "unexpected WebDAV listing metadata"
+            );
 
-        // MOVE (rename) then confirm the swap.
-        fs.rename("/ghostftp-test/hello.txt", "/ghostftp-test/renamed.txt")
-            .await
-            .expect("move");
-        let entries = fs
-            .list_dir("/ghostftp-test")
-            .await
-            .expect("list after move");
-        assert!(entries.iter().any(|e| e.name == "renamed.txt"));
-        assert!(!entries.iter().any(|e| e.name == "hello.txt"));
+            anyhow::ensure!(
+                fs.rename(&original, &occupied).await.is_err(),
+                "MOVE replaced an occupied destination"
+            );
+            for (path, expected) in [
+                (original.as_str(), "hi there"),
+                (occupied.as_str(), "preserve existing file"),
+            ] {
+                let response = sess
+                    .request(Method::GET, sess.url_for(path, false))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                anyhow::ensure!(response.text().await? == expected, "file contents changed");
+            }
 
-        // DELETE the file, then the collection.
-        fs.delete("/ghostftp-test/renamed.txt", false)
-            .await
-            .expect("delete file");
-        fs.delete("/ghostftp-test", true).await.expect("delete dir");
-        let root = fs.list_dir("/").await.expect("list root");
-        assert!(!root.iter().any(|e| e.name == "ghostftp-test"));
+            fs.rename(&original, &renamed).await?;
+            let fresh = Arc::new(webdav_connect(&profile).await?);
+            let fresh_fs = WebdavFs::new(fresh.clone());
+            let entries = fresh_fs.list_dir(&root).await?;
+            anyhow::ensure!(
+                entries.iter().any(|e| e.name == "renamed.txt")
+                    && !entries.iter().any(|e| e.name == "hello.txt"),
+                "rename not visible after reconnect"
+            );
+            let got = fresh
+                .request(Method::GET, fresh.url_for(&renamed, false))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            anyhow::ensure!(got == "hi there", "reconnected download differs");
+
+            fresh_fs.delete(&renamed, false).await?;
+            fresh_fs.delete(&occupied, false).await?;
+            anyhow::ensure!(
+                fresh_fs.list_dir(&root).await?.is_empty(),
+                "deleted fixture files remain visible"
+            );
+            Ok(())
+        }
+        .await;
+
+        // Always attempt cleanup, even when a test operation failed. The only
+        // recursive delete targets the collection created successfully above.
+        let cleanup = fs.delete(&root, true).await;
+        result.expect("live WebDAV operations");
+        cleanup.expect("delete unique fixture");
+        let entries = fs.list_dir("/").await.expect("list root");
+        assert!(!entries.iter().any(|e| e.name == name));
 
         eprintln!("live_webdav_roundtrip: OK");
     }

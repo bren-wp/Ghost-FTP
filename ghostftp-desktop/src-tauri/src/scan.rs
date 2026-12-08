@@ -13,7 +13,7 @@
 //! fallback for all of them; the strategy hook is the [`ScanOptions`] the caller
 //! passes.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -68,10 +68,12 @@ pub struct ScanEntry {
 }
 
 /// A flattened file tree keyed by relative path (POSIX `/`) from the scan root.
-/// Directories are implicit — only files are tracked, exactly as sync needs.
+/// Strict synchronization scans also retain directory identities, including
+/// empty directories, to detect incompatible path types before any writes.
 #[derive(Debug, Default, Clone)]
 pub struct ScanTree {
     pub files: BTreeMap<String, ScanEntry>,
+    pub directories: BTreeSet<String>,
 }
 
 /// Knobs for a walk. `Default` is what the sync poller wants: full concurrency,
@@ -184,7 +186,12 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
                         None
                     };
                     match entry.kind {
-                        FileKind::Directory => queue.push_back(entry.path.clone()),
+                        FileKind::Directory => {
+                            if let Some(relative) = strict_relative {
+                                tree.directories.insert(relative);
+                            }
+                            queue.push_back(entry.path.clone());
+                        }
                         FileKind::File => {
                             bytes_found = bytes_found.saturating_add(entry.size);
                             let rel = strict_relative

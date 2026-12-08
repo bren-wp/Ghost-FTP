@@ -645,6 +645,8 @@ enum PersistedRetryInfo {
         destination_binding: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization: Option<recovery_authorization::Authorization>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_sha256: Option<[u8; 32]>,
         local: PathBuf,
         final_remote: String,
         /// Legacy retry records must never infer overwrite permission.
@@ -712,9 +714,51 @@ impl PersistedRetryInfo {
         ))?)
     }
 
+    fn source_sha256(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Upload { source_sha256, .. } => *source_sha256,
+            Self::Download { .. } => None,
+        }
+    }
+
+    async fn verify_recovery_source(&self) -> Result<()> {
+        if let Self::Upload {
+            local,
+            source_sha256,
+            ..
+        } = self
+        {
+            let expected = source_sha256
+                .context("Previous upload has no verified source identity; start a new transfer")?;
+            let (_, actual) = full_source_sha256(local).await?;
+            anyhow::ensure!(actual == expected, "Original upload source content changed");
+        }
+        Ok(())
+    }
+
     // Only the fresh transfer creation path may grant recovery authorization.
     // A missing/unavailable vault must not prevent ordinary live transfers.
     async fn authorize_new(mut self, transfer: &Transfer, db: Option<Arc<crate::db::Db>>) -> Self {
+        if db.is_some() {
+            if let Self::Upload {
+                local,
+                source_sha256,
+                ..
+            } = &mut self
+            {
+                match full_source_sha256(local).await {
+                    Ok((length, digest)) if length == transfer.size => {
+                        *source_sha256 = Some(digest);
+                    }
+                    _ => {
+                        tracing::warn!(
+                            "Upload source identity unavailable; recovery not authorized"
+                        );
+                        return self;
+                    }
+                }
+            }
+        }
         let transfer = transfer.clone();
         let id = transfer.id.clone();
         let fallback = self.clone();
@@ -960,16 +1004,28 @@ pub struct TransferManager {
     /// Optional shared SQLite store. Unit tests that don't exercise persistence
     /// use `new()`; the desktop app uses `with_db()`.
     db: Option<Arc<crate::db::Db>>,
+    // The production process retains the exclusive native engine lock for
+    // the lifetime of every transfer worker and scheduler reference.
+    _engine_owner: Option<crate::db::RecoveryLock>,
     /// Order mutation and SQLite persistence as one logical operation. Without
     /// this gate an older progress snapshot can be persisted after a terminal
     /// Done/Canceled record, making crash recovery falsely show active work.
     ledger_serial: Mutex<()>,
-    /// Prevent simultaneous Retry actions from aborting each other's workers
-    /// or enqueueing the same transfer twice.
-    retry_serial: Mutex<()>,
+    /// Actual terminal results awaiting durable persistence. Never replay
+    /// network work to repair a failed local ledger write.
+    pending_terminal: Mutex<HashMap<String, Transfer>>,
+    /// Journal evidence from an earlier process is not live authorization.
+    restart_terminal: HashSet<String>,
+    terminal_journal_unavailable: bool,
+    ledger_load_unavailable: bool,
+    /// Serialize Retry and Cancel for the same transfer without blocking
+    /// unrelated transfers on slow network preparation or vault I/O.
+    retry_serial: RetryGates,
     /// Throttle progress persistence to avoid turning a fast transfer into a
     /// high-frequency SQLite writer. State transitions still flush immediately.
     persisted_at: Mutex<HashMap<String, Instant>>,
+    /// Bound failed progress write attempts independently of successful writes.
+    failed_progress_at: Mutex<HashMap<String, Instant>>,
     /// Bumped on every queue change so admission waiters re-check their turn.
     queue_gen: watch::Sender<u64>,
     /// Global bandwidth cap every copy loop draws from per chunk.
@@ -1061,6 +1117,9 @@ fn safe_transfer_failure(error: &anyhow::Error) -> &'static str {
 
 // Preserve the intentionally actionable own-process recovery status verbatim.
 // Unlike a remote error, this is a fixed internal literal with no secrets.
+const LEDGER_UNAVAILABLE_MESSAGE: &str = "Transfer history could not be verified. Preserve the existing data and restart Ghost FTP after repairing storage.";
+const RESTART_TERMINAL_MESSAGE: &str = "A previous transfer has unresolved final status evidence. Verify the destination before starting a new transfer.";
+const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final status could not be saved. Keep Ghost FTP open until the status is saved; do not retry yet.";
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
 
 mod integrity;
@@ -1072,6 +1131,7 @@ use self::integrity::{
 mod download_staging;
 mod recovery_authorization;
 mod remote_upload_staging;
+mod retry_gate;
 use download_staging::{
     cleanup_failed_download_staging, cleanup_owned_regular_staging_file,
     create_new_delta_upload_patch, create_new_download_staging, download_staging_path,
@@ -1084,21 +1144,21 @@ use download_staging::{
     verify_staged_download_bytes,
 };
 use remote_upload_staging::{
-    capture_local_upload_snapshot, fresh_remote_upload_staging_path, preflight_ftp_upload_staging,
-    promote_remote_upload, verify_ftp_upload_staging_size, verify_local_upload_snapshot,
-    LocalUploadSnapshot,
+    capture_local_upload_snapshot, fresh_remote_upload_staging_path, full_source_sha256,
+    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_size,
+    verify_local_upload_snapshot, LocalUploadSnapshot,
 };
+use retry_gate::RetryGates;
 
 mod remote_directory;
 use remote_directory::ensure_upload_directory;
 
 mod path_safety;
-pub(crate) use path_safety::require_directory_upload_metadata;
 use path_safety::{
     checked_remote_download_relative, ensure_download_subdirectory, inspect_directory_upload_entry,
-    safe_local_download_leaf, safe_upload_name, validate_directory_download_budget,
-    validate_directory_upload_budget,
+    safe_upload_name, validate_directory_download_budget, validate_directory_upload_budget,
 };
+pub(crate) use path_safety::{require_directory_upload_metadata, safe_local_download_leaf};
 
 const MAX_RENAME_CANDIDATES: usize = 999;
 
@@ -1233,14 +1293,33 @@ impl TransferManager {
         Self::from_db(Some(db))
     }
 
+    pub(crate) fn with_engine_owner(
+        db: Arc<crate::db::Db>,
+        owner: crate::db::RecoveryLock,
+    ) -> Self {
+        let mut manager = Self::with_db(db);
+        manager._engine_owner = Some(owner);
+        manager
+    }
+
     fn from_db(db: Option<Arc<crate::db::Db>>) -> Self {
         let mut transfers = HashMap::new();
         let mut persisted_retry = HashMap::new();
         let mut queue_priorities = HashMap::new();
         let mut recovered_retry = HashSet::new();
+        let mut restart_terminal = HashSet::new();
+        let mut terminal_journal_unavailable = false;
+        let mut ledger_load_unavailable = false;
         let profile_bandwidth = Arc::new(ProfileBandwidth::from_db(db.as_deref()));
 
         if let Some(store) = db.as_ref() {
+            match store.terminal_journal_ids() {
+                Ok(ids) => restart_terminal.extend(ids),
+                Err(_) => {
+                    terminal_journal_unavailable = true;
+                    tracing::warn!("Terminal journal unavailable; recovery remains blocked");
+                }
+            }
             // A recovery intent is evidence, never authorization to delete or
             // restore a path after the process has lost its original handles.
             match store.download_recovery_list() {
@@ -1251,6 +1330,15 @@ impl TransferManager {
                 _ => {}
             }
             if let Ok(rows) = store.transfer_ledger_list() {
+                // Inspect every row before pruning or normalizing any of them.
+                // An unsupported schema may contain active or recovery state.
+                ledger_load_unavailable = rows.iter().any(|(id, payload, _)| {
+                    !serde_json::from_str::<PersistedTransferEnvelope>(payload).is_ok_and(
+                        |envelope| {
+                            envelope.schema == TRANSFER_LEDGER_SCHEMA && envelope.transfer.id == *id
+                        },
+                    )
+                });
                 let mut terminal_kept = 0usize;
                 for (row_id, payload, _) in rows {
                     let Ok(mut envelope) =
@@ -1261,6 +1349,30 @@ impl TransferManager {
                     };
                     if envelope.schema != TRANSFER_LEDGER_SCHEMA || envelope.transfer.id != row_id {
                         tracing::warn!("Unsupported transfer history retained for recovery");
+                        continue;
+                    }
+
+                    // Preserve both records without trusting a previous
+                    // process's mutable journal as completion authorization.
+                    if terminal_journal_unavailable
+                        || ledger_load_unavailable
+                        || restart_terminal.contains(&row_id)
+                    {
+                        envelope.transfer.status = TransferStatus::Error;
+                        envelope.transfer.error = Some(
+                            if ledger_load_unavailable {
+                                LEDGER_UNAVAILABLE_MESSAGE
+                            } else {
+                                RESTART_TERMINAL_MESSAGE
+                            }
+                            .into(),
+                        );
+                        envelope.transfer.retry_attempt = None;
+                        if envelope.priority != TransferPriority::Normal {
+                            queue_priorities.insert(row_id.clone(), envelope.priority);
+                        }
+                        persisted_retry.insert(row_id.clone(), envelope.retry);
+                        transfers.insert(row_id, envelope.transfer);
                         continue;
                     }
 
@@ -1293,8 +1405,10 @@ impl TransferManager {
                         if terminal_kept >= TRANSFER_LEDGER_KEEP
                             && envelope.retry.authorization().is_none()
                         {
-                            let _ = store.transfer_ledger_delete(&row_id);
-                            continue;
+                            if store.transfer_ledger_delete(&row_id).is_ok() {
+                                continue;
+                            }
+                            ledger_load_unavailable = true;
                         }
                         terminal_kept += 1;
                     }
@@ -1311,8 +1425,11 @@ impl TransferManager {
                         envelope.transfer.error = Some(INTERRUPTED_TRANSFER_MESSAGE.to_string());
                     }
                     if was_active || old_diagnostic_rewritten {
-                        if let Ok(normalized) = serde_json::to_string(&envelope) {
-                            let _ = store.transfer_ledger_upsert(&row_id, &normalized);
+                        let saved = serde_json::to_string(&envelope).is_ok_and(|normalized| {
+                            store.transfer_ledger_upsert(&row_id, &normalized).is_ok()
+                        });
+                        if !saved {
+                            ledger_load_unavailable = true;
                         }
                     }
 
@@ -1325,7 +1442,12 @@ impl TransferManager {
                     persisted_retry.insert(row_id.clone(), envelope.retry);
                     transfers.insert(row_id, envelope.transfer);
                 }
+            } else {
+                ledger_load_unavailable = true;
             }
+        }
+        if ledger_load_unavailable {
+            tracing::warn!("Transfer ledger could not be verified; new admission remains blocked");
         }
 
         Self {
@@ -1347,9 +1469,15 @@ impl TransferManager {
             persisted_retry: Mutex::new(persisted_retry),
             recovered_retry: Mutex::new(recovered_retry),
             db,
+            _engine_owner: None,
             ledger_serial: Mutex::new(()),
-            retry_serial: Mutex::new(()),
+            pending_terminal: Mutex::new(HashMap::new()),
+            restart_terminal,
+            terminal_journal_unavailable,
+            ledger_load_unavailable,
+            retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
+            failed_progress_at: Mutex::new(HashMap::new()),
             queue_gen: watch::channel(0).0,
             bucket: Arc::new(TokenBucket::new()),
             profile_bandwidth,
@@ -1358,7 +1486,14 @@ impl TransferManager {
         }
     }
 
+    fn ensure_ledger_available(&self) -> Result<()> {
+        anyhow::ensure!(!self.ledger_load_unavailable, LEDGER_UNAVAILABLE_MESSAGE);
+        anyhow::ensure!(!self.terminal_journal_unavailable, RESTART_TERMINAL_MESSAGE);
+        Ok(())
+    }
+
     fn transfer_admission(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.ensure_ledger_available()?;
         self.update_gate.try_read().map_err(|_| {
             anyhow::anyhow!("Finish restarting Ghost FTP before starting another transfer")
         })
@@ -1370,6 +1505,7 @@ impl TransferManager {
 
     /// Shared native maintenance permit for independently managed operations.
     pub(crate) fn background_admission(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.ensure_ledger_available()?;
         Arc::clone(&self.update_gate)
             .try_read_owned()
             .map_err(|_| anyhow::anyhow!("Restart Ghost FTP before starting another operation"))
@@ -1380,6 +1516,7 @@ impl TransferManager {
     pub(crate) async fn begin_update_maintenance(
         &self,
     ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.ensure_ledger_available()?;
         let guard = Arc::clone(&self.update_gate)
             .try_write_owned()
             .map_err(|_| anyhow::anyhow!("Transfer preparation or update already in progress"))?;
@@ -1387,6 +1524,20 @@ impl TransferManager {
             !self.canceled_worker.load(Ordering::Acquire),
             "Restart Ghost FTP before updating after a canceled worker"
         );
+        anyhow::ensure!(
+            self.pending_terminal.lock().await.is_empty(),
+            PENDING_TERMINAL_MESSAGE
+        );
+        anyhow::ensure!(
+            !self.terminal_journal_unavailable && self.restart_terminal.is_empty(),
+            RESTART_TERMINAL_MESSAGE
+        );
+        if let Some(db) = &self.db {
+            anyhow::ensure!(
+                db.terminal_journal_ids()?.is_empty(),
+                RESTART_TERMINAL_MESSAGE
+            );
+        }
         let rows_idle = self
             .transfers
             .lock()
@@ -1437,7 +1588,13 @@ impl TransferManager {
                 if is_terminal_transfer_status(transfer.status) {
                     return None;
                 }
+                let was_paused = transfer.status == TransferStatus::Paused;
                 f(transfer);
+                // Worker progress and dispatch callbacks must not erase a
+                // committed user pause before explicit resume opens its gate.
+                if was_paused && !is_terminal_transfer_status(transfer.status) {
+                    transfer.status = TransferStatus::Paused;
+                }
                 Some(transfer.clone())
             })
         };
@@ -1456,7 +1613,25 @@ impl TransferManager {
 
     async fn reset_for_new_run(&self, id: &str, repeat_size: Option<u64>) -> Result<()> {
         let _ledger = self.ledger_serial.lock().await;
-        let snapshot = {
+        self.ensure_terminal_saved(id).await?;
+        let retry = if self.db.is_some() {
+            Some(
+                self.persisted_retry
+                    .lock()
+                    .await
+                    .get(id)
+                    .cloned()
+                    .context("Transfer recovery descriptor is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let priority = self
+            .priority_overrides()
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        {
             let mut transfers = self.transfers.lock().await;
             let transfer = transfers
                 .get_mut(id)
@@ -1468,18 +1643,37 @@ impl TransferManager {
                 ) || (repeat_size.is_some() && transfer.status == TransferStatus::Done),
                 "transfer is not eligible for this retry"
             );
+            let mut snapshot = transfer.clone();
             if let Some(size) = repeat_size {
-                transfer.size = size;
-                transfer.started_at = now_ts();
+                snapshot.size = size;
+                snapshot.started_at = now_ts();
             }
-            transfer.delta = None;
-            transfer.status = TransferStatus::Queued;
-            transfer.transferred = 0;
-            transfer.error = None;
-            transfer.retry_attempt = None;
-            transfer.clone()
-        };
-        self.persist_snapshot(snapshot, true).await;
+            snapshot.delta = None;
+            snapshot.status = TransferStatus::Queued;
+            snapshot.transferred = 0;
+            snapshot.error = None;
+            snapshot.retry_attempt = None;
+
+            // Unlike best-effort progress snapshots, admission must commit
+            // before a new worker or an in-memory Queued row can be published.
+            if let (Some(db), Some(retry)) = (&self.db, retry) {
+                let envelope = PersistedTransferEnvelope {
+                    schema: TRANSFER_LEDGER_SCHEMA,
+                    transfer: snapshot.clone(),
+                    retry,
+                    priority,
+                };
+                let payload = serde_json::to_string(&envelope)?;
+                db.transfer_ledger_upsert(id, &payload)
+                    .context("Could not save the transfer retry")?;
+            }
+            *transfer = snapshot;
+        }
+        self.persisted_at
+            .lock()
+            .await
+            .insert(id.to_owned(), Instant::now());
+        self.failed_progress_at.lock().await.remove(id);
         Ok(())
     }
 
@@ -1489,23 +1683,18 @@ impl TransferManager {
     async fn mark_canceled(&self, id: &str) -> Option<Transfer> {
         let _ledger = self.ledger_serial.lock().await;
         let token = self.cancels.lock().await.get(id).cloned();
-        let snapshot = {
-            let mut transfers = self.transfers.lock().await;
-            let transfer = transfers.get_mut(id)?;
-            if !matches!(
-                transfer.status,
-                TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
-            ) {
-                return None;
-            }
-            if let Some(flag) = token {
-                flag.store(true, Ordering::Release);
-            }
-            transfer.status = TransferStatus::Canceled;
-            transfer.clone()
-        };
-        self.persist_snapshot(snapshot.clone(), true).await;
-        Some(snapshot)
+        let mut snapshot = self.get(id).await?;
+        if !matches!(
+            snapshot.status,
+            TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused
+        ) {
+            return None;
+        }
+        if let Some(flag) = token {
+            flag.store(true, Ordering::Release);
+        }
+        snapshot.status = TransferStatus::Canceled;
+        Some(self.publish_terminal_or_defer(snapshot).await)
     }
 
     /// A successful backend return can still contain an incomplete stream.
@@ -1513,34 +1702,191 @@ impl TransferManager {
     /// so a concurrent Cancel cannot be overwritten by a late completion.
     async fn finish_transfer(&self, id: &str, result: Result<()>) -> Option<Transfer> {
         let _ledger = self.ledger_serial.lock().await;
-        let snapshot = {
-            let mut transfers = self.transfers.lock().await;
-            let transfer = transfers.get_mut(id)?;
-            if is_terminal_transfer_status(transfer.status) {
-                return None;
-            }
-            let completion = match result {
-                Ok(()) => completed_transfer_size(transfer.size, transfer.transferred).map(|_| ()),
-                Err(error) => Err(error),
-            };
-            match completion {
-                Ok(()) => {
-                    transfer.status = TransferStatus::Done;
-                    if transfer.size == 0 {
-                        transfer.size = transfer.transferred;
-                    }
-                }
-                Err(error) => {
-                    transfer.status = TransferStatus::Error;
-                    transfer.error = Some(safe_transfer_failure(&error).to_string());
-                }
-            }
-            transfer.clone()
+        let mut transfer = self.get(id).await?;
+        if is_terminal_transfer_status(transfer.status) {
+            return None;
+        }
+        let completion = match result {
+            Ok(()) => completed_transfer_size(transfer.size, transfer.transferred).map(|_| ()),
+            Err(error) => Err(error),
         };
-        self.persist_snapshot(snapshot.clone(), true).await;
+        match completion {
+            Ok(()) => {
+                transfer.status = TransferStatus::Done;
+                if transfer.size == 0 {
+                    transfer.size = transfer.transferred;
+                }
+            }
+            Err(error) => {
+                transfer.status = TransferStatus::Error;
+                transfer.error = Some(safe_transfer_failure(&error).to_string());
+            }
+        }
+        Some(self.publish_terminal_or_defer(transfer).await)
+    }
+
+    async fn ensure_terminal_saved(&self, id: &str) -> Result<()> {
+        self.ensure_ledger_available()?;
+        anyhow::ensure!(
+            !self.pending_terminal.lock().await.contains_key(id),
+            PENDING_TERMINAL_MESSAGE
+        );
+        anyhow::ensure!(
+            !self.terminal_journal_unavailable && !self.restart_terminal.contains(id),
+            RESTART_TERMINAL_MESSAGE
+        );
+        if let Some(db) = &self.db {
+            anyhow::ensure!(!db.terminal_journal_contains(id)?, RESTART_TERMINAL_MESSAGE);
+        }
+        Ok(())
+    }
+
+    // The caller holds ledger_serial. Completion authorization must be
+    // retired before a durable Done row; retirement is idempotent.
+    async fn persist_terminal_snapshot(&self, transfer: &Transfer) -> Result<()> {
+        let Some(db) = &self.db else {
+            return Ok(());
+        };
+        let retry = self
+            .persisted_retry
+            .lock()
+            .await
+            .get(&transfer.id)
+            .cloned()
+            .context("Transfer recovery descriptor is unavailable")?;
+        let priority = self
+            .priority_overrides()
+            .get(&transfer.id)
+            .copied()
+            .unwrap_or_default();
+        let envelope = PersistedTransferEnvelope {
+            schema: TRANSFER_LEDGER_SCHEMA,
+            transfer: transfer.clone(),
+            retry,
+            priority,
+        };
+        let payload = serde_json::to_string(&envelope)?;
+        db.terminal_journal_begin(&transfer.id, &payload)?;
+        if transfer.status == TransferStatus::Done {
+            envelope
+                .retry
+                .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+                .await?;
+        }
+        db.terminal_journal_commit(&transfer.id, &payload)
+            .context("Could not save final transfer status")?;
+        Ok(())
+    }
+
+    // Stop the live worker even when its terminal write fails. The actual
+    // result stays in memory; expose an actionable error instead of Done.
+    // Retry, pruning and update maintenance must not discard this evidence.
+    async fn publish_terminal_or_defer(&self, snapshot: Transfer) -> Transfer {
+        let mut visible = snapshot.clone();
+        let saved = self.persist_terminal_snapshot(&snapshot).await.is_ok();
+        if !saved {
+            tracing::warn!("Final transfer status could not be saved");
+            self.pending_terminal
+                .lock()
+                .await
+                .insert(snapshot.id.clone(), snapshot);
+            if visible.status == TransferStatus::Done {
+                visible.status = TransferStatus::Error;
+            }
+            visible.error = Some(PENDING_TERMINAL_MESSAGE.into());
+        }
+        self.transfers
+            .lock()
+            .await
+            .insert(visible.id.clone(), visible.clone());
+        if saved {
+            self.prune_terminal_history().await;
+        }
+        visible
+    }
+
+    // Only retry the local write, not the transfer itself. Emit the repaired
+    // row while holding the ledger lock so a later retry cannot overtake it.
+    async fn reconcile_terminal(&self, id: &str, app: Option<&AppHandle>) -> Option<Transfer> {
+        let _ledger = self.ledger_serial.lock().await;
+        let snapshot = self.pending_terminal.lock().await.get(id).cloned()?;
+        self.persist_terminal_snapshot(&snapshot).await.ok()?;
+        self.transfers
+            .lock()
+            .await
+            .insert(id.to_owned(), snapshot.clone());
+        self.pending_terminal.lock().await.remove(id);
+        if let Some(app) = app {
+            let _ = app.emit("transfer://updated", &snapshot);
+        }
+        self.prune_terminal_history().await;
         Some(snapshot)
     }
 
+    pub(crate) async fn reconcile_terminal_loop(&self, app: AppHandle) {
+        let mut timer = tokio::time::interval(Duration::from_secs(10));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let ids: Vec<_> = self.pending_terminal.lock().await.keys().cloned().collect();
+            for id in ids {
+                let Ok(_admission) = self.background_admission() else {
+                    break;
+                };
+                // Order the repaired event after any original terminal
+                // event and before a subsequent retry or cancellation.
+                let _retry = self.retry_serial.lock(&id).await;
+                let _ = self.reconcile_terminal(&id, Some(&app)).await;
+            }
+        }
+    }
+
+    /// Publish an initial row only after the durable ledger accepts it.
+    /// The caller holds the transfer-scoped Retry/Cancel gate through worker
+    /// registration. No external operation is started by this method.
+    async fn admit_new_transfer(
+        &self,
+        transfer: &Transfer,
+        descriptor: PersistedRetryInfo,
+    ) -> Result<()> {
+        self.ensure_ledger_available()?;
+        let _ledger = self.ledger_serial.lock().await;
+        let mut descriptors = self.persisted_retry.lock().await;
+        let mut transfers = self.transfers.lock().await;
+        anyhow::ensure!(
+            !transfers.contains_key(&transfer.id) && !descriptors.contains_key(&transfer.id),
+            "Transfer ID already exists"
+        );
+        if let Some(db) = &self.db {
+            anyhow::ensure!(
+                !db.terminal_journal_contains(&transfer.id)?,
+                RESTART_TERMINAL_MESSAGE
+            );
+            let envelope = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer: transfer.clone(),
+                retry: descriptor.clone(),
+                priority: TransferPriority::Normal,
+            };
+            let payload = serde_json::to_string(&envelope)?;
+            db.transfer_ledger_upsert(&transfer.id, &payload)
+                .context("Could not save the new transfer")?;
+        }
+        descriptors.insert(transfer.id.clone(), descriptor);
+        transfers.insert(transfer.id.clone(), transfer.clone());
+        drop(transfers);
+        drop(descriptors);
+        self.persisted_at
+            .lock()
+            .await
+            .insert(transfer.id.clone(), Instant::now());
+        if is_terminal_transfer_status(transfer.status) {
+            self.prune_terminal_history().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn insert(&self, t: Transfer) {
         let _ledger = self.ledger_serial.lock().await;
         self.transfers.lock().await.insert(t.id.clone(), t.clone());
@@ -1574,19 +1920,22 @@ impl TransferManager {
 
         if !force {
             let now = Instant::now();
-            let mut persisted_at = self.persisted_at.lock().await;
-            if persisted_at
+            let committed = self.persisted_at.lock().await.get(&transfer.id).copied();
+            let failed = self
+                .failed_progress_at
+                .lock()
+                .await
                 .get(&transfer.id)
-                .is_some_and(|last| now.duration_since(*last) < TRANSFER_LEDGER_PROGRESS_INTERVAL)
+                .copied();
+            // Avoid hammering a full or unavailable disk on every chunk,
+            // without treating the failed attempt as a committed checkpoint.
+            if [committed, failed]
+                .into_iter()
+                .flatten()
+                .any(|last| now.duration_since(last) < TRANSFER_LEDGER_PROGRESS_INTERVAL)
             {
                 return;
             }
-            persisted_at.insert(transfer.id.clone(), now);
-        } else {
-            self.persisted_at
-                .lock()
-                .await
-                .insert(transfer.id.clone(), Instant::now());
         }
 
         let priority = self
@@ -1613,38 +1962,52 @@ impl TransferManager {
             retry,
             priority,
         };
-        if let Ok(payload) = serde_json::to_string(&envelope) {
-            if db
-                .transfer_ledger_upsert(&envelope.transfer.id, &payload)
-                .is_ok()
-                && matches!(
-                    envelope.transfer.status,
-                    TransferStatus::Done
-                        | TransferStatus::Skipped
-                        | TransferStatus::Error
-                        | TransferStatus::Canceled
-                )
-            {
+        let saved = serde_json::to_string(&envelope)
+            .ok()
+            .is_some_and(|payload| {
+                db.transfer_ledger_upsert(&envelope.transfer.id, &payload)
+                    .is_ok()
+            });
+        if saved {
+            self.persisted_at
+                .lock()
+                .await
+                .insert(envelope.transfer.id.clone(), Instant::now());
+            self.failed_progress_at
+                .lock()
+                .await
+                .remove(&envelope.transfer.id);
+            if is_terminal_transfer_status(envelope.transfer.status) {
                 self.prune_terminal_history().await;
             }
+        } else {
+            self.failed_progress_at
+                .lock()
+                .await
+                .insert(envelope.transfer.id.clone(), Instant::now());
         }
     }
 
     /// Bound terminal history where cleanup is safe. Keep active rows and
     /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
+        if self.ensure_ledger_available().is_err() {
+            return;
+        }
+        let mut pending: HashSet<_> = self.pending_terminal.lock().await.keys().cloned().collect();
+        pending.extend(self.restart_terminal.iter().cloned());
+        if let Some(db) = &self.db {
+            let Ok(ids) = db.terminal_journal_ids() else {
+                return;
+            };
+            pending.extend(ids);
+        }
         let candidates = {
             let transfers = self.transfers.lock().await;
             let mut terminal: Vec<(String, i64)> = transfers
                 .values()
                 .filter(|transfer| {
-                    matches!(
-                        transfer.status,
-                        TransferStatus::Done
-                            | TransferStatus::Skipped
-                            | TransferStatus::Error
-                            | TransferStatus::Canceled
-                    )
+                    !pending.contains(&transfer.id) && is_terminal_transfer_status(transfer.status)
                 })
                 .map(|transfer| (transfer.id.clone(), transfer.started_at))
                 .collect();
@@ -1701,6 +2064,7 @@ impl TransferManager {
             let mut pauses = self.pauses.lock().await;
             let mut cancels = self.cancels.lock().await;
             let mut persisted_at = self.persisted_at.lock().await;
+            let mut failed_progress_at = self.failed_progress_at.lock().await;
             for id in &stale {
                 retry.remove(id);
                 persisted_retry.remove(id);
@@ -1708,6 +2072,7 @@ impl TransferManager {
                 pauses.remove(id);
                 cancels.remove(id);
                 persisted_at.remove(id);
+                failed_progress_at.remove(id);
                 self.priority_overrides().remove(id);
             }
         }
@@ -1731,6 +2096,7 @@ impl TransferManager {
         id: &str,
         profile: &crate::profiles::ConnectionProfile,
     ) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
         let descriptor = self
             .persisted_retry
             .lock()
@@ -1746,6 +2112,7 @@ impl TransferManager {
 
     /// Check the actual live session again before attaching the descriptor.
     pub async fn attach_recovered_session(&self, id: &str, session: Arc<Session>) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
         let descriptor = self
             .persisted_retry
             .lock()
@@ -2065,22 +2432,81 @@ impl TransferManager {
         Err(RestartFromPause.into())
     }
 
-    /// Pause a queued or transferring transfer. A running one parks at the
-    /// next chunk boundary; a queued one is skipped by admission until resumed.
-    pub async fn pause(&self, id: &str, app: &AppHandle) -> Result<()> {
-        match self.get(id).await.map(|t| t.status) {
-            Some(TransferStatus::Transferring) | Some(TransferStatus::Queued) => {}
-            _ => anyhow::bail!("transfer {id} is not running or queued"),
-        }
+    /// Persist the requested pause/resume state before changing the gate or
+    /// publishing success. Caller holds the transfer-scoped lifecycle gate.
+    async fn commit_pause_state(&self, id: &str, paused: bool) -> Result<()> {
+        self.ensure_terminal_saved(id).await?;
+        let _ledger = self.ledger_serial.lock().await;
+        // Hold queue membership stable through the commit. Admission uses
+        // waiting -> pauses; never invert this lock order.
+        let waiting = self.waiting.lock().await;
         let gate = self
             .pauses
             .lock()
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transfer {id} not found"))?;
-        gate.set(true);
-        self.update(id, |t| t.status = TransferStatus::Paused).await;
+            .context("Transfer pause gate is unavailable")?;
+        let mut snapshot = self.get(id).await.context("Transfer not found")?;
+        if paused {
+            anyhow::ensure!(
+                matches!(
+                    snapshot.status,
+                    TransferStatus::Queued | TransferStatus::Transferring
+                ),
+                "Transfer is not running or queued"
+            );
+            snapshot.status = TransferStatus::Paused;
+        } else {
+            anyhow::ensure!(
+                snapshot.status == TransferStatus::Paused,
+                "Transfer is not paused"
+            );
+            snapshot.status = if waiting.iter().any(|queued| queued == id) {
+                TransferStatus::Queued
+            } else {
+                TransferStatus::Transferring
+            };
+        }
+        if let Some(db) = &self.db {
+            let retry = self
+                .persisted_retry
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .context("Transfer recovery descriptor is unavailable")?;
+            let priority = self
+                .priority_overrides()
+                .get(id)
+                .copied()
+                .unwrap_or_default();
+            let envelope = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer: snapshot.clone(),
+                retry,
+                priority,
+            };
+            let payload = serde_json::to_string(&envelope)?;
+            db.transfer_ledger_upsert(id, &payload)
+                .context("Could not save transfer pause or resume")?;
+        }
+        self.transfers.lock().await.insert(id.to_owned(), snapshot);
+        gate.set(paused);
+        drop(waiting);
+        self.persisted_at
+            .lock()
+            .await
+            .insert(id.to_owned(), Instant::now());
+        self.failed_progress_at.lock().await.remove(id);
+        Ok(())
+    }
+
+    /// A running transfer parks at its next safe chunk boundary.
+    pub async fn pause(&self, id: &str, app: &AppHandle) -> Result<()> {
+        let _admission = self.transfer_admission()?;
+        let _retry = self.retry_serial.lock(id).await;
+        self.commit_pause_state(id, true).await?;
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
@@ -2088,35 +2514,14 @@ impl TransferManager {
         Ok(())
     }
 
-    /// Resume a paused transfer. Backends with byte-range support retain the
-    /// committed offset; unsupported backends are reset by the runner before
-    /// the next attempt. A queued transfer simply re-enters FIFO admission.
+    /// Resume a paused transfer without publishing a non-durable state.
     pub async fn resume(&self, id: &str, app: &AppHandle) -> Result<()> {
         let _admission = self.transfer_admission()?;
-        if self.get(id).await.map(|t| t.status) != Some(TransferStatus::Paused) {
-            anyhow::bail!("transfer {id} is not paused");
-        }
-        let still_queued = self.waiting.lock().await.iter().any(|x| x == id);
-        let gate = self
-            .pauses
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transfer {id} not found"))?;
-        self.update(id, |t| {
-            t.status = if still_queued {
-                TransferStatus::Queued
-            } else {
-                TransferStatus::Transferring
-            };
-        })
-        .await;
-        gate.set(false);
+        let _retry = self.retry_serial.lock(id).await;
+        self.commit_pause_state(id, false).await?;
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
-        // Wake admission waiters: a queued row may have become runnable.
         self.bump_queue(app).await;
         Ok(())
     }
@@ -2134,6 +2539,7 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        self.ensure_terminal_saved(id).await?;
         anyhow::ensure!(
             !self.recovered_retry.lock().await.contains(id),
             "Recovered transfer requires explicit manual review"
@@ -2172,6 +2578,7 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        self.ensure_terminal_saved(id).await?;
         anyhow::ensure!(
             !self.recovered_retry.lock().await.contains(id),
             "Recovered transfer requires explicit manual review"
@@ -2224,7 +2631,8 @@ impl TransferManager {
         scheduled_retry: Option<(&crate::session::SessionManager, &str)>,
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
-        let _retry = self.retry_serial.lock().await;
+        let _retry = self.retry_serial.lock(id).await;
+        self.ensure_terminal_saved(id).await?;
         match self.get(id).await.map(|t| t.status) {
             Some(TransferStatus::Error) | Some(TransferStatus::Canceled) => {}
             Some(TransferStatus::Done) if repeat.is_some() => {}
@@ -2294,7 +2702,7 @@ impl TransferManager {
         };
         // Consume the independent recovery admission before any queue or
         // worker mutation. A crash or failed reset is deliberately fail-closed.
-        if self.recovered_retry.lock().await.contains(id) {
+        let expected_source_sha256 = if self.recovered_retry.lock().await.contains(id) {
             let descriptor = self
                 .persisted_retry
                 .lock()
@@ -2302,10 +2710,15 @@ impl TransferManager {
                 .get(id)
                 .cloned()
                 .context("Transfer recovery descriptor is unavailable")?;
+            // Check before consuming the one-use recovery authorization.
+            descriptor.verify_recovery_source().await?;
             descriptor
                 .verify_authorization(id, self.db.clone(), true)
                 .await?;
-        }
+            descriptor.source_sha256()
+        } else {
+            None
+        };
         if let Some(h) = self.tasks.lock().await.remove(id) {
             self.canceled_worker.store(true, Ordering::Release);
             h.abort();
@@ -2378,7 +2791,10 @@ impl TransferManager {
                         mgr,
                         id_for_task,
                         session,
-                        local,
+                        UploadSource {
+                            local,
+                            expected_sha256: expected_source_sha256,
+                        },
                         final_remote,
                         allow_replace,
                         app_for_task,
@@ -2516,10 +2932,10 @@ impl TransferManager {
         // Cancel and manual Retry must not race to abort/re-register the same
         // worker. finish_transfer uses the ledger lock to resolve Cancel vs
         // Done deterministically before either becomes terminal.
-        let _retry = self.retry_serial.lock().await;
+        let _retry = self.retry_serial.lock(id).await;
         let Some(canceled) = self.mark_canceled(id).await else {
             // An already-completed transfer cannot retroactively be canceled.
-            return Ok(());
+            return self.ensure_terminal_saved(id).await;
         };
         {
             let mut waiting = self.waiting.lock().await;
@@ -2536,7 +2952,7 @@ impl TransferManager {
         }
         let _ = app.emit("transfer://updated", &canceled);
         self.bump_queue(app).await;
-        Ok(())
+        self.ensure_terminal_saved(id).await
     }
 
     pub async fn start_download(
@@ -2600,11 +3016,8 @@ impl TransferManager {
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
         };
-        self.persisted_retry
-            .lock()
-            .await
-            .insert(id.clone(), descriptor);
-        self.insert(transfer.clone()).await;
+        let _retry = self.retry_serial.lock(&id).await;
+        self.admit_new_transfer(&transfer, descriptor).await?;
         let _ = app.emit("transfer://added", &transfer);
 
         if skip {
@@ -2923,6 +3336,7 @@ impl TransferManager {
             profile_id: session.profile().id.clone(),
             destination_binding: Some(recovery_destination_binding(session.profile())?),
             authorization: None,
+            source_sha256: None,
             local: local.clone(),
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
@@ -2932,11 +3346,9 @@ impl TransferManager {
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
         };
-        self.persisted_retry
-            .lock()
-            .await
-            .insert(id.clone(), descriptor);
-        self.insert(transfer.clone()).await;
+        let expected_source_sha256 = descriptor.source_sha256();
+        let _retry = self.retry_serial.lock(&id).await;
+        self.admit_new_transfer(&transfer, descriptor).await?;
         let _ = app.emit("transfer://added", &transfer);
 
         if skip {
@@ -2972,7 +3384,10 @@ impl TransferManager {
                 mgr,
                 id_for_task,
                 session,
-                local,
+                UploadSource {
+                    local,
+                    expected_sha256: expected_source_sha256,
+                },
                 final_remote,
                 policy == OverwritePolicy::Overwrite,
                 app,
@@ -5529,7 +5944,7 @@ fn supports_byte_resume(session: &Session) -> bool {
 ///
 /// Only the daemon's structured OS-level not-found signal proves absence.
 /// Policy, permission, network and generic operational failures propagate.
-async fn agent_stat(
+pub(crate) async fn agent_stat(
     session: &Arc<crate::session::AgentSession>,
     path: &str,
 ) -> Result<(u64, bool)> {
@@ -6146,11 +6561,16 @@ async fn run_download_task(
 }
 
 /// Upload twin of `run_download_task`.
+struct UploadSource {
+    local: PathBuf,
+    expected_sha256: Option<[u8; 32]>,
+}
+
 async fn run_upload_task(
     mgr: Arc<TransferManager>,
     id: String,
     session: Arc<Session>,
-    local: PathBuf,
+    source: UploadSource,
     final_remote: String,
     allow_replace: bool,
     app: AppHandle,
@@ -6159,6 +6579,21 @@ async fn run_upload_task(
         return;
     };
     mgr.bump_queue(&app).await;
+    let UploadSource {
+        local,
+        expected_sha256,
+    } = source;
+    if let Some(expected) = expected_sha256 {
+        let verified = full_source_sha256(&local).await.and_then(|(_, actual)| {
+            anyhow::ensure!(actual == expected, "Original upload source content changed");
+            Ok(())
+        });
+        if let Err(error) = verified {
+            finalize(&mgr, &id, &app, Err(error)).await;
+            mgr.bump_queue(&app).await;
+            return;
+        }
+    }
     let mut permit = Some(initial_permit);
     let mut auto_retries = 0u32;
     let max_auto_retries = mgr.max_auto_retries.load(Ordering::Relaxed) as u32;
@@ -6490,6 +6925,9 @@ async fn dispatch_upload(
 /// Terminal transition, persistence and emitted event agree even when Cancel
 /// arrives between the network acknowledgment and finalization.
 async fn finalize(mgr: &Arc<TransferManager>, id: &str, app: &AppHandle, result: Result<()>) {
+    // Keep terminal publication, its event and the old worker's removal
+    // together relative to Retry, Cancel and terminal reconciliation.
+    let _retry = mgr.retry_serial.lock(id).await;
     if let Some(transfer) = mgr.finish_transfer(id, result).await {
         match transfer.status {
             TransferStatus::Done => {

@@ -32,7 +32,7 @@ def main():
 
     LoopbackFTPHandler.authorizer = authorizer
     LoopbackFTPHandler.banner = "Ghost FTP Windows loopback E2E"
-    LoopbackFTPHandler.passive_ports = range(32000, 32100)
+    LoopbackFTPHandler.passive_ports = range(32000, 32400)
     LoopbackFTPHandler.timeout = 30
 
     port = int(os.environ.get("GHOSTFTP_E2E_FTP_PORT", "2121"))

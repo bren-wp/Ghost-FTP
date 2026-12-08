@@ -4,6 +4,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
@@ -121,6 +122,32 @@ pub struct ConnectionProfile {
     pub jump_username: Option<String>,
 }
 
+/// Narrow, credential-free changes to existing saved-site organization.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SiteOrganizationChange {
+    Favorite { value: bool },
+    Bookmark { value: bool },
+    AddTag { value: String },
+    AssignGroup { value: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteGroupChange {
+    pub id: String,
+    pub group: Option<String>,
+}
+
+fn organization_label(value: &str) -> Result<String> {
+    let value = value.trim();
+    anyhow::ensure!(
+        !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control),
+        "Invalid site organization label"
+    );
+    Ok(value.to_string())
+}
+
 // JSON metadata file in the app data dir. Passwords and private-key passphrases
 // are stripped by the command layer into the OS credential store before writes.
 pub struct ProfileStore {
@@ -129,6 +156,11 @@ pub struct ProfileStore {
     // Preserve the last recoverable snapshot until the user explicitly
     // repairs storage; never silently replace malformed files with [].
     recovery_required: Option<String>,
+    // Once promotion starts, an error may mean disk and memory differ.
+    // Block reads and further writes in this instance until reopened.
+    promotion_unconfirmed: AtomicBool,
+    #[cfg(test)]
+    fail_after_promotion: AtomicBool,
 }
 
 /// A crash after moving profiles.json aside, but before installing the new
@@ -276,15 +308,30 @@ impl ProfileStore {
             path,
             inner: Arc::new(Mutex::new(profiles)),
             recovery_required,
+            promotion_unconfirmed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_after_promotion: AtomicBool::new(false),
         })
     }
 
+    fn ensure_promotion_confirmed(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.promotion_unconfirmed.load(Ordering::Acquire),
+            "Profile save could not be confirmed. Restart Ghost FTP and verify saved sites before making further changes."
+        );
+        Ok(())
+    }
+
     pub async fn list(&self) -> Result<Vec<ConnectionProfile>> {
-        Ok(self.inner.lock().await.clone())
+        let current = self.inner.lock().await;
+        self.ensure_promotion_confirmed()?;
+        Ok(current.clone())
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<ConnectionProfile>> {
-        Ok(self.inner.lock().await.iter().find(|p| p.id == id).cloned())
+        let current = self.inner.lock().await;
+        self.ensure_promotion_confirmed()?;
+        Ok(current.iter().find(|p| p.id == id).cloned())
     }
 
     pub async fn upsert(&self, profile: ConnectionProfile) -> Result<()> {
@@ -302,20 +349,73 @@ impl ProfileStore {
         Ok(())
     }
 
-    /// Persist a manual rail order: each listed profile gets `sort_order` =
-    /// its index. Ids not in the store are skipped; one write for the batch.
-    pub async fn reorder(&self, ids: &[String]) -> Result<()> {
-        let mut g = self.inner.lock().await;
-        let previous = g.clone();
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(p) = g.iter_mut().find(|p| &p.id == id) {
-                p.sort_order = Some(i as u32);
+    /// Modify only organization fields on the latest native snapshot. Never
+    /// replace connection identity or invoke credential-vault operations.
+    pub async fn update_organization(
+        &self,
+        id: &str,
+        change: SiteOrganizationChange,
+    ) -> Result<()> {
+        let mut current = self.inner.lock().await;
+        let mut next = current.clone();
+        let profile = next
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .context("Saved site no longer exists")?;
+        match change {
+            SiteOrganizationChange::Favorite { value } => profile.favorite = Some(value),
+            SiteOrganizationChange::Bookmark { value } => profile.bookmarked = Some(value),
+            SiteOrganizationChange::AddTag { value } => {
+                let value = organization_label(&value)?;
+                let tags = profile.tags.get_or_insert_with(Vec::new);
+                if !tags.contains(&value) {
+                    tags.push(value);
+                }
+            }
+            SiteOrganizationChange::AssignGroup { value } => {
+                profile.group = Some(organization_label(&value)?);
             }
         }
-        if let Err(error) = self.write(&g) {
-            *g = previous;
-            return Err(error);
+        self.write(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    /// Persist order and optional re-homing together, without touching auth.
+    pub async fn reorder(&self, ids: &[String]) -> Result<()> {
+        self.reorder_with_group(ids, None).await
+    }
+
+    pub async fn reorder_with_group(
+        &self,
+        ids: &[String],
+        group_change: Option<SiteGroupChange>,
+    ) -> Result<()> {
+        let mut current = self.inner.lock().await;
+        let mut next = current.clone();
+        let mut seen = std::collections::HashSet::new();
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(seen.insert(id), "Duplicate site in requested order");
+            let profile = next
+                .iter_mut()
+                .find(|profile| &profile.id == id)
+                .context("Saved site no longer exists")?;
+            profile.sort_order = Some(u32::try_from(index)?);
         }
+        if let Some(change) = group_change {
+            anyhow::ensure!(seen.contains(&change.id), "Moved site missing from order");
+            let profile = next
+                .iter_mut()
+                .find(|profile| profile.id == change.id)
+                .context("Saved site no longer exists")?;
+            profile.group = change
+                .group
+                .as_deref()
+                .map(organization_label)
+                .transpose()?;
+        }
+        self.write(&next)?;
+        *current = next;
         Ok(())
     }
 
@@ -331,6 +431,7 @@ impl ProfileStore {
     }
 
     fn write(&self, profiles: &[ConnectionProfile]) -> Result<()> {
+        self.ensure_promotion_confirmed()?;
         if let Some(reason) = &self.recovery_required {
             bail!("{reason}");
         }
@@ -405,6 +506,9 @@ impl ProfileStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error).context("inspect profile backup"),
         };
+        // From here, a failed operation may have changed the primary. Do
+        // not let another mutation publish a stale in-memory snapshot.
+        self.promotion_unconfirmed.store(true, Ordering::Release);
         if primary_exists {
             std::fs::rename(&self.path, &previous)
                 .context("preserve previous profile store without touching backup")?;
@@ -415,6 +519,10 @@ impl ProfileStore {
                     .context("profile promotion failed; previous store requires manual recovery")?;
             }
             return Err(error).context("promote complete profile store");
+        }
+        #[cfg(test)]
+        if self.fail_after_promotion.load(Ordering::Acquire) {
+            bail!("injected failure after profile promotion");
         }
         // A successfully promoted current store is now available. Keep the
         // immediate predecessor in .previous until .bak is safely installed.
@@ -446,6 +554,7 @@ impl ProfileStore {
                 .and_then(|dir| dir.sync_all())
                 .context("sync profile directory metadata")?;
         }
+        self.promotion_unconfirmed.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -803,6 +912,167 @@ mod recovery_tests {
             .unwrap()
             .contains("SENSITIVE_SENTINEL"));
         drop(recovered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn organization_updates_preserve_connection_metadata_and_reject_failed_writes() {
+        let dir = temp_profile_dir();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        let original: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Current site", "protocol": "sftp",
+            "host": "current.example.invalid", "port": 2222, "username": "operator",
+            "auth": {"kind": "keyref", "keyRef": "grant-key:p"},
+            "lastUsed": 123, "tags": ["existing"]
+        }))
+        .unwrap();
+        store.upsert(original).await.unwrap();
+        store
+            .update_organization("p", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .unwrap();
+        store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AddTag {
+                    value: "  existing  ".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AssignGroup {
+                    value: "Work".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert!(store
+            .update_organization("missing", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .is_err());
+        assert!(store
+            .update_organization(
+                "p",
+                SiteOrganizationChange::AddTag {
+                    value: "bad\nlabel".into(),
+                },
+            )
+            .await
+            .is_err());
+        let backup = dir.join("profiles.json.bak");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(store
+            .update_organization("p", SiteOrganizationChange::Bookmark { value: true })
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), before);
+        assert_eq!(store.get("p").await.unwrap().unwrap().bookmarked, None);
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        let saved = reopened.get("p").await.unwrap().unwrap();
+        assert_eq!(saved.host, "current.example.invalid");
+        assert_eq!(saved.port, 2222);
+        assert_eq!(saved.last_used, Some(123));
+        assert_eq!(saved.favorite, Some(true));
+        assert_eq!(saved.group.as_deref(), Some("Work"));
+        assert_eq!(saved.tags, Some(vec!["existing".to_string()]));
+        assert!(matches!(saved.auth, AuthMethod::KeyRef { key_ref } if key_ref == "grant-key:p"));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reorder_and_rehome_commit_together_or_preserve_previous_snapshot() {
+        let dir = temp_profile_dir();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        for id in ["a", "b"] {
+            let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "protocol": "sftp", "host": "files.example.invalid",
+                "port": 22, "username": "operator", "auth": {"kind": "agent"},
+                "group": "Old"
+            }))
+            .unwrap();
+            store.upsert(profile).await.unwrap();
+        }
+        let ids = vec!["b".to_string(), "a".to_string()];
+        let change = || SiteGroupChange {
+            id: "a".into(),
+            group: Some("New".into()),
+        };
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert!(store
+            .reorder_with_group(&["missing".to_string()], Some(change()))
+            .await
+            .is_err());
+        assert!(store
+            .reorder_with_group(&["a".to_string(), "a".to_string()], Some(change()))
+            .await
+            .is_err());
+        let backup = dir.join("profiles.json.bak");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(store
+            .reorder_with_group(&ids, Some(change()))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), before);
+        let unchanged = store.get("a").await.unwrap().unwrap();
+        assert_eq!(unchanged.group.as_deref(), Some("Old"));
+        assert_eq!(unchanged.sort_order, None);
+        std::fs::remove_dir(&backup).unwrap();
+        store
+            .reorder_with_group(&ids, Some(change()))
+            .await
+            .unwrap();
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        let a = reopened.get("a").await.unwrap().unwrap();
+        let b = reopened.get("b").await.unwrap().unwrap();
+        assert_eq!(a.group.as_deref(), Some("New"));
+        assert_eq!(a.sort_order, Some(1));
+        assert_eq!(b.group.as_deref(), Some("Old"));
+        assert_eq!(b.sort_order, Some(0));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_profile_promotion_blocks_stale_reads_and_writes() {
+        let dir = temp_profile_dir();
+        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Site", "protocol": "sftp",
+            "host": "files.example.invalid", "port": 22,
+            "username": "operator", "auth": {"kind": "agent"}
+        }))
+        .unwrap();
+        let store = ProfileStore::from_dir(&dir).unwrap();
+        store.upsert(profile).await.unwrap();
+        let before = std::fs::read(dir.join("profiles.json")).unwrap();
+        store.fail_after_promotion.store(true, Ordering::Release);
+        assert!(store
+            .update_organization("p", SiteOrganizationChange::Favorite { value: true })
+            .await
+            .is_err());
+        let promoted = std::fs::read(dir.join("profiles.json")).unwrap();
+        assert_ne!(before, promoted);
+        assert!(store.list().await.is_err());
+        assert!(store.get("p").await.is_err());
+        assert!(store.delete("p").await.is_err());
+        assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), promoted);
+        let previous = interrupted_profile_predecessor(&dir).unwrap().unwrap();
+        assert_eq!(std::fs::read(previous).unwrap(), before);
+        drop(store);
+        let reopened = ProfileStore::from_dir(&dir).unwrap();
+        assert_eq!(
+            reopened.get("p").await.unwrap().unwrap().favorite,
+            Some(true)
+        );
+        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

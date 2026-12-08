@@ -12,3 +12,11 @@ for(const language of ["php","javascript","html","css","text"]){
  assert.equal(tokenizeCode(s,language).map(t=>t.text).join(""),s);
 }
 console.log("PHP, JS, HTML and CSS highlighting preserves untrusted source text.");
+
+// Git checkout may use CRLF on Windows. Keep source-contract checks platform-independent.
+const editorSource = fs.readFileSync(new URL("../src/components/BuiltinCodeEditor.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+assert.ok(editorSource.includes("saveInFlight.current||pending||writing"), "no overlapping unacknowledged writes");
+assert.ok(editorSource.includes("saveInFlight.current=true;"), "lock before IPC");
+assert.ok(editorSource.includes("setSaved(pending.content);setPending(null);\n      saveInFlight.current=false;"), "release on remote acknowledgement");
+assert.ok(editorSource.includes("catch(err){saveInFlight.current=false;"), "failed local write remains retryable");
+assert.ok(editorSource.includes('!loaded?"Not loaded"'), "failed read cannot show Saved");

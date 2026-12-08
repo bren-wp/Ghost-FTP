@@ -100,6 +100,8 @@ jobs:
           KbdInteractiveAuthentication no
           PubkeyAuthentication yes
           UsePAM no
+          # Disposable loopback fixture: admit all 32 simultaneous handshakes.
+          MaxStartups 64:30:128
           PermitRootLogin no
           AllowUsers ghostftp_e2e
           Subsystem sftp internal-sftp
@@ -177,7 +179,8 @@ jobs:
                   return path
 
           handler = FTPHandler if mode == "ftp" else DosListHandler
-          handler.passive_ports = range(30000, 30010)
+          # Isolated fixture ports for 32 simultaneous data channels and TIME_WAIT.
+          handler.passive_ports = range(30000, 30200)
           port = {"ftp": 2121, "dos-list": 2123, "dos-invalid": 2124, "dos-no-a": 2125}[mode]
 
           handler.authorizer = authorizer
@@ -236,7 +239,7 @@ jobs:
           write_enable=YES
           local_root=/home/$USERNAME
           pam_service_name=vsftpd
-          # Eight independent workers continuously open and close protected
+          # Up to 32 independent workers continuously open and close protected
           # data sockets. Ten passive ports are insufficient once old sockets
           # linger in CLOSE_WAIT/TIME_WAIT and can trigger cross-session port
           # reuse under load. Allocate a dedicated, non-overlapping test range.
@@ -363,6 +366,58 @@ jobs:
           set -euo pipefail
           cargo test -p ghostftp --lib --locked
 
+      - name: Start authenticated real HTTPS WebDAV fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y apache2 apache2-utils
+          sudo a2enmod dav dav_fs ssl auth_basic authn_file
+          sudo install -d -m 0750 -o www-data -g www-data /var/lib/ghostftp-dav-e2e/share /var/lib/ghostftp-dav-e2e/locks
+          DAV_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$DAV_PASSWORD"
+          printf '%s\n' "$DAV_PASSWORD" | sudo htpasswd -ci /etc/apache2/ghostftp-dav-e2e.htpasswd ghostftp_dav_e2e
+          sudo chown root:www-data /etc/apache2/ghostftp-dav-e2e.htpasswd
+          sudo chmod 0640 /etc/apache2/ghostftp-dav-e2e.htpasswd
+          sudo tee /etc/apache2/sites-available/ghostftp-dav-e2e.conf >/dev/null <<'EOF'
+          Listen 127.0.0.1:8443
+          <VirtualHost 127.0.0.1:8443>
+              ServerName localhost
+              SSLEngine on
+              SSLCertificateFile /etc/ssl/certs/ghostftp-e2e-server.crt
+              SSLCertificateKeyFile /etc/ssl/private/ghostftp-e2e-server.key
+              DAVLockDB /var/lib/ghostftp-dav-e2e/locks/davlock
+              DocumentRoot /var/lib/ghostftp-dav-e2e/share
+              <Directory /var/lib/ghostftp-dav-e2e/share>
+                  Options None
+                  AllowOverride None
+                  DAV On
+                  AuthType Basic
+                  AuthName "Ghost FTP isolated WebDAV E2E"
+                  AuthUserFile /etc/apache2/ghostftp-dav-e2e.htpasswd
+                  Require valid-user
+              </Directory>
+          </VirtualHost>
+          EOF
+          sudo a2ensite ghostftp-dav-e2e
+          sudo apache2ctl configtest
+          sudo systemctl restart apache2
+          status="$(curl --silent --show-error --fail --noproxy '*' --user "ghostftp_dav_e2e:$DAV_PASSWORD" --request PROPFIND --header 'Depth: 0' --output /dev/null --write-out '%{http_code}' https://localhost:8443/)"
+          test "$status" = 207
+          {
+            echo 'GHOSTFTP_WEBDAV_URL=https://localhost:8443/'
+            echo 'GHOSTFTP_WEBDAV_USER=ghostftp_dav_e2e'
+            echo "GHOSTFTP_WEBDAV_PASS=$DAV_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Run real authenticated HTTPS WebDAV acceptance
+        working-directory: ghostftp-desktop/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name=remotefs::webdav::tests::live_webdav_roundtrip
+          cargo test -p ghostftp --lib --locked -- --list | grep -Fx "$test_name: test"
+          cargo test -p ghostftp --lib --locked "$test_name" -- --ignored --exact --nocapture
+
       - name: Run real protocol E2E
         working-directory: ghostftp-desktop/src-tauri
         shell: bash
@@ -375,7 +430,7 @@ jobs:
           echo "Full real FTP/FTPS/SFTP security and protocol E2E suite"
           cargo test -p ghostftp --test protocol_e2e --locked -- --test-threads=1 --nocapture
 
-          # Repeat the independently isolated 1/4/8-worker FULL SHA-256 matrix
+          # Repeat the independently isolated 1/4/8/16/32-worker FULL SHA-256 matrix
           # twice more (three total). This case is idempotent and uses unique
           # remote paths on each run, unlike the stateful host-key mutation.
           # A data-channel TLS failure at any worker still fails the release.
@@ -438,7 +493,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force ghostftp-desktop/dist | Out-Null
           Set-Content ghostftp-desktop/dist/index.html '<!doctype html><html><body></body></html>'
-      - name: Real FTP transfer safety and 1/4/8 parallel SHA-256 integrity on Windows
+      - name: Real FTP transfer safety and 1/4/8/16/32 parallel SHA-256 integrity on Windows
         working-directory: ghostftp-desktop/src-tauri
         shell: pwsh
         run: |
@@ -475,7 +530,7 @@ jobs:
               Write-Output "Windows network transfer E2E attempt $attempt/2"
               cargo test -p ghostftp --test protocol_e2e --locked real_windows_ftp_roundtrip -- --exact --nocapture
               if ($LASTEXITCODE -ne 0) { throw "Windows FTP E2E failed in attempt $attempt" }
-              Write-Output "Windows 1/4/8 simultaneous FTP data-channel SHA-256 roundtrip attempt $attempt/2"
+              Write-Output "Windows 1/4/8/16/32 simultaneous FTP data-channel SHA-256 roundtrip attempt $attempt/2"
               cargo test -p ghostftp --test protocol_e2e --locked real_windows_concurrent_ftp_roundtrips -- --exact --nocapture
               if ($LASTEXITCODE -ne 0) { throw "Windows FTP parallel integrity E2E failed in attempt $attempt" }
             }

@@ -171,6 +171,7 @@ impl EditManager {
                 .transfers
                 .background_admission()?,
         );
+        let name = editor_local_leaf(&remote_path)?;
         let edit_id = Uuid::new_v4().to_string();
         let parent = std::env::temp_dir().join("ghostftp-edits");
         std::fs::create_dir_all(&parent).context("create private editor directory")?;
@@ -191,11 +192,6 @@ impl EditManager {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
             .context("secure editor workspace")?;
 
-        let name = remote_path
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("file");
         let local_path = base.join(name);
 
         // Download the file into the tempfile.
@@ -430,6 +426,35 @@ impl EditManager {
 impl Default for EditManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Use the same portable name policy as ordinary downloads. Never resolve a
+/// server-controlled device name, alternate data stream or parent segment.
+fn editor_local_leaf(remote_path: &str) -> Result<&str> {
+    let name = remote_path.rsplit(['/', '\\']).next().unwrap_or("");
+    anyhow::ensure!(
+        crate::transfer::safe_local_download_leaf(name),
+        "Remote file name cannot be safely edited on this device"
+    );
+    Ok(name)
+}
+
+fn verify_editor_agent_write(
+    response: ghostftp_agent_proto::msg::Response,
+    expected: u64,
+) -> Result<()> {
+    use ghostftp_agent_proto::msg::Response;
+    match response {
+        Response::Written { bytes } => {
+            anyhow::ensure!(
+                bytes == expected,
+                "Agent acknowledged an incomplete editor write"
+            );
+            Ok(())
+        }
+        Response::Error { .. } => anyhow::bail!("Agent refused editor write"),
+        _ => anyhow::bail!("Agent did not acknowledge editor write"),
     }
 }
 
@@ -916,18 +941,30 @@ pub(crate) async fn upload_from(
         }
         Session::Agent(agent) => {
             use base64::Engine as _;
-            use ghostftp_agent_proto::msg::{Request, Response};
+            use ghostftp_agent_proto::msg::Request;
             let mut file = tokio::fs::File::open(&local).await?;
             let mut buf = vec![0u8; 128 * 1024];
             let mut offset: u64 = 0;
             let mut first = true;
+            if size == 0 {
+                let response = agent
+                    .request(Request::WriteChunk {
+                        path: remote_path.to_string(),
+                        offset: 0,
+                        data: String::new(),
+                        truncate: true,
+                        done: true,
+                    })
+                    .await?;
+                verify_editor_agent_write(response, 0)?;
+            }
             loop {
                 let n = file.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
                 let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                match agent
+                let response = agent
                     .request(Request::WriteChunk {
                         path: remote_path.to_string(),
                         offset,
@@ -935,19 +972,17 @@ pub(crate) async fn upload_from(
                         truncate: first,
                         done: false,
                     })
-                    .await?
-                {
-                    Response::Written { .. } => {}
-                    Response::Error { message, .. } => {
-                        return Err(anyhow::anyhow!("write {remote_path}: {message}"))
-                    }
-                    other => {
-                        return Err(anyhow::anyhow!("write {remote_path}: unexpected {other:?}"))
-                    }
-                }
+                    .await?;
+                verify_editor_agent_write(response, n as u64)?;
                 offset += n as u64;
                 first = false;
             }
+            let source_after = file.metadata().await?.len();
+            let (remote_after, exists) = crate::transfer::agent_stat(agent, remote_path).await?;
+            anyhow::ensure!(
+                exists && offset == size && source_after == size && remote_after == size,
+                "Agent editor save could not verify the final file length"
+            );
         }
     }
     Ok(size)
@@ -956,6 +991,40 @@ pub(crate) async fn upload_from(
 #[cfg(test)]
 mod builtin_editor_integrity_tests {
     use super::*;
+
+    #[test]
+    fn editor_rejects_unsafe_local_leaf_names() {
+        for path in [
+            "/",
+            "/folder/..",
+            "/folder/.",
+            "/folder/CON.txt",
+            "/folder/NUL",
+            "/folder/file:stream",
+            "/folder/trailing.",
+            "/folder/trailing ",
+            "C:\\folder\\COM1",
+            "/folder/control\nname",
+        ] {
+            assert!(editor_local_leaf(path).is_err(), "{path:?}");
+        }
+        assert_eq!(editor_local_leaf("/folder/index.php").unwrap(), "index.php");
+        assert_eq!(
+            editor_local_leaf("/folder/članak.txt").unwrap(),
+            "članak.txt"
+        );
+    }
+
+    #[test]
+    fn agent_editor_requires_exact_chunk_acknowledgement() {
+        use ghostftp_agent_proto::msg::Response;
+        assert!(verify_editor_agent_write(Response::Written { bytes: 0 }, 0).is_ok());
+        assert!(verify_editor_agent_write(Response::Written { bytes: 128 }, 128).is_ok());
+        assert!(verify_editor_agent_write(Response::Written { bytes: 0 }, 128).is_err());
+        assert!(verify_editor_agent_write(Response::Written { bytes: 129 }, 128).is_err());
+        assert!(verify_editor_agent_write(Response::Ok, 0).is_err());
+        assert!(verify_editor_agent_write(Response::error("denied"), 0).is_err());
+    }
 
     #[test]
     fn same_timestamp_and_length_edit_changes_fingerprint() {

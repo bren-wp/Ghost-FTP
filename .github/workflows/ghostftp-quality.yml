@@ -443,6 +443,14 @@ jobs:
           npm run check
           npm run build
 
+      - name: Publish functional control inventory (static)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: GhostFTP-Functional-Control-Inventory
+          path: build/audit/functional-control-inventory.json
+          if-no-files-found: warn
+
   rust:
     name: Rust workspace
     runs-on: ubuntu-22.04

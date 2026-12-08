@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp-agent-proto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "ghostftp-agentd"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

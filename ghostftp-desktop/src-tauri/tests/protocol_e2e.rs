@@ -1589,7 +1589,7 @@ async fn real_concurrent_protocol_roundtrips() -> Result<()> {
             port,
             &username,
             &password,
-            &[1, 4, 8],
+            &[1, 4, 8, 16, 32],
             1024 * 1024 + 17,
         )
         .await?;
@@ -1794,7 +1794,7 @@ async fn real_windows_concurrent_ftp_roundtrips() -> Result<()> {
     let username = required("GHOSTFTP_E2E_USERNAME")?;
     let password = required("GHOSTFTP_E2E_PASSWORD")?;
 
-    // Ghost FTP by Brendigo: prove 1/4/8 independent Windows data channels
+    // Ghost FTP by Brendigo: prove 1/4/8/16/32 independent Windows data channels
     // preserve exact payload length and full SHA-256 after upload/download.
     // Each transfer spans multiple native 64-KiB chunks.
     run_concurrent_protocol_matrix(
@@ -1803,7 +1803,7 @@ async fn real_windows_concurrent_ftp_roundtrips() -> Result<()> {
         port("GHOSTFTP_E2E_FTP_PORT")?,
         &username,
         &password,
-        &[1, 4, 8],
+        &[1, 4, 8, 16, 32],
         1024 * 1024 + 17,
     )
     .await?;

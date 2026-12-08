@@ -21,6 +21,8 @@ import type {
   SyncPlan,
   SyncReason,
   SyncStrategy,
+  ThreeWayPreview,
+  ThreeWayDecision,
 } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import { messageOf } from "@/lib/errors";
@@ -44,13 +46,27 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const [direction, setDirection] = useState<SyncDirection>("localToRemote");
   const [strategy, setStrategy] = useState<SyncStrategy>("additive");
   const [plan, setPlan] = useState<SyncPlan | null>(null);
+  const [comparison, setComparison] = useState<{
+    sessionId: string;
+    localPath: string;
+    remotePath: string;
+    result: ThreeWayPreview;
+  } | null>(null);
+  const [baselineSaved, setBaselineSaved] = useState<{
+    sessionId: string;
+    localPath: string;
+    remotePath: string;
+  } | null>(null);
   const [planning, setPlanning] = useState(false);
   const requestInFlight = useRef(false);
   const [executing, setExecuting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(panelRef, { onClose });
+  const closeIfIdle = () => {
+    if (!requestInFlight.current) onClose();
+  };
+  useDialog(panelRef, { onClose: closeIfIdle });
 
   // The remote pane can be browsing into a path that doesn't make sense as
   // a sync root (e.g. an object-store flat prefix). We don't gate on that
@@ -60,12 +76,58 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     plan.localRoot === localPath && plan.remoteRoot === remotePath &&
     plan.direction === direction && plan.strategy === strategy ? plan : null;
 
+  const currentComparison = comparison &&
+    comparison.sessionId === sessionId &&
+    comparison.localPath === localPath &&
+    comparison.remotePath === remotePath ? comparison.result : null;
+
+  const compareFolders = async () => {
+    if (!sessionId || requestInFlight.current) return;
+    requestInFlight.current = true;
+    setPlanning(true);
+    setError(null);
+    setPlan(null);
+    setComparison(null);
+    setBaselineSaved(null);
+    try {
+      const result = await ipc.syncThreeWayPreview(sessionId, localPath, remotePath);
+      setComparison({ sessionId, localPath, remotePath, result });
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      requestInFlight.current = false;
+      setPlanning(false);
+    }
+  };
+
+  const saveBaseline = async () => {
+    if (!sessionId || !currentComparison || requestInFlight.current ||
+      Object.keys(currentComparison.decisions).length !== 0) return;
+    requestInFlight.current = true;
+    setPlanning(true);
+    setError(null);
+    setBaselineSaved(null);
+    try {
+      await ipc.syncThreeWayCheckpoint(sessionId, localPath, remotePath, currentComparison.fingerprint);
+      setComparison(null);
+      setBaselineSaved({ sessionId, localPath, remotePath });
+    } catch (e) {
+      setError(messageOf(e));
+      setComparison(null);
+    } finally {
+      requestInFlight.current = false;
+      setPlanning(false);
+    }
+  };
+
   const computePlan = async () => {
     if (!sessionId || requestInFlight.current) return;
     requestInFlight.current = true;
     setPlanning(true);
     setError(null);
     setPlan(null);
+    setComparison(null);
+    setBaselineSaved(null);
     try {
       const result = await ipc.syncPlan(
         sessionId,
@@ -123,7 +185,8 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           )}
           <div className="flex-1" />
           <button
-            onClick={onClose}
+            onClick={closeIfIdle}
+            disabled={planning || executing}
             className="rounded-md px-2 py-0.5 text-[11px] text-text-muted hover:bg-bg-hover hover:text-text"
           >
             Close
@@ -141,13 +204,25 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
                 <DirectionButton
                   active={direction === "localToRemote"}
-                  onClick={() => setDirection("localToRemote")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setDirection("localToRemote");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<ArrowRight size={12} />}
                   label="Local → Remote"
                 />
                 <DirectionButton
                   active={direction === "remoteToLocal"}
-                  onClick={() => setDirection("remoteToLocal")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setDirection("remoteToLocal");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<ArrowLeft size={12} />}
                   label="Remote → Local"
                 />
@@ -160,14 +235,26 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
                 <DirectionButton
                   active={strategy === "additive"}
-                  onClick={() => setStrategy("additive")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setStrategy("additive");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<Plus size={12} />}
                   label="Additive"
                   hint="copy only"
                 />
                 <DirectionButton
                   active={strategy === "mirror"}
-                  onClick={() => setStrategy("mirror")}
+                  disabled={planning || executing}
+                  onClick={() => {
+                    if (!requestInFlight.current) {
+                      setStrategy("mirror");
+                      setPlan(null);
+                    }
+                  }}
                   icon={<Trash2 size={12} />}
                   label="Mirror"
                   hint="includes deletes"
@@ -185,7 +272,17 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
             </div>
           )}
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap justify-end gap-2">
+            {["ftp", "ftps", "sftp"].includes(activeProfile?.protocol ?? "") && (
+              <button
+                onClick={compareFolders}
+                disabled={!sessionId || planning || executing}
+                className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
+              >
+                <ArrowRightLeft size={12} />
+                Compare both folders
+              </button>
+            )}
             <button
               onClick={computePlan}
               disabled={!sessionId || planning || executing}
@@ -212,6 +309,18 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           <PlanSummary plan={currentPlan} />
         )}
 
+        {currentComparison && (
+          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} busy={planning} />
+        )}
+        {baselineSaved && !comparison &&
+          baselineSaved.sessionId === sessionId &&
+          baselineSaved.localPath === localPath &&
+          baselineSaved.remotePath === remotePath && (
+          <div role="status" className="mx-4 mb-3 text-xs text-success">
+            Common baseline saved.
+          </div>
+        )}
+
         <div className="mt-auto flex items-center justify-between gap-2 border-t border-border bg-bg-subtle px-4 py-3 text-[11px] text-text-dim">
           <span>
             {currentPlan
@@ -220,7 +329,8 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={onClose}
+              onClick={closeIfIdle}
+            disabled={planning || executing}
               className="rounded-md border border-border bg-bg-panel px-3 py-1.5 text-xs hover:bg-bg-hover"
             >
               Cancel
@@ -240,6 +350,64 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+const comparisonLabels: Record<ThreeWayDecision, string> = {
+  copyLocalToRemote: "Local → Remote",
+  copyRemoteToLocal: "Remote → Local",
+  reviewDeletion: "Review deletion",
+  conflict: "Conflict",
+};
+
+function ThreeWaySummary({
+  preview,
+  onSave,
+  busy,
+}: {
+  preview: ThreeWayPreview;
+  onSave: () => void;
+  busy: boolean;
+}) {
+  const entries = Object.entries(preview.decisions);
+  const pageSize = 200;
+  const [page, setPage] = useState(0);
+  const pageCount = Math.max(1, Math.ceil(entries.length / pageSize));
+  const start = page * pageSize;
+  return (
+    <div className="mx-4 mb-3 min-h-0 overflow-auto rounded-md border border-border bg-bg-subtle text-xs">
+      <div className="space-y-2 border-b border-border p-3">
+        <p>{preview.baselineRevision ? "Compared with saved baseline." : "No common baseline saved."}</p>
+        <p className="text-text-muted">Comparison only. No files are changed.</p>
+        {entries.length === 0 && (
+          <>
+            <p>Both folders match.</p>
+            <button
+              onClick={onSave}
+              disabled={busy}
+              className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
+            >
+              Save common baseline
+            </button>
+          </>
+        )}
+      </div>
+      {entries.slice(start, start + pageSize).map(([path, decision]) => (
+        <Row key={path} dangerTone={decision === "conflict" || decision === "reviewDeletion"}>
+          <span className="shrink-0">{comparisonLabels[decision]}</span>
+          <code className="min-w-0 flex-1 break-all font-mono">{path}</code>
+        </Row>
+      ))}
+      {entries.length > 0 && (
+        <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-panel p-2 text-text-muted">
+          <span><span>Differences:</span> <code>{start + 1}–{Math.min(start + pageSize, entries.length)} / {entries.length}</code></span>
+          <div className="flex gap-2">
+            <button type="button" disabled={busy || page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} className="rounded border border-border px-2 py-1 hover:bg-bg-hover disabled:opacity-40">Previous</button>
+            <button type="button" disabled={busy || page + 1 >= pageCount} onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))} className="rounded border border-border px-2 py-1 hover:bg-bg-hover disabled:opacity-40">Next</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -284,8 +452,10 @@ function DirectionButton({
   label,
   hint,
   danger,
+  disabled,
 }: {
   active: boolean;
+  disabled: boolean;
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
@@ -296,8 +466,9 @@ function DirectionButton({
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       className={cn(
-        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors",
+        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors disabled:opacity-40",
         active
           ? danger
             ? "bg-danger-soft text-text ring-1 ring-inset ring-danger/40"

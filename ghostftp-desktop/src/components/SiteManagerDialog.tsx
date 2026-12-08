@@ -42,7 +42,7 @@ interface Props {
 }
 
 type View = "all" | "favorites" | "recent" | "bookmarks" | string;
-type Action = "save" | "test" | "connect" | "duplicate" | "delete" | "favorite" | null;
+type Action = "save" | "test" | "connect" | "duplicate" | "delete" | "favorite" | "export" | null;
 
 
 const DIRECT_EDIT_PROTOCOLS = new Set<Protocol>(["sftp", "ftp", "ftps"]);
@@ -54,6 +54,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
   const connect = useConnections((s) => s.connect);
   const sessions = useConnections((s) => s.sessions);
   const saveProfile = useConnections((s) => s.saveProfile);
+  const loadProfiles = useConnections((s) => s.loadProfiles);
   const duplicateProfile = useConnections((s) => s.duplicateProfile);
   const deleteProfile = useConnections((s) => s.deleteProfile);
   const openNewConnection = useLayout((s) => s.openNewConnection);
@@ -187,7 +188,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
 
   const select = (id: string) => {
     if (id === selectedId) return;
-    if (editing || action) {
+    if (editing || actionRef.current) {
       toast.info("Finish editing", "Save or cancel changes before selecting a different site.");
       return;
     }
@@ -238,7 +239,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
   const toggleBookmark = async () => {
     if (!selected || editing || action || !beginAction("save")) return;
     try {
-      await saveProfile({ ...selected, bookmarked: !selected.bookmarked });
+      await ipc.updateSiteOrganization(selected.id, { kind: "bookmark", value: !selected.bookmarked });
+      await loadProfiles();
       toast.info(
         selected.bookmarked ? "Bookmark removed" : "Bookmarked",
         selected.name
@@ -277,6 +279,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
       toast.info("Nothing to export", "Create or import a site profile first.");
       return;
     }
+    if (editing || !beginAction("export")) return;
     try {
       const path = await saveDialog({
         title: "Export Ghost FTP sites",
@@ -288,6 +291,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
       toast.success("Sites exported", `${count} profile${count === 1 ? "" : "s"} saved securely without credentials.`);
     } catch (error) {
       toastError(error, "Couldn't export sites");
+    } finally {
+      endAction();
     }
   };
 
@@ -325,11 +330,12 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
     if (!beginAction("save")) return;
     try {
       if (addingMeta === "tag") {
-        const nextTags = Array.from(new Set([...(selected.tags ?? []), value]));
-        await saveProfile({ ...selected, tags: nextTags });
+        await ipc.updateSiteOrganization(selected.id, { kind: "addTag", value });
+        await loadProfiles();
         setView(`tag:${value}`);
       } else {
-        await saveProfile({ ...selected, group: value });
+        await ipc.updateSiteOrganization(selected.id, { kind: "assignGroup", value });
+        await loadProfiles();
         setView(`folder:${value}`);
       }
       setMetaValue("");
@@ -346,7 +352,8 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
     if (editing || action || !beginAction("favorite")) return;
     setFavoriteBusyId(profile.id);
     try {
-      await saveProfile({ ...profile, favorite: !profile.favorite });
+      await ipc.updateSiteOrganization(profile.id, { kind: "favorite", value: !profile.favorite });
+      await loadProfiles();
       toast.info(
         profile.favorite ? "Removed from favorites" : "Added to favorites",
         profile.name
@@ -432,6 +439,7 @@ export function SiteManagerDialog({ onClose, initialView = "all" }: Props) {
               <button
                 type="button"
                 className="ghost-mini-button"
+                disabled={Boolean(action) || editing}
                 onClick={() => void exportSites()}
               >
                 <Upload size={14} /> Export
@@ -866,6 +874,7 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
   const [saved, setSaved] = useState<number | null>(null);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  const saveInFlight = useRef(false);
   const [loadError, setLoadError] = useState(false);
   useEffect(() => {
     let active = true;
@@ -883,7 +892,8 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
   const rate = Number(value);
   const valid = value.trim() !== "" && Number.isSafeInteger(rate) && rate >= 0 && rate <= 1048576;
   const save = async () => {
-    if (busy || disabled || saved === null || !valid || rate === saved) return;
+    if (saveInFlight.current || busy || disabled || saved === null || !valid || rate === saved) return;
+    saveInFlight.current = true;
     setBusy(true);
     try {
       const confirmed = await ipc.transferProfileThrottle(profileId, rate);
@@ -893,6 +903,7 @@ function SiteBandwidthLimit({ profileId, disabled }: { profileId: string; disabl
     } catch (error) {
       toastError(error, "Couldn't save site bandwidth limit");
     } finally {
+      saveInFlight.current = false;
       setBusy(false);
     }
   };

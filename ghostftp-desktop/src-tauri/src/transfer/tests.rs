@@ -945,6 +945,7 @@ async fn completed_row_and_sqlite_ledger_reject_stale_progress_after_success() {
             profile_id: "profile".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/queued-upload.bin"),
             final_remote: "/remote/queued-upload.bin".to_string(),
             allow_replace: false,
@@ -986,6 +987,7 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
             profile_id: "profile".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1029,6 +1031,317 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
     assert_eq!(durable.transfer.status, memory.status);
     assert_eq!(durable.transfer.transferred, memory.transferred);
     assert_eq!(memory.transferred, 1024);
+}
+
+#[tokio::test]
+async fn failed_progress_checkpoint_keeps_commit_marker_and_bounds_retry_attempts() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "progress-write-failure";
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: "profile".into(),
+        destination_binding: None,
+        authorization: None,
+        source_sha256: None,
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+    mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+    let before = db.transfer_ledger_list().unwrap();
+    let committed = Instant::now() - TRANSFER_LEDGER_PROGRESS_INTERVAL;
+    mgr.persisted_at.lock().await.insert(id.into(), committed);
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    row.transferred = 256;
+    mgr.persist_snapshot(row.clone(), true).await;
+    assert_eq!(mgr.persisted_at.lock().await.get(id), Some(&committed));
+    assert!(mgr.failed_progress_at.lock().await.contains_key(id));
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    // A forced lifecycle checkpoint bypasses progress backoff.
+    mgr.persist_snapshot(row, true).await;
+    assert!(!mgr.failed_progress_at.lock().await.contains_key(id));
+    assert!(mgr.persisted_at.lock().await[id] >= committed);
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(durable.transfer.transferred, 256);
+}
+
+#[tokio::test]
+async fn terminal_journal_survives_reopen_without_authorizing_replay() {
+    let dir = std::env::temp_dir().join(format!("ghostftp-terminal-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ghostftp.db");
+    let id = "unresolved-terminal";
+    let before;
+    {
+        let db = Arc::new(crate::db::Db::open(&path).unwrap());
+        db.settings_set("theme", "\"dark\"").unwrap();
+        let mgr = TransferManager::with_db(db.clone());
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            source_sha256: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        };
+        let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+        row.transferred = row.size;
+        mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+        before = db.transfer_ledger_list().unwrap();
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        let visible = mgr.finish_transfer(id, Ok(())).await.unwrap();
+        assert_eq!(visible.status, TransferStatus::Error);
+        assert!(db.terminal_journal_contains(id).unwrap());
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    }
+    {
+        let db = Arc::new(crate::db::Db::open(&path).unwrap());
+        let mgr = TransferManager::with_db(db.clone());
+        let visible = mgr.snapshot(id).await.unwrap();
+        assert_eq!(visible.status, TransferStatus::Error);
+        assert_eq!(visible.error.as_deref(), Some(RESTART_TERMINAL_MESSAGE));
+        assert!(mgr.reset_for_retry(id).await.is_err());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        assert!(mgr.begin_update_maintenance().await.is_err());
+        assert!(mgr.queue_state().await.waiting.is_empty());
+        db.transfer_ledger_prune(0).unwrap();
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(db.terminal_journal_contains(id).unwrap());
+        assert_eq!(
+            db.settings_get("theme").unwrap().as_deref(),
+            Some("\"dark\"")
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_replay() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    for (id, expected) in [
+        ("pending-done", TransferStatus::Done),
+        ("pending-error", TransferStatus::Error),
+        ("pending-cancel", TransferStatus::Canceled),
+    ] {
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            source_sha256: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        };
+        let mut row = terminal_race_test_row(id, TransferStatus::Transferring);
+        row.transferred = row.size;
+        mgr.admit_new_transfer(&row, descriptor).await.unwrap();
+        let before = db.transfer_ledger_list().unwrap();
+        let token = Arc::new(AtomicBool::new(false));
+        mgr.cancels
+            .lock()
+            .await
+            .insert(id.into(), Arc::clone(&token));
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        let visible = match expected {
+            TransferStatus::Done => mgr.finish_transfer(id, Ok(())).await.unwrap(),
+            TransferStatus::Error => mgr
+                .finish_transfer(id, Err(anyhow::anyhow!("network timeout")))
+                .await
+                .unwrap(),
+            TransferStatus::Canceled => {
+                let canceled = mgr.mark_canceled(id).await.unwrap();
+                assert!(token.load(Ordering::Acquire));
+                canceled
+            }
+            _ => unreachable!(),
+        };
+        assert_ne!(visible.status, TransferStatus::Done);
+        assert_eq!(visible.error.as_deref(), Some(PENDING_TERMINAL_MESSAGE));
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(mgr.ensure_terminal_saved(id).await.is_err());
+        assert!(mgr.reset_for_new_run(id, Some(2048)).await.is_err());
+        assert!(mgr.begin_update_maintenance().await.is_err());
+        assert!(mgr.finish_transfer(id, Ok(())).await.is_none());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        assert!(db.terminal_journal_contains(id).unwrap());
+        db.set_test_transfer_ledger_write_failure(false).unwrap();
+        let repaired = mgr.reconcile_terminal(id, None).await.unwrap();
+        assert_eq!(repaired.status, expected);
+        assert_eq!(repaired.transferred, row.transferred);
+        assert!(mgr.ensure_terminal_saved(id).await.is_ok());
+        assert!(!db.terminal_journal_contains(id).unwrap());
+        assert!(mgr.reconcile_terminal(id, None).await.is_none());
+        let durable = db
+            .transfer_ledger_list()
+            .unwrap()
+            .into_iter()
+            .find(|(row_id, _, _)| row_id == id)
+            .unwrap();
+        let envelope: PersistedTransferEnvelope = serde_json::from_str(&durable.1).unwrap();
+        assert_eq!(envelope.transfer.status, expected);
+        assert_eq!(envelope.transfer.error, repaired.error);
+        assert!(mgr.queue_state().await.waiting.is_empty());
+    }
+    assert!(mgr.pending_terminal.lock().await.is_empty());
+    assert!(mgr.begin_update_maintenance().await.is_ok());
+}
+
+#[tokio::test]
+async fn failed_retry_ledger_write_preserves_terminal_state_and_previous_payload() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "retry-write-failure";
+    mgr.persisted_retry.lock().await.insert(
+        id.into(),
+        PersistedRetryInfo::Upload {
+            profile_id: "profile".into(),
+            destination_binding: None,
+            authorization: None,
+            source_sha256: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        },
+    );
+    let mut original = terminal_race_test_row(id, TransferStatus::Error);
+    original.transferred = 512;
+    original.error = Some("previous failure".into());
+    mgr.insert(original.clone()).await;
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    for repeat_size in [None, Some(2048)] {
+        assert!(mgr.reset_for_new_run(id, repeat_size).await.is_err());
+        let current = mgr.snapshot(id).await.unwrap();
+        assert_eq!(current.status, original.status);
+        assert_eq!(current.size, original.size);
+        assert_eq!(current.transferred, original.transferred);
+        assert_eq!(current.error, original.error);
+        assert_eq!(current.started_at, original.started_at);
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert!(mgr.queue_state().await.waiting.is_empty());
+    }
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.reset_for_retry(id).await.unwrap();
+    let current = mgr.snapshot(id).await.unwrap();
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(current.status, TransferStatus::Queued);
+    assert_eq!(durable.transfer.status, current.status);
+    assert_eq!(durable.transfer.transferred, 0);
+    assert!(durable.transfer.error.is_none());
+}
+
+#[tokio::test]
+async fn new_transfer_ledger_failure_prevents_live_admission() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "initial-write-failure";
+    let row = terminal_race_test_row(id, TransferStatus::Queued);
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: "profile".into(),
+        destination_binding: None,
+        authorization: None,
+        source_sha256: None,
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    assert!(mgr
+        .admit_new_transfer(&row, descriptor.clone())
+        .await
+        .is_err());
+    assert!(mgr.snapshot(id).await.is_none());
+    assert!(!mgr.persisted_retry.lock().await.contains_key(id));
+    assert!(mgr.queue_state().await.waiting.is_empty());
+    assert!(db.transfer_ledger_list().unwrap().is_empty());
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.admit_new_transfer(&row, descriptor.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.snapshot(id).await.unwrap().status,
+        TransferStatus::Queued
+    );
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(durable.transfer.id, id);
+    assert_eq!(durable.transfer.status, TransferStatus::Queued);
+    assert!(mgr.admit_new_transfer(&row, descriptor).await.is_err());
+    assert_eq!(db.transfer_ledger_list().unwrap(), rows);
+}
+
+#[tokio::test]
+async fn pause_and_resume_require_durable_ledger_transition() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "pause-persistence";
+    let descriptor = PersistedRetryInfo::Upload {
+        profile_id: "profile".into(),
+        destination_binding: None,
+        authorization: None,
+        source_sha256: None,
+        local: PathBuf::from("/tmp/source.bin"),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    mgr.admit_new_transfer(
+        &terminal_race_test_row(id, TransferStatus::Queued),
+        descriptor,
+    )
+    .await
+    .unwrap();
+    let gate = PauseGate::new();
+    mgr.pauses.lock().await.insert(id.into(), gate.clone());
+    mgr.waiting.lock().await.push_back(id.into());
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    assert!(mgr.commit_pause_state(id, true).await.is_err());
+    assert!(!gate.is_paused());
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Queued);
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.commit_pause_state(id, true).await.unwrap();
+    assert!(gate.is_paused());
+    mgr.update(id, |t| t.status = TransferStatus::Transferring)
+        .await;
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Paused);
+    let paused = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&paused[0].1).unwrap();
+    assert_eq!(durable.transfer.status, TransferStatus::Paused);
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    assert!(mgr.commit_pause_state(id, false).await.is_err());
+    assert!(gate.is_paused());
+    assert_eq!(db.transfer_ledger_list().unwrap(), paused);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    mgr.commit_pause_state(id, false).await.unwrap();
+    assert!(!gate.is_paused());
+    assert_eq!(mgr.get(id).await.unwrap().status, TransferStatus::Queued);
+    let rows = db.transfer_ledger_list().unwrap();
+    let durable: PersistedTransferEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(durable.transfer.status, TransferStatus::Queued);
+    assert!(mgr.commit_pause_state(id, false).await.is_err());
+}
+
+#[tokio::test]
+async fn durable_retry_requires_original_recovery_descriptor() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let mgr = TransferManager::with_db(db.clone());
+    let id = "missing-retry-descriptor";
+    mgr.insert(terminal_race_test_row(id, TransferStatus::Canceled))
+        .await;
+    assert!(mgr.reset_for_retry(id).await.is_err());
+    assert_eq!(
+        mgr.snapshot(id).await.unwrap().status,
+        TransferStatus::Canceled
+    );
+    assert!(mgr.queue_state().await.waiting.is_empty());
+    assert!(db.transfer_ledger_list().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1101,6 +1414,7 @@ async fn persisted_failed_transfer_can_reattach_after_restart() {
             profile_id: "profile-retry".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1210,6 +1524,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
             profile_id: "p".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/active"),
             final_remote: "/active".to_string(),
             allow_replace: false,
@@ -1371,6 +1686,7 @@ async fn queue_priority_survives_sqlite_restart_and_explicit_retry() {
             profile_id: "saved-profile".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2527,6 +2843,7 @@ fn recovery_destination_detects_profile_changes_without_recording_secrets() {
         profile_id: profile.id.clone(),
         destination_binding: Some(binding.clone()),
         authorization: None,
+        source_sha256: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -2578,6 +2895,7 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
             profile_id: "site".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2591,12 +2909,96 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
     db.transfer_ledger_upsert("future", &future).unwrap();
     let manager = TransferManager::with_db(db.clone());
     assert!(manager.list().await.is_empty());
+    assert!(manager.transfer_admission().is_err());
+    assert!(manager.background_admission().is_err());
+    assert!(manager.begin_update_maintenance().await.is_err());
+    assert!(manager.ensure_terminal_saved("future").await.is_err());
     let rows = db.transfer_ledger_list().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows
         .iter()
         .any(|row| row.0 == "broken" && row.1 == "{invalid"));
     assert!(rows.iter().any(|row| row.0 == "future" && row.1 == future));
+}
+
+#[tokio::test]
+async fn recovered_upload_requires_full_source_hash_in_authorized_payload() {
+    use sha2::{Digest, Sha256};
+    let root = test_dirs("full-recovery-source");
+    let path = root.join("local/source.bin");
+    let mut bytes = vec![0xA5; 512 * 1024];
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    let (_, hash) = full_source_sha256(&path).await.unwrap();
+    assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    let mut descriptor = PersistedRetryInfo::Upload {
+        profile_id: "site".into(),
+        destination_binding: None,
+        authorization: None,
+        source_sha256: Some(hash),
+        local: path.clone(),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    let original_payload = descriptor.authorization_payload("test").unwrap();
+    descriptor.verify_recovery_source().await.unwrap();
+    // Alter content outside the sampled first/middle/last windows, retaining
+    // file length and timestamp: full recovery identity must reject it.
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    bytes[100 * 1024] ^= 0xFF;
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(descriptor.verify_recovery_source().await.is_err());
+    if let PersistedRetryInfo::Upload { source_sha256, .. } = &mut descriptor {
+        *source_sha256 = None;
+    }
+    assert!(descriptor.verify_recovery_source().await.is_err());
+    assert_ne!(
+        descriptor.authorization_payload("test").unwrap(),
+        original_payload
+    );
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_startup_normalization_blocks_new_work_and_preserves_ledger() {
+    let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+    let id = "interrupted";
+    let envelope = PersistedTransferEnvelope {
+        schema: TRANSFER_LEDGER_SCHEMA,
+        transfer: terminal_race_test_row(id, TransferStatus::Transferring),
+        retry: PersistedRetryInfo::Upload {
+            profile_id: "site".into(),
+            destination_binding: None,
+            authorization: None,
+            source_sha256: None,
+            local: PathBuf::from("/tmp/source.bin"),
+            final_remote: "/remote/source.bin".into(),
+            allow_replace: false,
+        },
+        priority: TransferPriority::Normal,
+    };
+    db.transfer_ledger_upsert(id, &serde_json::to_string(&envelope).unwrap())
+        .unwrap();
+    let before = db.transfer_ledger_list().unwrap();
+    db.set_test_transfer_ledger_write_failure(true).unwrap();
+    let manager = TransferManager::with_db(db.clone());
+    assert!(manager.transfer_admission().is_err());
+    assert!(manager.background_admission().is_err());
+    assert!(manager.begin_update_maintenance().await.is_err());
+    assert!(manager.reset_for_retry(id).await.is_err());
+    assert_eq!(db.transfer_ledger_list().unwrap(), before);
+    db.set_test_transfer_ledger_write_failure(false).unwrap();
+    let reopened = TransferManager::with_db(db.clone());
+    assert!(reopened.transfer_admission().is_ok());
+    assert_eq!(
+        reopened.get(id).await.unwrap().status,
+        TransferStatus::Error
+    );
 }
 
 #[tokio::test]

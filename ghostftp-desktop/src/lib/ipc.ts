@@ -21,6 +21,7 @@ import type {
   FtpNetworkDiagnostic,
   SyncDirection,
   SyncPlan,
+  ThreeWayPreview,
   SyncStrategy,
   TerminalDataEvent,
   TerminalExitEvent,
@@ -81,12 +82,17 @@ export const ipc = {
   saveProfile: (profile: ConnectionProfile) =>
     invoke<void>("save_profile", { profile }),
 
+  updateSiteOrganization: (id: string, change:
+    | { kind: "favorite" | "bookmark"; value: boolean }
+    | { kind: "addTag" | "assignGroup"; value: string }
+  ) => invoke<void>("update_site_organization", { id, change }),
+
   duplicateProfile: (id: string) =>
     invoke<ConnectionProfile>("duplicate_profile", { id }),
 
   /** Persist a manual rail order: every profile id, in display order. */
-  reorderProfiles: (ids: string[]) =>
-    invoke<void>("reorder_profiles", { ids }),
+  reorderProfiles: (ids: string[], groupChange?: { id: string; group: string | null }) =>
+    invoke<void>("reorder_profiles", { ids, groupChange: groupChange ?? null }),
 
   deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
 
@@ -228,8 +234,8 @@ export const ipc = {
     signal: string
   ) => invoke<string>("preview_thumbnail", { sessionId, path, fileSize, signal }),
 
-  openTerminal: (sessionId: SessionId, cols: number, rows: number) =>
-    invoke<string>("open_terminal", { sessionId, cols, rows }),
+  openTerminal: (sessionId: SessionId, cols: number, rows: number, requestId: string) =>
+    invoke<string>("open_terminal", { sessionId, cols, rows, requestId }),
 
   terminalWrite: (terminalId: string, data: string) =>
     invoke<void>("terminal_write", { terminalId, data }),
@@ -429,6 +435,15 @@ export const ipc = {
       direction,
       strategy,
     }),
+
+  syncThreeWayPreview: (sessionId: SessionId, localPath: string, remotePath: string) =>
+    invoke<ThreeWayPreview>("sync_three_way_preview", { sessionId, localPath, remotePath }),
+  syncThreeWayCheckpoint: (
+    sessionId: SessionId,
+    localPath: string,
+    remotePath: string,
+    fingerprint: string,
+  ) => invoke<string>("sync_three_way_checkpoint", { sessionId, localPath, remotePath, fingerprint }),
 
   syncExecute: (sessionId: SessionId, plan: SyncPlan) =>
     invoke<string[]>("sync_execute", { sessionId, plan }),

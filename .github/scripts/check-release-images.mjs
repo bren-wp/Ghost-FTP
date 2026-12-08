@@ -306,7 +306,12 @@ if (captureManifest) {
     verified09553WindowsCaptures.size === 7 &&
     Object.entries(captureManifest.images ?? {}).length === 7 &&
     [...verified09553WindowsCaptures].every(([file, digest]) => captureManifest.images[file] === digest));
-  if (!(acceptableVersions.includes(captureManifest.version) || unchangedPublishedCapture || exactCrossMinorCapture) ||
+  // The first stable major release retained the exact v0.99.94 native QA
+  // images. Crossing a major boundary does not change those pixels. Only
+  // the existing pinned manifest, source tag and seven SHA-256 values may
+  // use this path; the per-image latest-release blob checks below still run.
+  const exactCrossMajor09994Capture = Boolean(prior && prior[0] >= 1 && exact09994);
+  if (!(acceptableVersions.includes(captureManifest.version) || unchangedPublishedCapture || exactCrossMinorCapture || exactCrossMajor09994Capture) ||
       !/^[a-f0-9]{40}$/.test(captureManifest.capture_source_sha ?? "") ||
       !/^[0-9]+$/.test(captureManifest.github_actions_run_id ?? "") ||
       captureManifest.platform !== "Windows" ||

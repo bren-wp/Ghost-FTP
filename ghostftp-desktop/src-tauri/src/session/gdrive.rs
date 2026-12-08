@@ -114,7 +114,7 @@ impl GDriveSession {
                 .map_err(|_| anyhow!("Google Drive transport error"))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 attempt += 1;
-                self.force_refresh().await?;
+                self.token.refresh_rejected(&token).await?;
                 continue;
             }
             return Ok(resp);

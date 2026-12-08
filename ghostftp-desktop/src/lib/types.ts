@@ -359,6 +359,18 @@ export interface SyncPlan {
   previewSessionId: string | null;
 }
 
+export type ThreeWayDecision =
+  | "copyLocalToRemote"
+  | "copyRemoteToLocal"
+  | "reviewDeletion"
+  | "conflict";
+
+export interface ThreeWayPreview {
+  baselineRevision: string | null;
+  fingerprint: string;
+  decisions: Record<string, ThreeWayDecision>;
+}
+
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----
 
 export type PairState = "idle" | "scanning" | "syncing" | "error";
@@ -839,11 +851,13 @@ import type { FileKind } from "@ghostftp/file-ui";
 
 export interface TerminalDataEvent {
   terminalId: string;
+  requestId: string;
   data: string;
 }
 
 export interface TerminalExitEvent {
   terminalId: string;
+  requestId: string;
   code: number | null;
 }
 

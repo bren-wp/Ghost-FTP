@@ -110,11 +110,36 @@ pub async fn save_profile(
     Ok(())
 }
 
+/// Organization-only updates must not deserialize or rewrite credentials.
+#[tauri::command]
+pub async fn update_site_organization(
+    id: String,
+    change: crate::profiles::SiteOrganizationChange,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .profiles
+        .update_organization(&id, change)
+        .await
+        .map_err(err)
+}
+
 /// Persist the rail's drag-and-drop order: `ids` is every profile id in the
 /// desired display order; each gets `sort_order` = its index in one write.
 #[tauri::command]
-pub async fn reorder_profiles(ids: Vec<String>, state: State<'_, AppState>) -> Result<(), String> {
-    state.profiles.reorder(&ids).await.map_err(err)
+pub async fn reorder_profiles(
+    ids: Vec<String>,
+    group_change: Option<crate::profiles::SiteGroupChange>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    match group_change {
+        Some(change) => state
+            .profiles
+            .reorder_with_group(&ids, Some(change))
+            .await
+            .map_err(err),
+        None => state.profiles.reorder(&ids).await.map_err(err),
+    }
 }
 
 #[tauri::command]
@@ -1120,6 +1145,7 @@ pub async fn open_terminal(
     session_id: String,
     cols: u32,
     rows: u32,
+    request_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -1131,7 +1157,11 @@ pub async fn open_terminal(
         .get_ssh(&session_id)
         .await
         .ok_or_else(|| "FTP sessions have no shell".to_string())?;
-    state.ptys.open(&ssh, cols, rows, app).await.map_err(err)
+    state
+        .ptys
+        .open(&ssh, cols, rows, request_id, app)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -2235,6 +2265,116 @@ pub async fn sync_plan(
     .map_err(err)?;
     plan.preview_session_id = Some(session_id);
     Ok(plan)
+}
+
+// Only backends with native content hashing and a stable profile namespace
+// are eligible. Cloud account identity must be verified before enabling it.
+async fn three_way_capture(
+    session_id: &str,
+    local_path: &str,
+    remote_path: &str,
+    state: &AppState,
+) -> anyhow::Result<(String, sync::three_way::Snapshot, sync::three_way::Snapshot)> {
+    let session = state
+        .sessions
+        .get(session_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Connection is no longer active"))?;
+    anyhow::ensure!(
+        matches!(&*session, Session::Ssh(_) | Session::Ftp(_)),
+        "Content comparison is available for FTP, FTPS and SFTP connections"
+    );
+    let profile = session.profile();
+    anyhow::ensure!(
+        !profile.id.is_empty() && !profile.host.is_empty(),
+        "Connection identity is missing"
+    );
+    let root = Path::new(local_path);
+    anyhow::ensure!(root.is_absolute(), "Select an absolute local folder");
+    let canonical = std::fs::canonicalize(root)?;
+    anyhow::ensure!(canonical.is_dir(), "Select an existing local folder");
+    let canonical_text = canonical
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Local folder path is not valid UTF-8"))?;
+    anyhow::ensure!(
+        remote_path.starts_with('/')
+            && !remote_path.contains('\\')
+            && !remote_path.chars().any(char::is_control)
+            && !remote_path.split('/').any(|p| matches!(p, "." | "..")),
+        "Select an absolute remote folder"
+    );
+    let normalized_remote = remote_path.trim_end_matches('/');
+    let normalized_remote = if normalized_remote.is_empty() {
+        "/"
+    } else {
+        normalized_remote
+    };
+    // Only non-secret routing metadata enters the hashed namespace.
+    let identity = serde_json::to_string(&(
+        &profile.id,
+        &profile.protocol,
+        &profile.host,
+        profile.port,
+        &profile.username,
+        &profile.jump_host,
+        profile.jump_port,
+        &profile.jump_username,
+    ))?;
+    let scope = sync::three_way::scope(&identity, canonical_text, normalized_remote)?;
+    let local_fs = crate::remotefs::local::LocalFs;
+    let remote_fs = fs_for_session(&session);
+    let local = sync::three_way::capture(&local_fs, canonical_text, None).await?;
+    let remote =
+        sync::three_way::capture(remote_fs.as_ref(), normalized_remote, Some(&session)).await?;
+    anyhow::ensure!(
+        std::fs::canonicalize(root)? == canonical,
+        "Local folder changed during comparison"
+    );
+    // Refuse to publish a preview for a disconnected or replaced session.
+    let live = state
+        .sessions
+        .get(session_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Connection is no longer active"))?;
+    anyhow::ensure!(Arc::ptr_eq(&session, &live), "Connection changed");
+    Ok((scope, local, remote))
+}
+
+#[tauri::command]
+pub async fn sync_three_way_preview(
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    state: State<'_, AppState>,
+) -> Result<sync::three_way::Preview, String> {
+    let (scope, local, remote) = three_way_capture(&session_id, &local_path, &remote_path, &state)
+        .await
+        .map_err(err)?;
+    let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
+    sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote).map_err(err)
+}
+
+#[tauri::command]
+pub async fn sync_three_way_checkpoint(
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    fingerprint: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let _maintenance = state.transfers.background_admission().map_err(err)?;
+    let (scope, local, remote) = three_way_capture(&session_id, &local_path, &remote_path, &state)
+        .await
+        .map_err(err)?;
+    let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
+    let current = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
+        .map_err(err)?;
+    sync::three_way::verify_checkpoint_preview(&current, &fingerprint).map_err(err)?;
+    let saved = state
+        .db
+        .commit_three_way_baseline(&scope, current.baseline_revision.as_deref(), local, remote)
+        .map_err(err)?;
+    Ok(saved.revision)
 }
 
 #[tauri::command]

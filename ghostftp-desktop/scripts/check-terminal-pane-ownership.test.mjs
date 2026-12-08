@@ -114,3 +114,13 @@ test("disconnect disposes only the session's owned panes", () => {
   assert.equal(state().tabs.length, 1);
   assert.equal(state().activeId, b.id);
 });
+
+test("terminal open uses a fresh correlation ID and preserves early exit", () => {
+  const registry = readFileSync(new URL("../src/lib/terminalRegistry.ts", import.meta.url), "utf8");
+  const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
+  assert.match(registry, /const requestId = crypto.randomUUID\(\)/);
+  assert.equal((registry.match(/!entry.disposed && e.requestId === requestId/g) ?? []).length, 2);
+  assert.match(registry, /await ipc.openTerminal\(sessionId, term.cols \|\| 80, term.rows \|\| 24, requestId\)/);
+  assert.match(registry, /if \(entry.state.status === "exited"\) return;\s*entry.terminalId = id;\s*setState\(\{ status: "ready" \}\)/);
+  assert.match(ipc, /invoke<string>\("open_terminal", \{ sessionId, cols, rows, requestId \}\)/);
+});

@@ -106,7 +106,19 @@ export function TransferCenterDialog({ onClose }: Props) {
     () => new Set()
   );
 
-  useDialog(panelRef, { onClose, trapFocus: false });
+  const pickerInFlight = useRef(false);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const beginPicker = () => {
+    if (pickerInFlight.current) return false;
+    pickerInFlight.current = true;
+    setPickerBusy(true);
+    return true;
+  };
+  const endPicker = () => {
+    pickerInFlight.current = false;
+    setPickerBusy(false);
+  };
+  useDialog(panelRef, { onClose: () => { if (!pickerInFlight.current) onClose(); }, trapFocus: false });
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -158,6 +170,7 @@ export function TransferCenterDialog({ onClose }: Props) {
   };
 
   const exportTransferHistory = async () => {
+    if (!beginPicker()) return;
     try {
       const path = await save({
         title: "Export transfer history",
@@ -172,6 +185,8 @@ export function TransferCenterDialog({ onClose }: Props) {
       );
     } catch (error) {
       toastError(error, "Couldn't export transfer history");
+    } finally {
+      endPicker();
     }
   };
 
@@ -298,7 +313,7 @@ export function TransferCenterDialog({ onClose }: Props) {
   };
 
   const addTransfer = async (kind: "files" | "folder" = "files") => {
-    if (!activeSessionId) return;
+    if (!activeSessionId || !beginPicker()) return;
     try {
       const picked = await open({
         multiple: kind === "files",
@@ -328,6 +343,8 @@ export function TransferCenterDialog({ onClose }: Props) {
       );
     } catch (error) {
       toastError(error, "Couldn't add the transfer");
+    } finally {
+      endPicker();
     }
   };
 
@@ -365,7 +382,7 @@ export function TransferCenterDialog({ onClose }: Props) {
           <button
             type="button"
             className="ghost-primary-button"
-            disabled={!activeSessionId}
+            disabled={!activeSessionId || pickerBusy}
             title={activeSessionId ? `Upload files to ${uploadTarget}` : "Connect to a server first"}
             onClick={() => void addTransfer("files")}
           >
@@ -409,7 +426,7 @@ export function TransferCenterDialog({ onClose }: Props) {
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={!activeSessionId}
+                  disabled={!activeSessionId || pickerBusy}
                   onClick={() => {
                     setMoreOpen(false);
                     void addTransfer("folder");
@@ -438,6 +455,7 @@ export function TransferCenterDialog({ onClose }: Props) {
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={pickerBusy}
                   onClick={() => {
                     setMoreOpen(false);
                     void exportTransferHistory();

@@ -139,6 +139,7 @@ let native = [];
 let nativeInitialized = false;
 let failWrite = false;
 let failRemove = false;
+let duringWrite = null;
 const localStorage = {
   getItem: key => persisted.get(key) ?? null,
   removeItem: key => { if (failRemove) throw Error("cleanup"); persisted.delete(key); },
@@ -163,6 +164,9 @@ const ipc = {
   },
   transferScheduleSave: async (config, revision, jobId) => {
     if (failWrite) throw Error("quota");
+    const callback = duringWrite;
+    duringWrite = null;
+    callback?.();
     const previous = native.find(job => job.id === jobId);
     if ((previous?.revision ?? null) !== revision) throw Error("stale revision");
     if (native.some(job => job.id !== jobId && job.config.transferId === config.transferId)) throw Error("duplicate target");
@@ -181,9 +185,11 @@ export function seedMigration({writeFails=false, removeFails=false} = {}) {
   }));
   failWrite = writeFails;
   failRemove = removeFails;
+  duringWrite = null;
   notices = 0;
   useTransferSchedule.setState({ ready: false, revision: null, saving: false, jobs: [], jobId: null });
-  return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native[0] ?? null, getJobs: () => native };
+  return { persisted, retryWrite: () => {failWrite = false;}, getNative: () => native[0] ?? null, getJobs: () => native,
+    onNextWrite: callback => { duringWrite = callback; } };
 }
 `;
 const schedulerModule = ts.transpileModule(raw + "\n" + schedulerHarness + "\n" + storeSource.slice(storeBegin) + "\nexport { initializeNativeSchedule };", {
@@ -301,7 +307,12 @@ test("unresolved admission cannot be modified or removed by frontend actions", a
 
 
 test("invalid legacy records preserve original data without blocking manual scheduling", async () => {
-  for (const raw of ["{broken", "null", "[]", "42", '"invalid"']) {
+  for (const raw of ["", "{broken", "null", "[]", "42", '"invalid"', "{}",
+    '{"mode":"daily","date":"2026-02-30","time":"13:00","transferId":"old","armed":true,"lastRunAt":123}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":123,"extra":"preserve me"}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":"false","lastRunAt":123}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":-1}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":123,"repeatCompleted":"yes"}']) {
     const { persisted, getNative, getJobs } = seedMigration();
     const previous = persisted.get("ghostftp.transferSchedule.v1");
     persisted.set("ghostftp.transferSchedule.v2", raw);
@@ -320,4 +331,43 @@ test("invalid legacy records preserve original data without blocking manual sche
     await initializeNativeSchedule();
     assert.equal(getJobs().length, 1, "native state must take precedence");
   }
+});
+
+test("migration never deletes a distinct non-imported legacy snapshot", async () => {
+  const { persisted, getNative } = seedMigration();
+  const original = persisted.get("ghostftp.transferSchedule.v1");
+  const preferred = JSON.stringify({ ...JSON.parse(original), transferId: "preferred" });
+  persisted.set("ghostftp.transferSchedule.v2", preferred);
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.transferId, "preferred");
+  assert.equal(getNative().config.armed, false);
+  assert.equal(persisted.has("ghostftp.transferSchedule.v2"), false);
+  assert.equal(persisted.get("ghostftp.transferSchedule.v1"), original);
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.transferId, "preferred");
+  assert.equal(persisted.get("ghostftp.transferSchedule.v1"), original);
+});
+
+test("migration preserves a source snapshot changed during the native save", async () => {
+  const { persisted, getNative, onNextWrite } = seedMigration();
+  const changed = JSON.stringify({
+    ...JSON.parse(persisted.get("ghostftp.transferSchedule.v1")),
+    transferId: "new-legacy-target",
+  });
+  onNextWrite(() => persisted.set("ghostftp.transferSchedule.v1", changed));
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.transferId, "old");
+  assert.equal(getNative().config.armed, false);
+  assert.equal(persisted.get("ghostftp.transferSchedule.v1"), changed);
+});
+
+test("migration preserves the saved repeat preference without arming execution", async () => {
+  const { persisted, getNative } = seedMigration();
+  const original = JSON.parse(persisted.get("ghostftp.transferSchedule.v1"));
+  persisted.set("ghostftp.transferSchedule.v2", JSON.stringify({ ...original, repeatCompleted: true }));
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.repeatCompleted, true);
+  assert.equal(getNative().config.armed, false);
+  assert.equal(getNative().config.lastRunAt, original.lastRunAt);
+  assert.equal(persisted.has("ghostftp.transferSchedule.v2"), false);
 });

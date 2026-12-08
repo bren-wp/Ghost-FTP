@@ -148,16 +148,36 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   },
 
   saveProfiles: async (ps) => {
-    for (const p of ps) await ipc.saveProfile(p);
+    try {
+      for (const p of ps) await ipc.saveProfile(p);
+    } catch (error) {
+      // Earlier writes may already be durable. Reflect the actual native
+      // snapshot rather than leaving stale group names after a partial save.
+      try {
+        await get().loadProfiles();
+      } catch (refreshError) {
+        toastError(refreshError, "Couldn't refresh saved sites");
+      }
+      throw error;
+    }
     await get().loadProfiles();
   },
 
   reorderProfiles: async (ids, groupChange) => {
-    if (groupChange) {
-      const p = get().profiles.find((x) => x.id === groupChange.id);
-      if (p) await ipc.saveProfile({ ...p, group: groupChange.group });
+    try {
+      await ipc.reorderProfiles(ids, groupChange
+        ? { id: groupChange.id, group: groupChange.group ?? null }
+        : undefined);
+    } catch (error) {
+      // Re-home and reorder are one native metadata write. Refresh after an
+      // error in case storage requires recovery or the profile set changed.
+      try {
+        await get().loadProfiles();
+      } catch (refreshError) {
+        toastError(refreshError, "Couldn't refresh saved sites");
+      }
+      throw error;
     }
-    await ipc.reorderProfiles(ids);
     await get().loadProfiles();
   },
 

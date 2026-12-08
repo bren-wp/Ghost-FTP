@@ -61,8 +61,11 @@ test("real Windows FTP roundtrip cannot be bypassed by the protocol security gat
   assert.ok(rust.includes('async fn real_windows_ftp_roundtrip() -> Result<()>'));
   assert.ok(rust.includes('async fn real_windows_concurrent_ftp_roundtrips() -> Result<()>'),
     "Windows parallel fixture must test actual Rust networking code");
-  assert.ok(rust.includes('run_concurrent_protocol_matrix(') && rust.includes('&[1, 4, 8]'),
-    "Windows parallel fixture must use the common SHA-256 1/4/8-worker matrix");
+  for (const testName of ["real_concurrent_protocol_roundtrips", "real_windows_concurrent_ftp_roundtrips"]) {
+    const body = rust.split("async fn " + testName + "() -> Result<()> {")[1]?.split("\n#[tokio::test")[0] ?? "";
+    assert.ok(body.includes("run_concurrent_protocol_matrix(") && body.includes("&[1, 4, 8, 16, 32]"),
+      testName + " must execute the complete SHA-256 1/4/8/16/32-worker matrix");
+  }
   assert.ok(rust.includes('ftp_roundtrip('), "Windows must reuse the real upload/download integrity assertions");
 });
 

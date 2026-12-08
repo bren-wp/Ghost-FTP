@@ -88,6 +88,9 @@ export function acquirePane(
   if (existing) return existing;
 
   const { sessionId, initialCommand } = opts;
+  // Each acquisition has a fresh correlation ID, even after pane remount/HMR.
+  // Native output may arrive before the open command resolves.
+  const requestId = crypto.randomUUID();
   const {
     terminalFontSize,
     terminalFontFamily,
@@ -215,7 +218,7 @@ export function acquirePane(
   (async () => {
     try {
       const unlistenData = await onTerminalData((e) => {
-        if (e.terminalId === entry.terminalId) term.write(e.data);
+        if (!entry.disposed && e.requestId === requestId) term.write(e.data);
       });
       if (entry.disposed) {
         unlistenData();
@@ -224,7 +227,8 @@ export function acquirePane(
       entry.unlistenData = unlistenData;
 
       const unlistenExit = await onTerminalExit((e) => {
-        if (e.terminalId === entry.terminalId) {
+        if (!entry.disposed && e.requestId === requestId) {
+          entry.terminalId = null;
           setState({
             status: "exited",
             exitCode: e.code ?? null,
@@ -244,8 +248,7 @@ export function acquirePane(
       }
       entry.unlistenExit = unlistenExit;
 
-      const id = await ipc.openTerminal(sessionId, term.cols || 80, term.rows || 24);
-      entry.terminalId = id;
+      const id = await ipc.openTerminal(sessionId, term.cols || 80, term.rows || 24, requestId);
       if (entry.disposed) {
         // The pane may have been disposed while the native PTY was opening.
         // Its listeners were already released by disposePane(); close the
@@ -260,6 +263,9 @@ export function acquirePane(
         return;
       }
 
+      // An immediate exit is authoritative, even if open resolves afterwards.
+      if (entry.state.status === "exited") return;
+      entry.terminalId = id;
       setState({ status: "ready" });
       term.focus();
       // "Open terminal here" seeds a cd; run it once the shell is live.

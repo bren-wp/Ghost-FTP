@@ -1,9 +1,8 @@
-use crate::oauth::{self, OAuthConfig, TokenSet};
+use crate::oauth::{self, OAuthConfig, RefreshingToken};
 use crate::profiles::ConnectionProfile;
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Keychain service name under which Dropbox tokens are stored (keyed by profile id).
@@ -62,38 +61,18 @@ pub struct DropboxSession {
     pub client: Client,
     pub api_base: String,
     pub content_base: String,
-    config: OAuthConfig,
-    tokens: Mutex<TokenSet>,
+    token: RefreshingToken,
 }
 
 impl DropboxSession {
     /// A valid access token, refreshing + persisting first if it's near expiry.
     pub async fn access_token(&self) -> Result<String> {
-        let mut guard = self.tokens.lock().await;
-        if oauth::is_expired(&guard) {
-            let rt = guard.refresh_token.clone().ok_or_else(|| {
-                anyhow!("no refresh token — re-authorize this Dropbox connection")
-            })?;
-            let mut fresh = oauth::refresh(&self.config, &rt).await?;
-            fresh.client_id = guard.client_id.clone();
-            *guard = fresh;
-            oauth::store_tokens(DROPBOX_SERVICE, &self.profile.id, &guard)?;
-        }
-        Ok(guard.access_token.clone())
+        self.token.access_token().await
     }
 
-    /// Force a refresh (used after a 401 on a token we thought was still valid).
+    /// Force refresh for callers that do not retain the rejected token.
     pub async fn force_refresh(&self) -> Result<()> {
-        let mut guard = self.tokens.lock().await;
-        let rt = guard
-            .refresh_token
-            .clone()
-            .ok_or_else(|| anyhow!("no refresh token — re-authorize this Dropbox connection"))?;
-        let mut fresh = oauth::refresh(&self.config, &rt).await?;
-        fresh.client_id = guard.client_id.clone();
-        *guard = fresh;
-        oauth::store_tokens(DROPBOX_SERVICE, &self.profile.id, &guard)?;
-        Ok(())
+        self.token.force_refresh().await
     }
 
     /// POST an RPC endpoint (`/2/…`) with a JSON body, retrying once on 401 after
@@ -111,7 +90,7 @@ impl DropboxSession {
                 .await
                 .map_err(|_| anyhow!("Dropbox transport error"))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.force_refresh().await?;
+                self.token.refresh_rejected(&token).await?;
                 continue;
             }
             let status = resp.status();
@@ -138,7 +117,7 @@ impl DropboxSession {
                 .await
                 .map_err(|_| anyhow!("Dropbox transport error"))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.force_refresh().await?;
+                self.token.refresh_rejected(&token).await?;
                 continue;
             }
             if !resp.status().is_success() {
@@ -185,7 +164,7 @@ impl DropboxSession {
                 .await
                 .map_err(|_| anyhow!("Dropbox metadata transport error"))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.force_refresh().await?;
+                self.token.refresh_rejected(&token).await?;
                 continue;
             }
             let status = resp.status();
@@ -257,14 +236,7 @@ pub async fn dropbox_connect(profile: &ConnectionProfile) -> Result<DropboxSessi
         client,
         api_base: env_or("GHOSTFTP_DROPBOX_API_BASE", DEFAULT_API_BASE),
         content_base: env_or("GHOSTFTP_DROPBOX_CONTENT_BASE", DEFAULT_CONTENT_BASE),
-        config: {
-            let mut config = dropbox_config();
-            if let Some(client_id) = tokens.client_id.as_deref() {
-                config.client_id = client_id.to_string();
-            }
-            config
-        },
-        tokens: Mutex::new(tokens),
+        token: RefreshingToken::new(DROPBOX_SERVICE, &profile.id, dropbox_config(), tokens),
     })
 }
 

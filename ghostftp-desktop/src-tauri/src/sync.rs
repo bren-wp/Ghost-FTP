@@ -1,3 +1,5 @@
+pub mod three_way;
+
 use crate::remotefs::{FileKind, RemoteFs};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -140,6 +142,17 @@ pub(crate) async fn plan_indexed(
     // would incorrectly schedule its destination files for deletion.
     let local_tree = crate::scan::walk_tree_strict(local_fs, local_root).await?;
     let remote_tree = crate::scan::walk_tree_strict(remote_fs, remote_root).await?;
+    // Refuse conflicting path types before scheduling copies or Mirror deletes.
+    // A destination file may otherwise be deleted just because the source
+    // contains an empty directory at the same path.
+    for (files, directories) in [(&local_tree, &remote_tree), (&remote_tree, &local_tree)] {
+        for path in files.files.keys() {
+            anyhow::ensure!(
+                !directories.directories.contains(path),
+                "Sync file/directory conflict at {path}; resolve it before syncing"
+            );
+        }
+    }
     let inventory_fingerprint = inventory_fingerprint(&local_tree, &remote_tree)?;
 
     // Borrow both trees only for the diff, then move the source tree out to hand
@@ -225,6 +238,13 @@ fn inventory_fingerprint(
 ) -> Result<String> {
     let mut digest = Sha256::new();
     for tree in [local, remote] {
+        // Include directory identity so a reviewed dry-run becomes stale even
+        // when an empty directory is created, removed, or renamed.
+        digest.update((tree.directories.len() as u64).to_le_bytes());
+        for relative in &tree.directories {
+            digest.update((relative.len() as u64).to_le_bytes());
+            digest.update(relative.as_bytes());
+        }
         digest.update((tree.files.len() as u64).to_le_bytes());
         for (relative, entry) in &tree.files {
             let encoded = serde_json::to_vec(&(
@@ -552,6 +572,52 @@ mod index_tests {
         assert_eq!(std::fs::read(dst.join("old.txt")).unwrap(), b"old");
         std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_refuses_file_directory_collisions_in_both_directions() {
+        let local = scratch("type-local");
+        let remote = scratch("type-remote");
+        let fs = LocalFs;
+        std::fs::create_dir(local.join("collision")).unwrap();
+        std::fs::write(remote.join("collision"), b"preserve me").unwrap();
+        for direction in [SyncDirection::LocalToRemote, SyncDirection::RemoteToLocal] {
+            for strategy in [SyncStrategy::Additive, SyncStrategy::Mirror] {
+                let error = plan(
+                    &fs,
+                    &fs,
+                    local.to_str().unwrap(),
+                    remote.to_str().unwrap(),
+                    direction,
+                    strategy,
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains("file/directory conflict"));
+                assert_eq!(
+                    std::fs::read(remote.join("collision")).unwrap(),
+                    b"preserve me"
+                );
+                assert!(local.join("collision").is_dir());
+            }
+        }
+        std::fs::remove_dir_all(local).unwrap();
+        std::fs::remove_dir_all(remote).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_preview_rejects_empty_directory_inventory_changes() {
+        let local = scratch("empty-dir-local");
+        let remote = scratch("empty-dir-remote");
+        let fs = LocalFs;
+        let mut reviewed = plan_stateless(&local, &remote).await;
+        reviewed.preview_session_id = Some("session-a".into());
+        std::fs::create_dir(remote.join("new-empty-dir")).unwrap();
+        assert!(validate_manual_preview(&fs, &fs, "session-a", &reviewed)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(local).unwrap();
+        std::fs::remove_dir_all(remote).unwrap();
     }
 
     // ETag backends compare the opaque token, not mtime: same size, same mtime,

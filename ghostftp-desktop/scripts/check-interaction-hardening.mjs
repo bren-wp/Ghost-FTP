@@ -195,7 +195,11 @@ requireIncludes(
   [
     "const closeIfIdle = () => {",
     "onClose: closeIfIdle",
-    "if (editing || action) {",
+    "const actionRef = useRef<Action>(null);",
+    "if (actionRef.current) return false;",
+    "actionRef.current = next;",
+    "actionRef.current = null;",
+    "if (editing || actionRef.current) {",
     "Save or cancel changes before selecting a different site.",
     "const selected = editing",
     "profiles.find((profile) => profile.id === draft?.id)",
@@ -208,6 +212,25 @@ requireIncludes(
   ],
   "site editor prevents lost drafts on row changes, filters or Escape"
 );
+
+
+// The synchronous ref is authoritative before React publishes action state.
+const siteSource = read("src/components/SiteManagerDialog.tsx");
+const siteSelection = siteSource.split("const select = (id: string) => {")[1]?.split("const startEdit =")[0] ?? "";
+const siteClose = siteSource.split("const closeIfIdle = () => {")[1]?.split("useDialog(")[0] ?? "";
+const siteBegin = siteSource.split("const beginAction =")[1]?.split("const endAction =")[0] ?? "";
+const siteEnd = siteSource.split("const endAction =")[1]?.split("const [confirmDeleteId")[0] ?? "";
+const before = (source, guard, operation) => source.includes(guard) &&
+  source.includes(operation) && source.indexOf(guard) < source.indexOf(operation);
+if (!before(siteSelection, "if (editing || actionRef.current) {", "setSelectedId(id);") ||
+    !before(siteSelection, "if (editing || actionRef.current) {", "setDraft(profile ? { ...profile } : null);") ||
+    !before(siteClose, "if (actionRef.current) return;", "onClose();") ||
+    !before(siteClose, "if (editing) {", "onClose();") ||
+    !before(siteBegin, "if (actionRef.current) return false;", "actionRef.current = next;") ||
+    !before(siteBegin, "actionRef.current = next;", "setAction(next);") ||
+    !before(siteEnd, "actionRef.current = null;", "setAction(null);")) {
+  failures.push("Site editor: synchronous action ownership must protect selection, drafts and closing.");
+}
 
 requireIncludes(
   "src/stores/transfersStore.ts",

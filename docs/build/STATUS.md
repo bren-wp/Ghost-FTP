@@ -1,9 +1,9 @@
-> **Current source: Ghost FTP v1.0.0 Stable candidate; previously published v0.99.99. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Current source: Ghost FTP v1.0.1 Stable candidate; previously published v1.0.0. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP build and QA status
 
-- **Active source/release cycle:** Ghost FTP **1.0.0** Stable.
-- **Previous canonical release:** Ghost FTP **0.99.99**.
+- **Active source/release cycle:** Ghost FTP **1.0.1** Stable.
+- **Previous canonical release:** Ghost FTP **1.0.0**.
 - **Active platforms:** Windows and Linux desktop.
 - **Windows/Linux:** React, TypeScript, Rust/Tauri; portable EXE, NSIS, MSI, standalone Linux binary, AppImage, DEB and RPM
 - **Release integrity:** exact source SHA, immutable version history, SHA-256 artifact manifest, signed automatic updater policy

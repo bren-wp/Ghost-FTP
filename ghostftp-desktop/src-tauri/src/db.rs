@@ -156,6 +156,20 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE download_recovery ADD COLUMN destination_key TEXT;
      CREATE UNIQUE INDEX download_recovery_destination_idx
         ON download_recovery(destination_key) WHERE destination_key IS NOT NULL;",
+    // v11 — terminal result evidence. Never authorizes network replay.
+    "CREATE TABLE transfer_terminal_journal (
+        id         TEXT PRIMARY KEY,
+        payload    TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;",
+    // v12 — independent, content-verified two-sided sync checkpoints.
+    // The existing one-way sync_state rows remain intact.
+    "CREATE TABLE sync_three_way_baseline (
+        scope       TEXT PRIMARY KEY,
+        revision    TEXT NOT NULL,
+        payload     TEXT NOT NULL,
+        updated_ms  INTEGER NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// A persisted per-file sync record — what the source looked like the last time
@@ -481,7 +495,20 @@ impl Db {
             .recovery_root
             .as_ref()
             .context("missing recovery root")?;
-        let path = root.join("ghostftp.recovery.lock");
+        Self::private_native_lock(&root.join("ghostftp.recovery.lock"))
+    }
+
+    /// Independent, lifetime ownership of the desktop transfer engine and
+    /// scheduler. Acquire before applying staged restores or opening the DB.
+    pub(crate) fn transfer_engine_lock_at(root: &Path) -> Result<RecoveryLock> {
+        let root = root
+            .canonicalize()
+            .context("resolve transfer data directory")?;
+        Self::private_native_lock(&root.join("ghostftp.transfer-engine.lock"))
+            .context("Could not acquire exclusive Ghost FTP transfer engine ownership")
+    }
+
+    fn private_native_lock(path: &Path) -> Result<RecoveryLock> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -496,7 +523,7 @@ impl Db {
                 .share_mode(3)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = options.open(&path).context("open recovery lock")?;
+        let file = options.open(path).context("open recovery lock")?;
         let metadata = file.metadata()?;
         anyhow::ensure!(metadata.is_file(), "recovery lock is not a regular file");
         #[cfg(unix)]
@@ -522,7 +549,7 @@ impl Db {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let current = std::fs::symlink_metadata(&path)?;
+            let current = std::fs::symlink_metadata(path)?;
             anyhow::ensure!(
                 current.is_file()
                     && current.nlink() == 1
@@ -695,6 +722,72 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])?;
         Ok(())
+    }
+
+    /// Read a content-verified checkpoint without treating a corrupt row as absent.
+    pub fn load_three_way_baseline(
+        &self,
+        scope: &str,
+    ) -> Result<Option<crate::sync::three_way::Checkpoint>> {
+        use crate::sync::three_way::{validate_scope, Checkpoint, Snapshot, MAX_BASELINE_BYTES};
+        use rusqlite::OptionalExtension;
+        validate_scope(scope)?;
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT revision, payload FROM sync_three_way_baseline WHERE scope = ?1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(revision, payload)| {
+            anyhow::ensure!(
+                payload.len() <= MAX_BASELINE_BYTES,
+                "three-way baseline exceeds size limit"
+            );
+            let (local, remote): (Snapshot, Snapshot) = serde_json::from_str(&payload)
+                .context("corrupt three-way baseline; refusing to discard history")?;
+            Checkpoint::new(revision, local, remote)
+        })
+        .transpose()
+    }
+
+    /// Store both sides in one SQLite statement. Only a verified equal pair
+    /// can become a checkpoint. Compare-and-swap prevents a stale dry-run
+    /// from replacing a newer checkpoint.
+    pub fn commit_three_way_baseline(
+        &self,
+        scope: &str,
+        expected_revision: Option<&str>,
+        local: crate::sync::three_way::Snapshot,
+        remote: crate::sync::three_way::Snapshot,
+    ) -> Result<crate::sync::three_way::Checkpoint> {
+        use crate::sync::three_way::{validate_scope, Checkpoint, MAX_BASELINE_BYTES};
+        validate_scope(scope)?;
+        let checkpoint = Checkpoint::new(uuid::Uuid::new_v4().to_string(), local, remote)?;
+        let payload = serde_json::to_string(&(&checkpoint.local, &checkpoint.remote))?;
+        anyhow::ensure!(
+            payload.len() <= MAX_BASELINE_BYTES,
+            "three-way baseline exceeds size limit"
+        );
+        let conn = self.conn.lock().unwrap();
+        let changed = match expected_revision {
+            Some(expected) => conn.execute(
+                "UPDATE sync_three_way_baseline SET revision = ?2, payload = ?3, updated_ms = ?4
+                 WHERE scope = ?1 AND revision = ?5",
+                rusqlite::params![scope, checkpoint.revision, payload, now_ms(), expected],
+            )?,
+            None => conn.execute(
+                "INSERT INTO sync_three_way_baseline (scope, revision, payload, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope) DO NOTHING",
+                rusqlite::params![scope, checkpoint.revision, payload, now_ms()],
+            )?,
+        };
+        anyhow::ensure!(
+            changed == 1,
+            "three-way baseline changed; create a new preview"
+        );
+        Ok(checkpoint)
     }
 
     // ---- Command snippets (Plan 11 Phase 4) ----
@@ -1143,13 +1236,104 @@ impl Db {
     /// versioned JSON owned by TransferManager.
     pub fn transfer_ledger_upsert(&self, id: &str, payload: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let written = conn.execute(
+            "INSERT INTO transfer_ledger (id, payload, updated_ms)
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS
+                 (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)
+             ON CONFLICT(id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_ms = excluded.updated_ms",
+            rusqlite::params![id, payload, now_ms()],
+        )?;
+        anyhow::ensure!(written == 1, "Unresolved terminal journal evidence");
+        Ok(())
+    }
+
+    /// Preserve the first terminal intent. A conflicting result must never
+    /// replace an unresolved result, even if another writer races this one.
+    pub(crate) fn terminal_journal_begin(&self, id: &str, payload: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_ledger WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "Original transfer ledger row is unavailable");
+        tx.execute(
+            "INSERT INTO transfer_terminal_journal (id, payload, created_ms)
+             VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![id, payload, now_ms()],
+        )?;
+        let existing: String = tx.query_row(
+            "SELECT payload FROM transfer_terminal_journal WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(existing == payload, "Conflicting terminal journal evidence");
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The terminal snapshot and retirement of its exact journal intent
+    /// commit together or neither does. Only called for live process results.
+    pub(crate) fn terminal_journal_commit(&self, id: &str, payload: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_ledger WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "Original transfer ledger row is unavailable");
+        anyhow::ensure!(
+            tx.execute(
+                "DELETE FROM transfer_terminal_journal WHERE id = ?1 AND payload = ?2",
+                rusqlite::params![id, payload],
+            )? == 1,
+            "Terminal journal evidence changed"
+        );
+        tx.execute(
             "INSERT INTO transfer_ledger (id, payload, updated_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
                  payload = excluded.payload,
                  updated_ms = excluded.updated_ms",
             rusqlite::params![id, payload, now_ms()],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn terminal_journal_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM transfer_terminal_journal ORDER BY id")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        ids.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn terminal_journal_contains(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Inject an SQLite write failure without deleting the previous ledger row.
+    #[cfg(test)]
+    pub(crate) fn set_test_transfer_ledger_write_failure(&self, fail: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if fail {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_transfer_ledger_insert BEFORE INSERT ON transfer_ledger
+                 BEGIN SELECT RAISE(ABORT, 'injected ledger write failure'); END;",
+            )?;
+        } else {
+            conn.execute_batch("DROP TRIGGER IF EXISTS fail_transfer_ledger_insert;")?;
+        }
         Ok(())
     }
 
@@ -1173,8 +1357,16 @@ impl Db {
     }
 
     pub fn transfer_ledger_delete(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!pending, "Unresolved terminal journal evidence");
+        tx.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1184,6 +1376,8 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id FROM transfer_ledger
+              WHERE NOT EXISTS (SELECT 1 FROM transfer_terminal_journal
+                                WHERE transfer_terminal_journal.id = transfer_ledger.id)
               ORDER BY updated_ms DESC, id ASC
               LIMIT -1 OFFSET ?1",
         )?;
@@ -1192,7 +1386,11 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         for id in stale {
-            conn.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+            conn.execute(
+                "DELETE FROM transfer_ledger WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+                [id],
+            )?;
         }
         Ok(())
     }
@@ -2031,6 +2229,21 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn transfer_owner_is_exclusive_but_allows_independent_recovery_transactions() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-transfer-owner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = Db::transfer_engine_lock_at(&root).unwrap();
+        assert!(Db::transfer_engine_lock_at(&root).is_err());
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        assert!(db.recovery_lock().is_ok());
+        drop(owner);
+        assert!(Db::transfer_engine_lock_at(&root).is_ok());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn recovery_lock_releases_even_with_inherited_file_description() {
@@ -2064,6 +2277,7 @@ mod tests {
             let root = std::path::PathBuf::from(root);
             let db = Db::open(&root.join("ghostftp.db")).unwrap();
             let _lock = db.recovery_lock().unwrap();
+            let _engine = Db::transfer_engine_lock_at(&root).unwrap();
             std::fs::write(root.join("ready"), b"locked").unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
@@ -2091,10 +2305,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let blocked = db.recovery_lock().is_err();
+        let engine_blocked = Db::transfer_engine_lock_at(&root).is_err();
         let killed = child.kill().is_ok();
         let status = child.wait().unwrap();
-        assert!(ready && blocked && killed && !status.success());
+        assert!(ready && blocked && engine_blocked && killed && !status.success());
         assert!(db.recovery_lock().is_ok());
+        assert!(Db::transfer_engine_lock_at(&root).is_ok());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2496,6 +2712,33 @@ mod tests {
                 .unwrap();
             assert_eq!(version, unsupported);
         }
+    }
+
+    #[test]
+    fn terminal_journal_rejects_conflicts_and_commits_atomically() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.terminal_journal_begin("missing", "terminal").is_err());
+        db.transfer_ledger_upsert("a", "active").unwrap();
+        db.transfer_ledger_upsert("b", "unrelated").unwrap();
+        db.terminal_journal_begin("a", "terminal").unwrap();
+        db.terminal_journal_begin("a", "terminal").unwrap();
+        assert!(db.terminal_journal_begin("a", "conflict").is_err());
+        assert!(db.terminal_journal_commit("a", "conflict").is_err());
+        assert!(db.transfer_ledger_upsert("a", "stale").is_err());
+        assert!(db.transfer_ledger_delete("a").is_err());
+        db.transfer_ledger_prune(0).unwrap();
+        let before = db.transfer_ledger_list().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, "active");
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        assert!(db.terminal_journal_commit("a", "terminal").is_err());
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert_eq!(db.terminal_journal_ids().unwrap(), vec!["a".to_string()]);
+        db.set_test_transfer_ledger_write_failure(false).unwrap();
+        db.terminal_journal_commit("a", "terminal").unwrap();
+        assert!(!db.terminal_journal_contains("a").unwrap());
+        assert_eq!(db.transfer_ledger_list().unwrap()[0].1, "terminal");
+        assert!(db.terminal_journal_commit("a", "terminal").is_err());
     }
 
     #[test]

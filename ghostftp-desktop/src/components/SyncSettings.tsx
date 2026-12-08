@@ -171,13 +171,15 @@ function PairRow({ pair }: { pair: PairView }) {
   };
 
   const freeUpSpace = async () => {
-    if (mutating !== null || freeing) return;
+    if (mutationInFlight.current) return;
+    mutationInFlight.current = true;
     setFreeing(true);
     try {
       await ipc.virtualFsFreeUpSpace(pair.id);
     } catch (error) {
       toastError(error, "Couldn't free up local space");
     } finally {
+      mutationInFlight.current = false;
       setFreeing(false);
     }
   };

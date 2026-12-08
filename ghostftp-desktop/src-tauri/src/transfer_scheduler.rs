@@ -2,12 +2,15 @@
 use crate::{db::Db, transfer::TransferStatus, AppState};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone};
+use futures::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) const KEY: &str = "nativeTransferScheduleV1";
 pub(crate) const EXECUTION_KEY_PREFIX: &str = "nativeTransferExecutionV1:";
 const MAX_JOBS: usize = 128;
+const MAX_IN_FLIGHT_ADMISSIONS: usize = 8;
 
 fn legacy_job_id() -> String {
     "legacy".into()
@@ -107,6 +110,30 @@ impl Schedule {
             "armed schedule requires a transfer and a mode"
         );
         Ok((date, time))
+    }
+
+    // IPC callers supply a calendar choice, not authorization to replay a
+    // consumed occurrence. Use the native clock at the point of arming.
+    fn prepare_save<T: TimeZone>(&mut self, now: DateTime<T>) -> Result<()> {
+        let (date, time) = self.calendar()?;
+        if !self.armed {
+            return Ok(());
+        }
+        let marker = now.timestamp_millis();
+        anyhow::ensure!(marker >= 0, "Invalid system clock");
+        if self.mode == "once" {
+            let due = now
+                .timezone()
+                .from_local_datetime(&date.and_time(time))
+                .earliest()
+                .context("Choose a valid future date and time")?;
+            anyhow::ensure!(
+                due.timestamp_millis() > marker,
+                "Choose a valid future date and time"
+            );
+        }
+        self.last_run_at = marker;
+        Ok(())
     }
 
     fn due<T: TimeZone>(&self, now: DateTime<T>) -> Result<Option<i64>> {
@@ -336,7 +363,7 @@ pub async fn transfer_schedule_delete(
 
 #[tauri::command]
 pub async fn transfer_schedule_save(
-    config: Schedule,
+    mut config: Schedule,
     expected_revision: Option<u64>,
     job_id: Option<String>,
     state: State<'_, AppState>,
@@ -387,6 +414,11 @@ pub async fn transfer_schedule_save(
             );
         }
     }
+    // Recheck after asynchronous session validation: a one-shot occurrence
+    // may have elapsed while waiting for the original connection.
+    config
+        .prepare_save(Local::now())
+        .map_err(|error| error.to_string())?;
     let record = Record {
         id: job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         config,
@@ -487,29 +519,67 @@ fn finish_admission(record: &mut Record, admitted: bool) -> Result<()> {
     Ok(())
 }
 
+fn select_due_jobs<T: TimeZone>(
+    records: Vec<Record>,
+    in_flight: &HashSet<String>,
+    now: DateTime<T>,
+    limit: usize,
+) -> Vec<Record> {
+    records
+        .into_iter()
+        .filter(|record| {
+            record.outcome != "claimed"
+                && !in_flight.contains(&record.id)
+                && record
+                    .config
+                    .due(now.clone())
+                    .is_ok_and(|due| due.is_some())
+        })
+        .take(limit)
+        .collect()
+}
+
 pub async fn run(app: AppHandle) {
     let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovered = false;
+    let mut in_flight = HashSet::new();
+    let mut pending = FuturesUnordered::new();
     loop {
-        timer.tick().await;
-        let state = app.state::<AppState>();
-        if !recovered {
-            if recover_interrupted_claims(&state.db).is_err() {
-                tracing::warn!("Interrupted schedule recovery failed; dispatch remains blocked");
-                continue;
-            }
-            recovered = true;
-        }
-        match read_records(&state.db) {
-            Ok((_, records)) => {
-                for record in records {
-                    if tick_job(&app, record).await.is_err() {
-                        tracing::warn!("Native transfer schedule could not be processed");
+        tokio::select! {
+            _ = timer.tick() => {
+                let state = app.state::<AppState>();
+                if !recovered {
+                    if recover_interrupted_claims(&state.db).is_err() {
+                        tracing::warn!("Interrupted schedule recovery failed; dispatch remains blocked");
+                        continue;
                     }
+                    recovered = true;
+                }
+                let capacity = MAX_IN_FLIGHT_ADMISSIONS.saturating_sub(in_flight.len());
+                if capacity == 0 {
+                    continue;
+                }
+                match read_records(&state.db) {
+                    Ok((_, records)) => {
+                        for record in select_due_jobs(records, &in_flight, Local::now(), capacity) {
+                            in_flight.insert(record.id.clone());
+                            let app = app.clone();
+                            pending.push(async move {
+                                let id = record.id.clone();
+                                (id, tick_job(&app, record).await)
+                            });
+                        }
+                    }
+                    Err(_) => tracing::warn!("Native transfer schedules could not be loaded"),
                 }
             }
-            Err(_) => tracing::warn!("Native transfer schedules could not be loaded"),
+            Some((id, result)) = pending.next(), if !pending.is_empty() => {
+                in_flight.remove(&id);
+                if result.is_err() {
+                    tracing::warn!("Native transfer schedule could not be processed");
+                }
+            }
         }
     }
 }
@@ -556,6 +626,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_arming_ignores_client_occurrence_marker() {
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+        for marker in [0, i64::MAX] {
+            let mut daily = schedule("daily");
+            daily.last_run_at = marker;
+            daily.prepare_save(now).unwrap();
+            assert_eq!(daily.last_run_at, now.timestamp_millis());
+            assert_eq!(daily.due(now).unwrap(), None);
+            let tomorrow = zone.with_ymd_and_hms(2026, 12, 4, 13, 0, 0).unwrap();
+            assert_eq!(
+                daily.due(tomorrow).unwrap(),
+                Some(tomorrow.timestamp_millis())
+            );
+        }
+    }
+
+    #[test]
+    fn native_arming_rejects_elapsed_one_shot_but_retains_disarmed_history() {
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 1, 13, 0, 0).unwrap();
+        let mut once = schedule("once");
+        once.last_run_at = 123;
+        assert!(once.prepare_save(now).is_err());
+        assert_eq!(once.last_run_at, 123);
+
+        once.armed = false;
+        once.prepare_save(now).unwrap();
+        assert_eq!(once.last_run_at, 123);
+
+        once.armed = true;
+        once.date = "2026-12-02".into();
+        once.prepare_save(now).unwrap();
+        assert_eq!(once.last_run_at, now.timestamp_millis());
+        assert_eq!(once.due(now).unwrap(), None);
+        let tomorrow = zone.with_ymd_and_hms(2026, 12, 2, 13, 0, 0).unwrap();
+        assert_eq!(
+            once.due(tomorrow).unwrap(),
+            Some(tomorrow.timestamp_millis())
+        );
+    }
+
     fn job(id: &str, target: &str) -> Record {
         let mut config = schedule("daily");
         config.transfer_id = Some(target.into());
@@ -567,6 +680,34 @@ mod tests {
             bound_session: None,
             last_execution: None,
         }
+    }
+
+    #[test]
+    fn due_batch_excludes_in_flight_claimed_and_future_jobs() {
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+        let mut claimed = job("claimed", "transfer-b");
+        claimed.outcome = "claimed".into();
+        let mut future = job("future", "transfer-c");
+        future.config.date = "2026-12-04".into();
+        let mut disabled = job("disabled", "transfer-d");
+        disabled.config.armed = false;
+        let records = vec![
+            job("running", "transfer-a"),
+            claimed,
+            future,
+            disabled,
+            job("ready-a", "transfer-e"),
+            job("ready-b", "transfer-f"),
+        ];
+        let in_flight = HashSet::from(["running".to_string()]);
+        let selected = select_due_jobs(records.clone(), &in_flight, now, 1);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "ready-a");
+        let selected = select_due_jobs(records.clone(), &in_flight, now, 8);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[1].id, "ready-b");
+        assert!(select_due_jobs(records, &in_flight, now, 0).is_empty());
     }
 
     #[test]
