@@ -1105,11 +1105,11 @@ mod remote_directory;
 use remote_directory::ensure_upload_directory;
 
 mod path_safety;
-pub(crate) use path_safety::{require_directory_upload_metadata, safe_local_download_leaf};
 use path_safety::{
     checked_remote_download_relative, ensure_download_subdirectory, inspect_directory_upload_entry,
     safe_upload_name, validate_directory_download_budget, validate_directory_upload_budget,
 };
+pub(crate) use path_safety::{require_directory_upload_metadata, safe_local_download_leaf};
 
 const MAX_RENAME_CANDIDATES: usize = 999;
 

@@ -1009,7 +1009,10 @@ mod builtin_editor_integrity_tests {
             assert!(editor_local_leaf(path).is_err(), "{path:?}");
         }
         assert_eq!(editor_local_leaf("/folder/index.php").unwrap(), "index.php");
-        assert_eq!(editor_local_leaf("/folder/članak.txt").unwrap(), "članak.txt");
+        assert_eq!(
+            editor_local_leaf("/folder/članak.txt").unwrap(),
+            "članak.txt"
+        );
     }
 
     #[test]
