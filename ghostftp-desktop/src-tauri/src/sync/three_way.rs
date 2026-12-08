@@ -45,7 +45,10 @@ pub(crate) fn validate_scope(scope: &str) -> Result<()> {
 }
 
 pub fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
-    anyhow::ensure!(snapshot.len() <= MAX_ENTRIES, "three-way inventory too large");
+    anyhow::ensure!(
+        snapshot.len() <= MAX_ENTRIES,
+        "three-way inventory too large"
+    );
     let mut path_bytes = 0usize;
     for (path, node) in snapshot {
         path_bytes = path_bytes.saturating_add(path.len());
@@ -160,9 +163,7 @@ pub fn compare(
     // descendant operations, even when those individual paths look copyable.
     let blocked: BTreeSet<String> = decisions
         .iter()
-        .filter(|(_, decision)| {
-            matches!(decision, Decision::Conflict | Decision::ReviewDeletion)
-        })
+        .filter(|(_, decision)| matches!(decision, Decision::Conflict | Decision::ReviewDeletion))
         .map(|(path, _)| path.clone())
         .collect();
     for (path, decision) in &mut decisions {
@@ -181,11 +182,7 @@ pub fn compare(
 /// Hash every file using the existing streaming native backend. A failed
 /// read, unsupported backend, or metadata change invalidates the entire
 /// snapshot; never substitute size/mtime for missing content evidence.
-pub async fn capture(
-    fs: &dyn RemoteFs,
-    root: &str,
-    session: Option<&Session>,
-) -> Result<Snapshot> {
+pub async fn capture(fs: &dyn RemoteFs, root: &str, session: Option<&Session>) -> Result<Snapshot> {
     let before = crate::scan::walk_tree_strict(fs, root).await?;
     let mut snapshot = Snapshot::new();
     for path in &before.directories {
@@ -252,12 +249,8 @@ mod tests {
     #[test]
     fn three_way_refuses_ambiguous_changes_and_deletes() {
         let old = single(b"old");
-        let base = Checkpoint::new(
-            uuid::Uuid::new_v4().to_string(),
-            old.clone(),
-            old.clone(),
-        )
-        .unwrap();
+        let base =
+            Checkpoint::new(uuid::Uuid::new_v4().to_string(), old.clone(), old.clone()).unwrap();
         let left = single(b"new");
         let right = single(b"abc");
         let empty = Snapshot::new();
@@ -295,10 +288,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_capture_and_sqlite_checkpoint_survive_reopen() {
-        let root = std::env::temp_dir().join(format!(
-            "ghostftp-three-way-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-three-way-{}", uuid::Uuid::new_v4()));
         let local = root.join("local");
         let remote = root.join("remote");
         std::fs::create_dir_all(&local).unwrap();
@@ -327,12 +318,7 @@ mod tests {
                 .commit_three_way_baseline(&scope, None, first.clone(), second.clone())
                 .is_err());
             assert!(db
-                .commit_three_way_baseline(
-                    &scope,
-                    Some(&revision),
-                    first.clone(),
-                    single(b"new"),
-                )
+                .commit_three_way_baseline(&scope, Some(&revision), first.clone(), single(b"new"),)
                 .is_err());
             std::fs::write(local.join("data.txt"), b"new").unwrap();
             std::fs::write(remote.join("data.txt"), b"abc").unwrap();
@@ -342,13 +328,12 @@ mod tests {
                 compare(Some(&base), &l, &r).unwrap()["data.txt"],
                 Decision::Conflict
             );
-            assert_eq!(
-                db.load_three_way_baseline(&scope).unwrap().unwrap(),
-                base
-            );
+            assert_eq!(db.load_three_way_baseline(&scope).unwrap().unwrap(), base);
             assert_eq!(db.load_sync_state("old-pair").unwrap().len(), 1);
+            std::fs::write(remote.join("data.txt"), b"new").unwrap();
+            let verified_remote = capture(&LocalFs, remote_root, None).await.unwrap();
             let fresh = db
-                .commit_three_way_baseline(&scope, Some(&revision), l.clone(), l)
+                .commit_three_way_baseline(&scope, Some(&revision), l, verified_remote)
                 .unwrap();
             assert_ne!(fresh.revision, revision);
             assert!(db
