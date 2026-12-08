@@ -751,7 +751,9 @@ impl PersistedRetryInfo {
                         *source_sha256 = Some(digest);
                     }
                     _ => {
-                        tracing::warn!("Upload source identity unavailable; recovery not authorized");
+                        tracing::warn!(
+                            "Upload source identity unavailable; recovery not authorized"
+                        );
                         return self;
                     }
                 }
