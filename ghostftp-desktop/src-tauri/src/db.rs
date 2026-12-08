@@ -1221,7 +1221,8 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id FROM transfer_terminal_journal ORDER BY id")?;
         let ids = stmt.query_map([], |row| row.get(0))?;
-        ids.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        ids.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     pub(crate) fn terminal_journal_contains(&self, id: &str) -> Result<bool> {
