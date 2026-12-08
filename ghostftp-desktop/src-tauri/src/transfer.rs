@@ -645,6 +645,8 @@ enum PersistedRetryInfo {
         destination_binding: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization: Option<recovery_authorization::Authorization>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_sha256: Option<[u8; 32]>,
         local: PathBuf,
         final_remote: String,
         /// Legacy retry records must never infer overwrite permission.
@@ -712,9 +714,49 @@ impl PersistedRetryInfo {
         ))?)
     }
 
+    fn source_sha256(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Upload { source_sha256, .. } => *source_sha256,
+            Self::Download { .. } => None,
+        }
+    }
+
+    async fn verify_recovery_source(&self) -> Result<()> {
+        if let Self::Upload {
+            local,
+            source_sha256,
+            ..
+        } = self
+        {
+            let expected = source_sha256
+                .context("Previous upload has no verified source identity; start a new transfer")?;
+            let (_, actual) = full_source_sha256(local).await?;
+            anyhow::ensure!(actual == expected, "Original upload source content changed");
+        }
+        Ok(())
+    }
+
     // Only the fresh transfer creation path may grant recovery authorization.
     // A missing/unavailable vault must not prevent ordinary live transfers.
     async fn authorize_new(mut self, transfer: &Transfer, db: Option<Arc<crate::db::Db>>) -> Self {
+        if db.is_some() {
+            if let Self::Upload {
+                local,
+                source_sha256,
+                ..
+            } = &mut self
+            {
+                match full_source_sha256(local).await {
+                    Ok((length, digest)) if length == transfer.size => {
+                        *source_sha256 = Some(digest);
+                    }
+                    _ => {
+                        tracing::warn!("Upload source identity unavailable; recovery not authorized");
+                        return self;
+                    }
+                }
+            }
+        }
         let transfer = transfer.clone();
         let id = transfer.id.clone();
         let fallback = self.clone();
@@ -1097,9 +1139,9 @@ use download_staging::{
     verify_staged_download_bytes,
 };
 use remote_upload_staging::{
-    capture_local_upload_snapshot, fresh_remote_upload_staging_path, preflight_ftp_upload_staging,
-    promote_remote_upload, verify_ftp_upload_staging_size, verify_local_upload_snapshot,
-    LocalUploadSnapshot,
+    capture_local_upload_snapshot, fresh_remote_upload_staging_path, full_source_sha256,
+    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_size,
+    verify_local_upload_snapshot, LocalUploadSnapshot,
 };
 use retry_gate::RetryGates;
 
@@ -2645,7 +2687,7 @@ impl TransferManager {
         };
         // Consume the independent recovery admission before any queue or
         // worker mutation. A crash or failed reset is deliberately fail-closed.
-        if self.recovered_retry.lock().await.contains(id) {
+        let expected_source_sha256 = if self.recovered_retry.lock().await.contains(id) {
             let descriptor = self
                 .persisted_retry
                 .lock()
@@ -2653,10 +2695,15 @@ impl TransferManager {
                 .get(id)
                 .cloned()
                 .context("Transfer recovery descriptor is unavailable")?;
+            // Check before consuming the one-use recovery authorization.
+            descriptor.verify_recovery_source().await?;
             descriptor
                 .verify_authorization(id, self.db.clone(), true)
                 .await?;
-        }
+            descriptor.source_sha256()
+        } else {
+            None
+        };
         if let Some(h) = self.tasks.lock().await.remove(id) {
             self.canceled_worker.store(true, Ordering::Release);
             h.abort();
@@ -2729,7 +2776,10 @@ impl TransferManager {
                         mgr,
                         id_for_task,
                         session,
-                        local,
+                        UploadSource {
+                            local,
+                            expected_sha256: expected_source_sha256,
+                        },
                         final_remote,
                         allow_replace,
                         app_for_task,
@@ -3271,6 +3321,7 @@ impl TransferManager {
             profile_id: session.profile().id.clone(),
             destination_binding: Some(recovery_destination_binding(session.profile())?),
             authorization: None,
+            source_sha256: None,
             local: local.clone(),
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
@@ -3280,6 +3331,7 @@ impl TransferManager {
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
         };
+        let expected_source_sha256 = descriptor.source_sha256();
         let _retry = self.retry_serial.lock(&id).await;
         self.admit_new_transfer(&transfer, descriptor).await?;
         let _ = app.emit("transfer://added", &transfer);
@@ -3317,7 +3369,10 @@ impl TransferManager {
                 mgr,
                 id_for_task,
                 session,
-                local,
+                UploadSource {
+                    local,
+                    expected_sha256: expected_source_sha256,
+                },
                 final_remote,
                 policy == OverwritePolicy::Overwrite,
                 app,
@@ -6491,11 +6546,16 @@ async fn run_download_task(
 }
 
 /// Upload twin of `run_download_task`.
+struct UploadSource {
+    local: PathBuf,
+    expected_sha256: Option<[u8; 32]>,
+}
+
 async fn run_upload_task(
     mgr: Arc<TransferManager>,
     id: String,
     session: Arc<Session>,
-    local: PathBuf,
+    source: UploadSource,
     final_remote: String,
     allow_replace: bool,
     app: AppHandle,
@@ -6504,6 +6564,21 @@ async fn run_upload_task(
         return;
     };
     mgr.bump_queue(&app).await;
+    let UploadSource {
+        local,
+        expected_sha256,
+    } = source;
+    if let Some(expected) = expected_sha256 {
+        let verified = full_source_sha256(&local).await.and_then(|(_, actual)| {
+            anyhow::ensure!(actual == expected, "Original upload source content changed");
+            Ok(())
+        });
+        if let Err(error) = verified {
+            finalize(&mgr, &id, &app, Err(error)).await;
+            mgr.bump_queue(&app).await;
+            return;
+        }
+    }
     let mut permit = Some(initial_permit);
     let mut auto_retries = 0u32;
     let max_auto_retries = mgr.max_auto_retries.load(Ordering::Relaxed) as u32;

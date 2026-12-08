@@ -945,6 +945,7 @@ async fn completed_row_and_sqlite_ledger_reject_stale_progress_after_success() {
             profile_id: "profile".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/queued-upload.bin"),
             final_remote: "/remote/queued-upload.bin".to_string(),
             allow_replace: false,
@@ -986,6 +987,7 @@ async fn concurrent_cancel_and_completion_persist_the_actual_terminal_winner() {
             profile_id: "profile".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1040,6 +1042,7 @@ async fn failed_progress_checkpoint_keeps_commit_marker_and_bounds_retry_attempt
         profile_id: "profile".into(),
         destination_binding: None,
         authorization: None,
+        source_sha256: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -1080,6 +1083,7 @@ async fn terminal_journal_survives_reopen_without_authorizing_replay() {
             profile_id: "profile".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -1128,6 +1132,7 @@ async fn failed_terminal_write_blocks_retry_and_reconciles_without_network_repla
             profile_id: "profile".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -1197,6 +1202,7 @@ async fn failed_retry_ledger_write_preserves_terminal_state_and_previous_payload
             profile_id: "profile".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -1240,6 +1246,7 @@ async fn new_transfer_ledger_failure_prevents_live_admission() {
         profile_id: "profile".into(),
         destination_binding: None,
         authorization: None,
+        source_sha256: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -1278,6 +1285,7 @@ async fn pause_and_resume_require_durable_ledger_transition() {
         profile_id: "profile".into(),
         destination_binding: None,
         authorization: None,
+        source_sha256: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -1406,6 +1414,7 @@ async fn persisted_failed_transfer_can_reattach_after_restart() {
             profile_id: "profile-retry".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".to_string(),
             allow_replace: false,
@@ -1515,6 +1524,7 @@ async fn terminal_history_is_pruned_during_runtime_without_dropping_active_rows(
             profile_id: "p".to_string(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/active"),
             final_remote: "/active".to_string(),
             allow_replace: false,
@@ -1676,6 +1686,7 @@ async fn queue_priority_survives_sqlite_restart_and_explicit_retry() {
             profile_id: "saved-profile".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2832,6 +2843,7 @@ fn recovery_destination_detects_profile_changes_without_recording_secrets() {
         profile_id: profile.id.clone(),
         destination_binding: Some(binding.clone()),
         authorization: None,
+        source_sha256: None,
         local: PathBuf::from("/tmp/source.bin"),
         final_remote: "/remote/source.bin".into(),
         allow_replace: false,
@@ -2883,6 +2895,7 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
             profile_id: "site".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2909,6 +2922,49 @@ async fn unreadable_and_future_transfer_history_is_preserved() {
 }
 
 #[tokio::test]
+async fn recovered_upload_requires_full_source_hash_in_authorized_payload() {
+    use sha2::{Digest, Sha256};
+    let root = test_dirs("full-recovery-source");
+    let path = root.join("local/source.bin");
+    let mut bytes = vec![0xA5; 512 * 1024];
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    let (_, hash) = full_source_sha256(&path).await.unwrap();
+    assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    let mut descriptor = PersistedRetryInfo::Upload {
+        profile_id: "site".into(),
+        destination_binding: None,
+        authorization: None,
+        source_sha256: Some(hash),
+        local: path.clone(),
+        final_remote: "/remote/source.bin".into(),
+        allow_replace: false,
+    };
+    let original_payload = descriptor.authorization_payload("test").unwrap();
+    descriptor.verify_recovery_source().await.unwrap();
+    // Alter content outside the sampled first/middle/last windows, retaining
+    // file length and timestamp: full recovery identity must reject it.
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    bytes[100 * 1024] ^= 0xFF;
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(descriptor.verify_recovery_source().await.is_err());
+    if let PersistedRetryInfo::Upload { source_sha256, .. } = &mut descriptor {
+        *source_sha256 = None;
+    }
+    assert!(descriptor.verify_recovery_source().await.is_err());
+    assert_ne!(
+        descriptor.authorization_payload("test").unwrap(),
+        original_payload
+    );
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_startup_normalization_blocks_new_work_and_preserves_ledger() {
     let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
     let id = "interrupted";
@@ -2919,6 +2975,7 @@ async fn failed_startup_normalization_blocks_new_work_and_preserves_ledger() {
             profile_id: "site".into(),
             destination_binding: None,
             authorization: None,
+            source_sha256: None,
             local: PathBuf::from("/tmp/source.bin"),
             final_remote: "/remote/source.bin".into(),
             allow_replace: false,
@@ -2938,7 +2995,10 @@ async fn failed_startup_normalization_blocks_new_work_and_preserves_ledger() {
     db.set_test_transfer_ledger_write_failure(false).unwrap();
     let reopened = TransferManager::with_db(db.clone());
     assert!(reopened.transfer_admission().is_ok());
-    assert_eq!(reopened.get(id).await.unwrap().status, TransferStatus::Error);
+    assert_eq!(
+        reopened.get(id).await.unwrap().status,
+        TransferStatus::Error
+    );
 }
 
 #[tokio::test]

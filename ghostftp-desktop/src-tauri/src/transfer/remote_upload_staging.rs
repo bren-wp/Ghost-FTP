@@ -136,6 +136,33 @@ async fn sampled_source_sha256(
     Ok(hasher.finalize().into())
 }
 
+/// Full, bounded-memory SHA-256 for persisted upload recovery identity.
+/// Validate the same regular file handle and pathname around the read.
+/// Unlike the sampled fast-path guard, every byte contributes to this hash.
+pub(super) async fn full_source_sha256(path: &std::path::Path) -> Result<(u64, [u8; 32])> {
+    let source = LocalUploadSnapshot::capture(&tokio::fs::symlink_metadata(path).await?)?;
+    let mut file = tokio::fs::File::open(path).await?;
+    source.verify(&file.metadata().await?)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut count = 0u64;
+    loop {
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        count = count
+            .checked_add(n as u64)
+            .context("Upload source size overflow")?;
+        anyhow::ensure!(count <= source.len, "Upload source grew during hashing");
+        hash.update(&buffer[..n]);
+    }
+    anyhow::ensure!(count == source.len, "Upload source changed during hashing");
+    source.verify(&file.metadata().await?)?;
+    source.verify(&tokio::fs::symlink_metadata(path).await?)?;
+    Ok((count, hash.finalize().into()))
+}
+
 pub(super) async fn capture_local_upload_snapshot(
     path: &std::path::Path,
 ) -> Result<LocalUploadSnapshot> {
