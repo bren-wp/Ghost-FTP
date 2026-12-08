@@ -99,7 +99,25 @@ async function initializeNativeSchedule() {
   }
   const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
   if (!raw) { useTransferSchedule.setState({ready: true}); return; }
-  const config = normalize(JSON.parse(raw) as Partial<TransferScheduleData>);
+  let config: TransferScheduleData;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid legacy schedule record");
+    }
+    config = normalize(parsed as Partial<TransferScheduleData>);
+  } catch {
+    // Invalid legacy data must not prevent use of the healthy native scheduler.
+    // Preserve both legacy keys verbatim; never arm or migrate an unknown record.
+    useTransferSchedule.setState({
+      ...defaults(), ready: true, jobs: [], jobId: null, revision: null, outcome: null,
+    });
+    toast.warning(
+      "Previous transfer schedule could not be imported",
+      "The original data was kept. Create a new schedule to continue.",
+    );
+    return;
+  }
   // Nakon nadogradnje tražimo novu potvrdu prije bilo kojeg automatskog
   // prijenosa. Sačuvani cilj, datum, vrijeme i marker ostaju dostupni.
   const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null, null);

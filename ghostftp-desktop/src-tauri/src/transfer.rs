@@ -628,6 +628,10 @@ enum RetryInfo {
 enum PersistedRetryInfo {
     Download {
         profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<recovery_authorization::Authorization>,
         remote_path: String,
         final_path: PathBuf,
         /// Legacy saved rows lack a policy: default to non-overwrite to
@@ -637,6 +641,10 @@ enum PersistedRetryInfo {
     },
     Upload {
         profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<recovery_authorization::Authorization>,
         local: PathBuf,
         final_remote: String,
         /// Legacy retry records must never infer overwrite permission.
@@ -645,7 +653,161 @@ enum PersistedRetryInfo {
     },
 }
 
+// Configuration binding, not a MAC or a verified server certificate/host key.
+// Never serialize credentials or mutable presentation fields into this digest.
+fn recovery_destination_binding(profile: &crate::profiles::ConnectionProfile) -> Result<String> {
+    use crate::profiles::AuthMethod;
+    use sha2::{Digest, Sha256};
+
+    let auth_kind = match &profile.auth {
+        AuthMethod::Password { .. } => "password",
+        AuthMethod::Key { .. } => "key",
+        AuthMethod::Agent => "agent",
+        AuthMethod::KeyRef { .. } => "keyref",
+    };
+    let bytes = serde_json::to_vec(&(
+        "ghostftp-transfer-destination-v1",
+        &profile.id,
+        &profile.protocol,
+        &profile.host,
+        profile.port,
+        &profile.username,
+        auth_kind,
+        &profile.bucket,
+        &profile.region,
+        &profile.endpoint,
+        &profile.account,
+        &profile.agent_key,
+        &profile.jump_host,
+        profile.jump_port,
+        &profile.jump_username,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 impl PersistedRetryInfo {
+    fn authorization(&self) -> &Option<recovery_authorization::Authorization> {
+        match self {
+            Self::Download { authorization, .. } | Self::Upload { authorization, .. } => {
+                authorization
+            }
+        }
+    }
+
+    fn authorization_mut(&mut self) -> &mut Option<recovery_authorization::Authorization> {
+        match self {
+            Self::Download { authorization, .. } | Self::Upload { authorization, .. } => {
+                authorization
+            }
+        }
+    }
+
+    fn authorization_payload(&self, id: &str) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        *unsigned.authorization_mut() = None;
+        Ok(serde_json::to_vec(&(
+            "ghostftp-transfer-retry-v1",
+            id,
+            unsigned,
+        ))?)
+    }
+
+    // Only the fresh transfer creation path may grant recovery authorization.
+    // A missing/unavailable vault must not prevent ordinary live transfers.
+    async fn authorize_new(mut self, transfer: &Transfer, db: Option<Arc<crate::db::Db>>) -> Self {
+        let transfer = transfer.clone();
+        let id = transfer.id.clone();
+        let fallback = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            let payload = self.authorization_payload(&id)?;
+            let db = db.context("Persistent recovery store is unavailable")?;
+            let proof = recovery_authorization::seal_new(&payload)?;
+            *self.authorization_mut() = Some(proof.clone());
+            let initial = PersistedTransferEnvelope {
+                schema: TRANSFER_LEDGER_SCHEMA,
+                transfer,
+                retry: self.clone(),
+                priority: TransferPriority::Normal,
+            };
+            let initial = serde_json::to_string(&initial)?;
+            recovery_authorization::enroll(&db, &id, &payload, &proof, &initial)?;
+            Ok::<_, anyhow::Error>(self)
+        })
+        .await
+        {
+            Ok(Ok(sealed)) => sealed,
+            _ => {
+                tracing::warn!(
+                    "Transfer recovery authorization unavailable; live transfer may continue"
+                );
+                fallback
+            }
+        }
+    }
+
+    async fn verify_authorization(
+        &self,
+        id: &str,
+        db: Option<Arc<crate::db::Db>>,
+        consume: bool,
+    ) -> Result<()> {
+        let proof = self
+            .authorization()
+            .clone()
+            .context("Previous transfer has no recovery authorization; start a new transfer")?;
+        let payload = self.authorization_payload(id)?;
+        let db = db.context("Persistent recovery store is unavailable")?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            recovery_authorization::check_admission(&db, &id, &payload, &proof, consume)
+        })
+        .await
+        .context("Transfer recovery authorization check failed")?
+    }
+
+    async fn remove_recovery_admission(
+        &self,
+        id: &str,
+        db: Arc<crate::db::Db>,
+        live_completion: bool,
+    ) -> Result<()> {
+        let Some(proof) = self.authorization().clone() else {
+            return Ok(());
+        };
+        let payload = self.authorization_payload(id)?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if live_completion {
+                recovery_authorization::retire_completed(&db, &id, &payload, &proof)
+            } else {
+                recovery_authorization::collect_retired(&db, &id, &payload, &proof)
+            }
+        })
+        .await
+        .context("Transfer recovery admission cleanup failed")?
+    }
+
+    fn verify_destination(&self, profile: &crate::profiles::ConnectionProfile) -> Result<()> {
+        let binding = match self {
+            Self::Download {
+                destination_binding,
+                ..
+            }
+            | Self::Upload {
+                destination_binding,
+                ..
+            } => destination_binding.as_deref(),
+        };
+        let expected = binding.context(
+            "Previous transfer has no destination binding; start a new transfer after reviewing the destination",
+        )?;
+        anyhow::ensure!(
+            self.profile_id() == profile.id && expected == recovery_destination_binding(profile)?,
+            "Previous transfer destination changed; start a new transfer after reviewing the destination"
+        );
+        Ok(())
+    }
+
     fn profile_id(&self) -> &str {
         match self {
             Self::Download { profile_id, .. } | Self::Upload { profile_id, .. } => profile_id,
@@ -908,6 +1070,7 @@ use self::integrity::{
 };
 
 mod download_staging;
+mod recovery_authorization;
 mod remote_upload_staging;
 use download_staging::{
     cleanup_failed_download_staging, cleanup_owned_regular_staging_file,
@@ -1093,11 +1256,11 @@ impl TransferManager {
                     let Ok(mut envelope) =
                         serde_json::from_str::<PersistedTransferEnvelope>(&payload)
                     else {
-                        let _ = store.transfer_ledger_delete(&row_id);
+                        tracing::warn!("Unreadable transfer history retained for recovery");
                         continue;
                     };
                     if envelope.schema != TRANSFER_LEDGER_SCHEMA || envelope.transfer.id != row_id {
-                        let _ = store.transfer_ledger_delete(&row_id);
+                        tracing::warn!("Unsupported transfer history retained for recovery");
                         continue;
                     }
 
@@ -1127,7 +1290,9 @@ impl TransferManager {
                     // process stopped, even if they are older than the history
                     // budget. Only terminal history is bounded.
                     if !was_active {
-                        if terminal_kept >= TRANSFER_LEDGER_KEEP {
+                        if terminal_kept >= TRANSFER_LEDGER_KEEP
+                            && envelope.retry.authorization().is_none()
+                        {
                             let _ = store.transfer_ledger_delete(&row_id);
                             continue;
                         }
@@ -1429,6 +1594,19 @@ impl TransferManager {
             .get(&transfer.id)
             .copied()
             .unwrap_or_default();
+        // Only a live completion can revoke a ready authorization. Do this
+        // before publishing Done in SQLite so an old row cannot authorize a
+        // new recovery after verified revocation.
+        if matches!(
+            transfer.status,
+            TransferStatus::Done | TransferStatus::Skipped
+        ) && retry
+            .remove_recovery_admission(&transfer.id, Arc::clone(db), true)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Completed transfer recovery admission could not be retired");
+        }
         let envelope = PersistedTransferEnvelope {
             schema: TRANSFER_LEDGER_SCHEMA,
             transfer,
@@ -1452,12 +1630,11 @@ impl TransferManager {
         }
     }
 
-    /// Keep at most TRANSFER_LEDGER_KEEP terminal rows while preserving every
-    /// active row. This bounds both SQLite and the in-memory transfer panel for
-    /// long-running clients instead of waiting for the next application start.
+    /// Bound terminal history where cleanup is safe. Keep active rows and
+    /// rows whose independent recovery admission cannot be collected.
     async fn prune_terminal_history(&self) {
-        let stale = {
-            let mut transfers = self.transfers.lock().await;
+        let candidates = {
+            let transfers = self.transfers.lock().await;
             let mut terminal: Vec<(String, i64)> = transfers
                 .values()
                 .filter(|transfer| {
@@ -1478,21 +1655,45 @@ impl TransferManager {
                     .then_with(|| right_id.cmp(left_id))
             });
 
-            let stale: Vec<String> = terminal
+            terminal
                 .into_iter()
                 .skip(TRANSFER_LEDGER_KEEP)
                 .map(|(id, _)| id)
-                .collect();
-            for id in &stale {
-                transfers.remove(id);
-            }
-            stale
+                .collect::<Vec<_>>()
         };
+
+        let mut stale = Vec::new();
+        for id in candidates {
+            if let Some(db) = &self.db {
+                let descriptor = self.persisted_retry.lock().await.get(&id).cloned();
+                if let Some(descriptor) = descriptor {
+                    if descriptor
+                        .remove_recovery_admission(&id, Arc::clone(db), false)
+                        .await
+                        .is_err()
+                    {
+                        // Never delete evidence of a ready, foreign or
+                        // unavailable authorization just to satisfy the cap.
+                        continue;
+                    }
+                }
+                if db.transfer_ledger_delete(&id).is_err() {
+                    continue;
+                }
+            }
+            stale.push(id);
+        }
 
         if stale.is_empty() {
             return;
         }
 
+        {
+            let mut transfers = self.transfers.lock().await;
+            for id in &stale {
+                transfers.remove(id);
+            }
+        }
         {
             let mut retry = self.retry.lock().await;
             let mut persisted_retry = self.persisted_retry.lock().await;
@@ -1510,12 +1711,6 @@ impl TransferManager {
                 self.priority_overrides().remove(id);
             }
         }
-
-        if let Some(db) = self.db.as_ref() {
-            for id in stale {
-                let _ = db.transfer_ledger_delete(&id);
-            }
-        }
     }
 
     /// Profile needed to retry a row restored from a previous process.
@@ -1530,9 +1725,26 @@ impl TransferManager {
             .map(|retry| retry.profile_id().to_string())
     }
 
-    /// Bind a freshly reconnected live session to a persisted retry descriptor.
-    /// The profile id must match so a recovered transfer can never be redirected
-    /// to a different saved site by mistake.
+    /// Check the persisted configuration before initiating any reconnect.
+    pub(crate) async fn validate_recovery_destination(
+        &self,
+        id: &str,
+        profile: &crate::profiles::ConnectionProfile,
+    ) -> Result<()> {
+        let descriptor = self
+            .persisted_retry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Transfer recovery descriptor is unavailable")?;
+        descriptor
+            .verify_authorization(id, self.db.clone(), false)
+            .await?;
+        descriptor.verify_destination(profile)
+    }
+
+    /// Check the actual live session again before attaching the descriptor.
     pub async fn attach_recovered_session(&self, id: &str, session: Arc<Session>) -> Result<()> {
         let descriptor = self
             .persisted_retry
@@ -1541,13 +1753,10 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} has no recovery metadata"))?;
-        if descriptor.profile_id() != session.profile().id {
-            anyhow::bail!(
-                "recovery profile mismatch for transfer {id}: expected {}, got {}",
-                descriptor.profile_id(),
-                session.profile().id
-            );
-        }
+        descriptor
+            .verify_authorization(id, self.db.clone(), false)
+            .await?;
+        descriptor.verify_destination(session.profile())?;
         self.retry
             .lock()
             .await
@@ -1916,7 +2125,44 @@ impl TransferManager {
     /// policy-resolved) source/destination. Same id — the panel row resets
     /// in place.
     pub async fn retry(self: &Arc<Self>, id: &str, app: &AppHandle) -> Result<()> {
-        self.retry_inner(id, app, None).await
+        self.retry_inner(id, app, None, None).await
+    }
+
+    // A scheduled retry must never reconnect using a mutable saved profile.
+    pub(crate) async fn validate_scheduled_retry(
+        &self,
+        id: &str,
+        sessions: &crate::session::SessionManager,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            !self.recovered_retry.lock().await.contains(id),
+            "Recovered transfer requires explicit manual review"
+        );
+        let info = self
+            .retry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Original transfer session is unavailable")?;
+        let original = match &info {
+            RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+        };
+        sessions
+            .live_session_id(original)
+            .await
+            .context("Original connection is not active")
+    }
+
+    pub(crate) async fn scheduled_retry(
+        self: &Arc<Self>,
+        id: &str,
+        app: &AppHandle,
+        sessions: &crate::session::SessionManager,
+        session_id: &str,
+    ) -> Result<()> {
+        self.retry_inner(id, app, None, Some((sessions, session_id)))
+            .await
     }
 
     // Automatsko ponavljanje ne smije koristiti izmijenjeni profil ili
@@ -1926,6 +2172,10 @@ impl TransferManager {
         id: &str,
         sessions: &crate::session::SessionManager,
     ) -> Result<String> {
+        anyhow::ensure!(
+            !self.recovered_retry.lock().await.contains(id),
+            "Recovered transfer requires explicit manual review"
+        );
         let info = self
             .retry
             .lock()
@@ -1962,7 +2212,7 @@ impl TransferManager {
         sessions: &crate::session::SessionManager,
         session_id: &str,
     ) -> Result<()> {
-        self.retry_inner(id, app, Some((sessions, session_id)))
+        self.retry_inner(id, app, Some((sessions, session_id)), None)
             .await
     }
 
@@ -1971,6 +2221,7 @@ impl TransferManager {
         id: &str,
         app: &AppHandle,
         repeat: Option<(&crate::session::SessionManager, &str)>,
+        scheduled_retry: Option<(&crate::session::SessionManager, &str)>,
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
         let _retry = self.retry_serial.lock().await;
@@ -1986,6 +2237,30 @@ impl TransferManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
+        if self.recovered_retry.lock().await.contains(id) {
+            let session = match &info {
+                RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+            };
+            self.validate_recovery_destination(id, session.profile())
+                .await?;
+        }
+        if let Some((sessions, session_id)) = scheduled_retry {
+            anyhow::ensure!(
+                !self.recovered_retry.lock().await.contains(id),
+                "Recovered transfer requires explicit manual review"
+            );
+            let original = match &info {
+                RetryInfo::Download { session, .. } | RetryInfo::Upload { session, .. } => session,
+            };
+            anyhow::ensure!(
+                sessions.live_session_id(original).await.as_deref() == Some(session_id),
+                "Original connection changed; create a new schedule"
+            );
+            anyhow::ensure!(
+                !self.tasks.lock().await.contains_key(id),
+                "Previous transfer worker is still finishing"
+            );
+        }
         let repeat_size = if let Some((sessions, session_id)) = repeat {
             anyhow::ensure!(
                 self.validate_scheduled_repeat(id, sessions).await? == session_id,
@@ -2017,6 +2292,20 @@ impl TransferManager {
         } else {
             None
         };
+        // Consume the independent recovery admission before any queue or
+        // worker mutation. A crash or failed reset is deliberately fail-closed.
+        if self.recovered_retry.lock().await.contains(id) {
+            let descriptor = self
+                .persisted_retry
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .context("Transfer recovery descriptor is unavailable")?;
+            descriptor
+                .verify_authorization(id, self.db.clone(), true)
+                .await?;
+        }
         if let Some(h) = self.tasks.lock().await.remove(id) {
             self.canceled_worker.store(true, Ordering::Release);
             h.abort();
@@ -2042,12 +2331,12 @@ impl TransferManager {
         // the same object after a process restart. Until the ledger persists a
         // backend-specific immutable identity/change signal, always restart the
         // first recovered retry from zero rather than risk a hybrid file.
-        self.recovered_retry.lock().await.remove(id);
         if repeat_size.is_some() {
             self.reset_for_new_run(id, repeat_size).await?;
         } else {
             self.reset_for_retry(id).await?;
         }
+        self.recovered_retry.lock().await.remove(id);
         if let Some(t) = self.get(id).await {
             let _ = app.emit("transfer://updated", &t);
         }
@@ -2298,15 +2587,23 @@ impl TransferManager {
             delta: None,
             started_at: now_ts(),
         };
-        self.persisted_retry.lock().await.insert(
-            id.clone(),
-            PersistedRetryInfo::Download {
-                profile_id: session.profile().id.clone(),
-                remote_path: remote_path.clone(),
-                final_path: final_path.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        let descriptor = PersistedRetryInfo::Download {
+            profile_id: session.profile().id.clone(),
+            destination_binding: Some(recovery_destination_binding(session.profile())?),
+            authorization: None,
+            remote_path: remote_path.clone(),
+            final_path: final_path.clone(),
+            allow_replace: policy == OverwritePolicy::Overwrite,
+        };
+        let descriptor = if skip {
+            descriptor
+        } else {
+            descriptor.authorize_new(&transfer, self.db.clone()).await
+        };
+        self.persisted_retry
+            .lock()
+            .await
+            .insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 
@@ -2622,15 +2919,23 @@ impl TransferManager {
             delta: None,
             started_at: now_ts(),
         };
-        self.persisted_retry.lock().await.insert(
-            id.clone(),
-            PersistedRetryInfo::Upload {
-                profile_id: session.profile().id.clone(),
-                local: local.clone(),
-                final_remote: final_remote.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        let descriptor = PersistedRetryInfo::Upload {
+            profile_id: session.profile().id.clone(),
+            destination_binding: Some(recovery_destination_binding(session.profile())?),
+            authorization: None,
+            local: local.clone(),
+            final_remote: final_remote.clone(),
+            allow_replace: policy == OverwritePolicy::Overwrite,
+        };
+        let descriptor = if skip {
+            descriptor
+        } else {
+            descriptor.authorize_new(&transfer, self.db.clone()).await
+        };
+        self.persisted_retry
+            .lock()
+            .await
+            .insert(id.clone(), descriptor);
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
 

@@ -2462,7 +2462,7 @@ impl DownloadParentGuard {
         }))
     }
 
-    fn check_recovery_destination(&self, target: &Path) -> Result<Option<std::fs::File>> {
+    fn check_recovery_destination(&self, target: &Path) -> Result<Option<crate::db::RecoveryLock>> {
         let Some(db) = &self.recovery_db else {
             return Ok(None);
         };

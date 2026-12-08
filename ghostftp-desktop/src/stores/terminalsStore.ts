@@ -146,7 +146,9 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
     set({ tabs, activeId });
   },
 
-  setActive: (id) => set({ activeId: id }),
+  setActive: (id) => {
+    if (get().tabs.some((tab) => tab.id === id)) set({ activeId: id });
+  },
 
   renameTab: (id, title) =>
     set((s) => ({
@@ -167,7 +169,7 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   splitActivePane: (tabId, dir) =>
     set((s) => ({
       tabs: s.tabs.map((t) => {
-        if (t.id !== tabId) return t;
+        if (t.id !== tabId || !leafIds(t.root).includes(t.activePaneId)) return t;
         const newPane = genId();
         const split: PaneNode = {
           kind: "split",
@@ -190,8 +192,11 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   closePane: (tabId, paneId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    const owned = leafIds(tab.root);
+    // A delayed or foreign close must never dispose another tab’s PTY.
+    if (!owned.includes(paneId)) return;
     // Last pane in the tab → close the whole tab (handles disposal + active).
-    if (leafIds(tab.root).length <= 1) {
+    if (owned.length === 1) {
       get().closeTab(tabId);
       return;
     }
@@ -220,7 +225,9 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
   setPaneActive: (tabId, paneId) =>
     set((s) => ({
       tabs: s.tabs.map((t) =>
-        t.id === tabId ? { ...t, activePaneId: paneId } : t
+        t.id === tabId && leafIds(t.root).includes(paneId)
+          ? { ...t, activePaneId: paneId }
+          : t
       ),
     })),
 
@@ -233,14 +240,17 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
       ),
     })),
 
-  setSplitRatio: (tabId, splitId, ratio) =>
+  setSplitRatio: (tabId, splitId, ratio) => {
+    // A hidden or collapsed viewport can report a zero-width/height rectangle.
+    if (!Number.isFinite(ratio)) return;
     set((s) => ({
-      tabs: s.tabs.map((t) =>
-        t.id === tabId
-          ? { ...t, root: setRatio(t.root, splitId, clamp(ratio, 0.1, 0.9)) }
-          : t
-      ),
-    })),
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId) return t;
+        const root = setRatio(t.root, splitId, clamp(ratio, 0.1, 0.9));
+        return root === t.root ? t : { ...t, root };
+      }),
+    }));
+  },
 }));
 
 function clamp(v: number, lo: number, hi: number) {

@@ -83,6 +83,7 @@ fn startup_background_color(theme: Option<&str>) -> tauri::webview::Color {
 
 fn build_settings_init_script(db: &db::Db) -> String {
     let mut map = db.settings_get_all().unwrap_or_default();
+    map.retain(|key, _| manual_update::ensure_public_setting(key).is_ok());
     // A fresh install has no rows yet — default the theme so the window still
     // paints dark (matching the frontend DEFAULTS), not the bare CSS default.
     map.entry("appTheme".to_string())
@@ -362,6 +363,16 @@ original user data and staged restore were preserved for repair"
                 preview,
             };
             app.manage(state);
+
+            // Reconcile disposable preview files without blocking window startup.
+            // Preview IPC shares the same once gate and retries on failure.
+            let preview = app.state::<AppState>().preview.clone();
+            let preview_db = app.state::<AppState>().db.clone();
+            tauri::async_runtime::spawn(async move {
+                if preview.ensure_reconciled(&preview_db).await.is_err() {
+                    tracing::warn!("Thumbnail cache reconciliation failed; preview will retry");
+                }
+            });
 
             // Inspect unfinished filesystem intents without delaying the main
             // window or authorizing any post-crash filesystem mutations.
@@ -702,6 +713,27 @@ mod init_script_tests {
         assert!(script.contains("setAttribute('data-theme'"));
         assert!(script.contains("\"appTheme\":\"nord\""));
         assert!(script.contains("\"terminalFontSize\":15"));
+    }
+
+    #[test]
+    fn native_execution_receipts_are_not_injected_into_webview_settings() {
+        let db = db::Db::open_in_memory().unwrap();
+        let receipt = format!("{}private-id", transfer_scheduler::EXECUTION_KEY_PREFIX);
+        for key in [
+            receipt.as_str(),
+            transfer_scheduler::KEY,
+            manual_update::UPDATE_ATTEMPT_KEY,
+        ] {
+            db.settings_set(key, "\"native-only\"").unwrap();
+        }
+        db.settings_set("appTheme", "\"light\"").unwrap();
+        let script = build_settings_init_script(&db);
+        assert!(!script.contains(&receipt));
+        assert!(!script.contains(transfer_scheduler::KEY));
+        assert!(!script.contains(manual_update::UPDATE_ATTEMPT_KEY));
+        assert!(!script.contains("native-only"));
+        assert!(script.contains("\"appTheme\":\"light\""));
+        assert!(db.settings_get(&receipt).unwrap().is_some());
     }
 
     #[test]

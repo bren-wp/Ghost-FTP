@@ -7,6 +7,7 @@ import {
   type SessionId,
 } from "@ghostftp/file-ui";
 import { ipc } from "./ipc";
+import { PreviewSlots } from "./previewSlots";
 import { useEditor } from "@/stores/editorStore";
 import { useTerminals } from "@/stores/terminalsStore";
 import { useLayout } from "@/stores/layoutStore";
@@ -36,56 +37,7 @@ const MAX_REMOTE_PREVIEW_BYTES = 25 * 1024 * 1024;
 // and — crucially — lets a row that scrolls back out cancel *before* dispatch.
 const PER_SESSION_LIMIT = 4;
 
-interface Gate {
-  active: number;
-  queue: Array<() => void>;
-}
-const previewGates = new Map<SessionId, Gate>();
-
-/** Acquire a per-session slot, resolving to a release fn. Rejects if `signal`
- *  aborts while still queued — so the request is never dispatched. */
-function acquirePreviewSlot(
-  sessionId: SessionId,
-  signal?: AbortSignal
-): Promise<() => void> {
-  let gate = previewGates.get(sessionId);
-  if (!gate) {
-    gate = { active: 0, queue: [] };
-    previewGates.set(sessionId, gate);
-  }
-  const g = gate;
-  return new Promise((resolve, reject) => {
-    const start = () => {
-      g.active++;
-      let released = false;
-      resolve(() => {
-        if (released) return;
-        released = true;
-        g.active--;
-        g.queue.shift()?.();
-      });
-    };
-    if (signal?.aborted) {
-      reject(new DOMException("aborted", "AbortError"));
-      return;
-    }
-    if (g.active < PER_SESSION_LIMIT) {
-      start();
-      return;
-    }
-    const runQueued = () => {
-      signal?.removeEventListener("abort", onAbort);
-      start();
-    };
-    const onAbort = () => {
-      const i = g.queue.indexOf(runQueued);
-      if (i >= 0) g.queue.splice(i, 1);
-      reject(new DOMException("aborted", "AbortError"));
-    };
-    g.queue.push(runQueued);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
+const previewSlots = new PreviewSlots(PER_SESSION_LIMIT);
 
 /** Fetch a remote thumbnail through the backend cache/decode pipeline, gated by
  *  the setting, the extension/size guards, the viewport signal, and the
@@ -103,15 +55,14 @@ async function remoteThumbnail(
 
   let release: (() => void) | null = null;
   try {
-    release = await acquirePreviewSlot(sessionId, signal);
+    release = await previewSlots.acquire(sessionId, signal);
     if (signal?.aborted) return null;
     // Change token → cache key: prefer the backend's ETag, else size+mtime.
     const sig = entry.etag ?? `${entry.size}:${entry.modified ?? 0}`;
     const b64 = await ipc.previewThumbnail(sessionId, entry.path, entry.size, sig);
+    if (signal?.aborted) return null;
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    return new Blob([bytes], {
-      type: imageMime(entry.name) ?? "application/octet-stream",
-    });
+    return new Blob([bytes], { type: "image/png" });
   } catch {
     return null;
   } finally {

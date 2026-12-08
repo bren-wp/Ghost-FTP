@@ -1,4 +1,4 @@
-> **Ghost FTP v0.99.99 Stable candidate. Previous public release: v0.99.98. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Ghost FTP v1.0.0 Stable candidate. Previous public release: v0.99.99. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP documentation
 

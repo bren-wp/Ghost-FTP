@@ -13,18 +13,20 @@
 //! fallback for all of them; the strategy hook is the [`ScanOptions`] the caller
 //! passes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::remotefs::{FileKind, RemoteFs};
+use crate::remotefs::{DirEntry, FileKind, RemoteFs};
 
 /// Default in-flight `list_dir` fan-out. High enough to hide per-request latency
 /// on SFTP/FTP, low enough not to swamp a server with parallel connections.
 pub const DEFAULT_CONCURRENCY: usize = 16;
+const MAX_STRICT_ENTRIES: usize = 200_000;
+const MAX_STRICT_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 /// A cheap, cloneable cooperative-cancel flag. Mirrors the abort handles the
 /// `TransferManager` / `agent_host` use, without pulling in a runtime dep.
@@ -120,6 +122,8 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
     strict: bool,
 ) -> Result<ScanTree> {
     let normalized_root = root.trim_end_matches('/').to_string();
+    let mut strict_entries = HashSet::new();
+    let mut strict_path_bytes = 0usize;
     let limit = opts.concurrency.max(1);
 
     let mut tree = ScanTree::default();
@@ -131,6 +135,7 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
 
     loop {
         if opts.cancel.is_cancelled() {
+            anyhow::ensure!(!strict, "sync scan was canceled before completion");
             break;
         }
         // Keep the pipeline full: top up in-flight listings from the queue.
@@ -151,11 +156,39 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
         match res {
             Ok(entries) => {
                 for entry in entries {
+                    let strict_relative = if strict {
+                        let relative = strict_relative_child(root, &dir, &entry)?;
+                        anyhow::ensure!(
+                            strict_entries.len() < MAX_STRICT_ENTRIES,
+                            "sync inventory exceeds the entry limit"
+                        );
+                        strict_path_bytes = strict_path_bytes
+                            .checked_add(relative.len() + entry.path.len())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("sync inventory path budget overflow")
+                            })?;
+                        anyhow::ensure!(
+                            strict_path_bytes <= MAX_STRICT_PATH_BYTES,
+                            "sync inventory exceeds the path budget"
+                        );
+                        anyhow::ensure!(
+                            strict_entries.insert(relative.clone()),
+                            "sync scan refused duplicate directory entry"
+                        );
+                        anyhow::ensure!(
+                            matches!(entry.kind, FileKind::File | FileKind::Directory),
+                            "sync scan refused an unsupported link or special file"
+                        );
+                        Some(relative)
+                    } else {
+                        None
+                    };
                     match entry.kind {
                         FileKind::Directory => queue.push_back(entry.path.clone()),
                         FileKind::File => {
-                            bytes_found += entry.size;
-                            let rel = relative_of(&normalized_root, &entry.path);
+                            bytes_found = bytes_found.saturating_add(entry.size);
+                            let rel = strict_relative
+                                .unwrap_or_else(|| relative_of(&normalized_root, &entry.path));
                             tree.files.insert(
                                 rel,
                                 ScanEntry {
@@ -185,6 +218,39 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
     Ok(tree)
 }
 
+// A destructive sync must not accept an adapter entry outside its requested
+// directory, a traversing name, or two names collapsing into the same path.
+// Backslashes in entry names are ambiguous across Windows and POSIX, so fail
+// closed rather than converting them into directory separators.
+fn strict_relative_child(root: &str, parent: &str, entry: &DirEntry) -> Result<String> {
+    anyhow::ensure!(
+        !entry.name.is_empty()
+            && !matches!(entry.name.as_str(), "." | "..")
+            && !entry.name.contains(['/', '\\', '\0', '\r', '\n']),
+        "sync scan refused an ambiguous entry name"
+    );
+    let parent = parent.replace('\\', "/");
+    let path = entry.path.replace('\\', "/");
+    let expected = format!("{}/{}", parent.trim_end_matches('/'), entry.name);
+    anyhow::ensure!(
+        path == expected,
+        "sync scan refused an entry outside its requested directory"
+    );
+    let root = root.replace('\\', "/");
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let relative = path
+        .strip_prefix(&prefix)
+        .ok_or_else(|| anyhow::anyhow!("sync scan refused an entry outside its root"))?;
+    anyhow::ensure!(
+        !relative.is_empty()
+            && relative
+                .split('/')
+                .all(|part| !part.is_empty() && !matches!(part, "." | "..")),
+        "sync scan refused an invalid relative path"
+    );
+    Ok(relative.to_string())
+}
+
 /// The path of `full` relative to `root`, POSIX-normalised. Shared with `sync.rs`.
 pub fn relative_of(root: &str, full: &str) -> String {
     let stripped = full.strip_prefix(root).unwrap_or(full);
@@ -195,6 +261,99 @@ pub fn relative_of(root: &str, full: &str) -> String {
 mod strict_sync_scan_tests {
     use super::*;
     use crate::remotefs::local::LocalFs;
+
+    fn file(name: &str, path: &str) -> DirEntry {
+        DirEntry {
+            name: name.into(),
+            path: path.into(),
+            kind: FileKind::File,
+            size: 1,
+            modified: Some(1),
+            mode: None,
+            etag: None,
+        }
+    }
+
+    #[test]
+    fn strict_child_rejects_outside_paths_and_ambiguous_names() {
+        for entry in [
+            file("x", "/srv-other/x"),
+            file("x", "/srv/sub/x"),
+            file("x", "/srv/../x"),
+            file("../x", "/srv/../x"),
+            file("a\\b", "/srv/a\\b"),
+            file("a/b", "/srv/a/b"),
+            file("x", "/srv/different"),
+        ] {
+            assert!(strict_relative_child("/srv", "/srv", &entry).is_err());
+        }
+        assert_eq!(
+            strict_relative_child("/srv", "/srv/sub", &file("x", "/srv/sub/x")).unwrap(),
+            "sub/x"
+        );
+        assert_eq!(
+            strict_relative_child("/", "/", &file("x", "/x")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            strict_relative_child("C:\\data", "C:\\data\\sub", &file("x", "C:\\data\\sub\\x"),)
+                .unwrap(),
+            "sub/x"
+        );
+    }
+
+    struct DuplicateListing;
+
+    #[async_trait::async_trait]
+    impl RemoteFs for DuplicateListing {
+        async fn list_dir(&self, _path: &str) -> Result<Vec<DirEntry>> {
+            Ok(vec![file("x", "/srv/x"), file("x", "/srv/x")])
+        }
+
+        async fn rename(&self, _from: &str, _to: &str) -> Result<()> {
+            anyhow::bail!("read-only test fixture")
+        }
+
+        async fn delete(&self, _path: &str, _recursive: bool) -> Result<()> {
+            anyhow::bail!("read-only test fixture")
+        }
+
+        async fn create_dir(&self, _path: &str) -> Result<()> {
+            anyhow::bail!("read-only test fixture")
+        }
+
+        async fn chmod(&self, _path: &str, _mode: u32) -> Result<()> {
+            anyhow::bail!("read-only test fixture")
+        }
+
+        fn capabilities(&self) -> crate::remotefs::Capabilities {
+            LocalFs.capabilities()
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_scan_never_silently_overwrites_duplicate_inventory_entries() {
+        let error = walk_tree_strict(&DuplicateListing, "/srv")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn strict_scan_refuses_links_instead_of_treating_them_as_missing_files() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-link-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("target"), b"keep").unwrap();
+        std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+        let error = walk_tree_strict(&LocalFs, root.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported link"));
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn missing_source_folder_never_appears_empty_to_sync() {

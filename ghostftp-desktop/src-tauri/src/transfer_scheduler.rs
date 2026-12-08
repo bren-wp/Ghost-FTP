@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) const KEY: &str = "nativeTransferScheduleV1";
+pub(crate) const EXECUTION_KEY_PREFIX: &str = "nativeTransferExecutionV1:";
 const MAX_JOBS: usize = 128;
 
 fn legacy_job_id() -> String {
@@ -35,6 +36,50 @@ pub struct Record {
     outcome: String,
     #[serde(default)]
     bound_session: Option<String>,
+    #[serde(default)]
+    last_execution: Option<ExecutionReceipt>,
+}
+
+// This identifies a scheduler admission, not a transfer worker or a verified
+// network result. History survives schedule deletion and subsequent runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionReceipt {
+    id: String,
+    job_id: String,
+    transfer_id: String,
+    due_at: i64,
+    outcome: String,
+}
+
+impl ExecutionReceipt {
+    fn key(&self) -> String {
+        format!("{EXECUTION_KEY_PREFIX}{}", self.id)
+    }
+
+    fn change(&self, prior: Option<&Self>) -> Result<(String, Option<String>, String)> {
+        let expected = prior
+            .filter(|old| old.id == self.id)
+            .map(serde_json::to_string)
+            .transpose()?;
+        Ok((self.key(), expected, serde_json::to_string(self)?))
+    }
+}
+
+fn record_execution(record: &mut Record, transfer_id: &str, due: i64) {
+    record.last_execution = Some(ExecutionReceipt {
+        id: uuid::Uuid::new_v4().to_string(),
+        job_id: record.id.clone(),
+        transfer_id: transfer_id.into(),
+        due_at: due,
+        outcome: record.outcome.clone(),
+    });
+}
+
+fn update_execution_outcome(record: &mut Record) {
+    if let Some(execution) = &mut record.last_execution {
+        execution.outcome.clone_from(&record.outcome);
+    }
 }
 
 impl Schedule {
@@ -111,7 +156,7 @@ impl Schedule {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredSchedules {
-    Single(Record),
+    Single(Box<Record>),
     Multiple(Vec<Record>),
 }
 
@@ -119,7 +164,7 @@ fn read_records(db: &Db) -> Result<(Option<String>, Vec<Record>)> {
     let raw = db.scheduler_record(KEY)?;
     let records = match raw.as_deref() {
         Some(value) => match serde_json::from_str::<StoredSchedules>(value)? {
-            StoredSchedules::Single(record) => vec![record],
+            StoredSchedules::Single(record) => vec![*record],
             StoredSchedules::Multiple(records) => records,
         },
         None => Vec::new(),
@@ -157,6 +202,16 @@ fn write_record(db: &Db, prior: Option<u64>, record: &Record) -> Result<bool> {
                 "This transfer already has a schedule; select the existing job"
             );
         }
+        let receipt = if let Some(execution) = &record.last_execution {
+            let previous = index.and_then(|i| records[i].last_execution.as_ref());
+            if previous == Some(execution) {
+                None
+            } else {
+                Some(execution.change(previous)?)
+            }
+        } else {
+            None
+        };
         match index {
             Some(i) => records[i] = record.clone(),
             None => {
@@ -165,7 +220,8 @@ fn write_record(db: &Db, prior: Option<u64>, record: &Record) -> Result<bool> {
             }
         }
         let next = serde_json::to_string(&records)?;
-        if db.scheduler_compare_and_set(KEY, raw.as_deref(), &next)? {
+        let receipts: Vec<_> = receipt.into_iter().collect();
+        if db.scheduler_compare_and_set_with_receipts(KEY, raw.as_deref(), &next, &receipts)? {
             return Ok(true);
         }
     }
@@ -184,11 +240,17 @@ fn recover_interrupted_claims(db: &Db) -> Result<()> {
     for _ in 0..8 {
         let (raw, mut records) = read_records(db)?;
         let mut changed = false;
+        let mut receipts = Vec::new();
         for record in &mut records {
             if record.outcome == "claimed" {
                 record.revision = next_revision(record.revision)?;
                 record.config.armed = false;
                 record.outcome = "interrupted".into();
+                let previous = record.last_execution.clone();
+                update_execution_outcome(record);
+                if let Some(execution) = &record.last_execution {
+                    receipts.push(execution.change(previous.as_ref())?);
+                }
                 changed = true;
             }
         }
@@ -196,7 +258,7 @@ fn recover_interrupted_claims(db: &Db) -> Result<()> {
             return Ok(());
         }
         let next = serde_json::to_string(&records)?;
-        if db.scheduler_compare_and_set(KEY, raw.as_deref(), &next)? {
+        if db.scheduler_compare_and_set_with_receipts(KEY, raw.as_deref(), &next, &receipts)? {
             return Ok(());
         }
     }
@@ -309,11 +371,20 @@ pub async fn transfer_schedule_save(
                     .await
                     .map_err(|e| e.to_string())?,
             );
-        } else if !matches!(
-            target.status,
-            TransferStatus::Error | TransferStatus::Canceled
-        ) {
-            return Err("Only failed or canceled transfers can be scheduled for retry".into());
+        } else {
+            if !matches!(
+                target.status,
+                TransferStatus::Error | TransferStatus::Canceled
+            ) {
+                return Err("Only failed or canceled transfers can be scheduled for retry".into());
+            }
+            bound_session = Some(
+                state
+                    .transfers
+                    .validate_scheduled_retry(id, &state.sessions)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
         }
     }
     let record = Record {
@@ -322,6 +393,7 @@ pub async fn transfer_schedule_save(
         revision: next_revision(expected_revision.unwrap_or(0)).map_err(|e| e.to_string())?,
         outcome: "saved".into(),
         bound_session,
+        last_execution: None,
     };
     if !write_record(&state.db, expected_revision, &record).map_err(|e| e.to_string())? {
         return Err("The schedule changed; reload it before saving".into());
@@ -373,6 +445,7 @@ async fn tick_job(app: &AppHandle, mut record: Record) -> Result<()> {
         "notRetryable"
     }
     .into();
+    record_execution(&mut record, &id, due);
     if !write_record(&state.db, Some(previous_revision), &record)? || !retryable {
         return Ok(());
     }
@@ -387,16 +460,30 @@ async fn tick_job(app: &AppHandle, mut record: Record) -> Result<()> {
         } else {
             Err("Original connection binding is missing".into())
         }
+    } else if let Some(session_id) = record.bound_session.as_deref() {
+        state
+            .transfers
+            .scheduled_retry(&id, app, &state.sessions, session_id)
+            .await
+            .map_err(|e| e.to_string())
     } else {
-        crate::commands::transfer_retry(id, app.clone(), app.state::<AppState>()).await
+        Err("Original connection binding is missing".into())
     };
-    if result.is_err() && record.config.repeat_completed {
-        record.config.armed = false;
-    }
-    record.revision = next_revision(record.revision)?;
-    record.outcome = if result.is_ok() { "queued" } else { "failed" }.into();
+    finish_admission(&mut record, result.is_ok())?;
     // Noviji korisnički unos ne smije biti prepisan starim dovršetkom.
     let _ = write_record(&state.db, Some(claimed_revision), &record)?;
+    Ok(())
+}
+
+// A failed admission may have partially changed local state. Stop the job
+// rather than automatically trying again at the next calendar occurrence.
+fn finish_admission(record: &mut Record, admitted: bool) -> Result<()> {
+    record.revision = next_revision(record.revision)?;
+    if !admitted {
+        record.config.armed = false;
+    }
+    record.outcome = if admitted { "queued" } else { "failed" }.into();
+    update_execution_outcome(record);
     Ok(())
 }
 
@@ -478,7 +565,37 @@ mod tests {
             revision: 1,
             outcome: "saved".into(),
             bound_session: None,
+            last_execution: None,
         }
+    }
+
+    #[test]
+    fn failed_admission_disarms_both_retry_modes_and_preserves_marker() {
+        for repeat in [false, true] {
+            let db = Db::open_in_memory().unwrap();
+            let mut record = job("first", "transfer-a");
+            record.config.repeat_completed = repeat;
+            record.config.last_run_at = 123;
+            record.outcome = "claimed".into();
+            assert!(write_record(&db, None, &record).unwrap());
+            finish_admission(&mut record, false).unwrap();
+            assert!(write_record(&db, Some(1), &record).unwrap());
+            let (_, rows) = read_records(&db).unwrap();
+            assert_eq!(rows[0].revision, 2);
+            assert_eq!(rows[0].outcome, "failed");
+            assert_eq!(rows[0].config.last_run_at, 123);
+            assert!(!rows[0].config.armed);
+            assert!(rows[0].config.due(Local::now()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn successful_admission_preserves_recurring_armed_state() {
+        let mut record = job("first", "transfer-a");
+        finish_admission(&mut record, true).unwrap();
+        assert_eq!(record.outcome, "queued");
+        assert!(record.config.armed);
+        assert_eq!(record.revision, 2);
     }
 
     #[test]
@@ -598,5 +715,89 @@ mod tests {
             assert_eq!(read_records(&db).unwrap().1[0].revision, 3);
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn execution_receipts_are_distinct_and_survive_job_deletion() {
+        let db = Db::open_in_memory().unwrap();
+        let mut record = job("first", "transfer-a");
+        assert!(write_record(&db, None, &record).unwrap());
+        record.revision = 2;
+        record.outcome = "claimed".into();
+        record.config.last_run_at = 123;
+        record_execution(&mut record, "transfer-a", 123);
+        let first = record.last_execution.clone().unwrap();
+        assert!(write_record(&db, Some(1), &record).unwrap());
+        finish_admission(&mut record, true).unwrap();
+        assert!(write_record(&db, Some(2), &record).unwrap());
+        record.revision = 4;
+        record.outcome = "claimed".into();
+        record.config.last_run_at = 456;
+        record_execution(&mut record, "transfer-a", 456);
+        let second = record.last_execution.clone().unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(write_record(&db, Some(3), &record).unwrap());
+        finish_admission(&mut record, false).unwrap();
+        assert!(write_record(&db, Some(4), &record).unwrap());
+        assert!(delete_record(&db, "first", 5).unwrap().is_empty());
+        for (receipt, outcome) in [(first, "queued"), (second, "failed")] {
+            let raw = db.scheduler_record(&receipt.key()).unwrap().unwrap();
+            let saved: ExecutionReceipt = serde_json::from_str(&raw).unwrap();
+            assert_eq!(saved.id, receipt.id);
+            assert_eq!(saved.outcome, outcome);
+            assert_eq!(saved.due_at, receipt.due_at);
+        }
+    }
+
+    #[test]
+    fn interrupted_execution_receipt_survives_reopen_without_replay() {
+        let directory =
+            std::env::temp_dir().join(format!("ghostftp-execution-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("ghostftp.db");
+        let receipt = {
+            let db = Db::open(&path).unwrap();
+            let mut record = job("first", "transfer-a");
+            assert!(write_record(&db, None, &record).unwrap());
+            record.revision = 2;
+            record.outcome = "claimed".into();
+            record.config.last_run_at = 123;
+            record_execution(&mut record, "transfer-a", 123);
+            assert!(write_record(&db, Some(1), &record).unwrap());
+            record.last_execution.unwrap()
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            recover_interrupted_claims(&db).unwrap();
+            let (_, rows) = read_records(&db).unwrap();
+            assert!(!rows[0].config.armed);
+            assert_eq!(rows[0].last_execution.as_ref().unwrap().id, receipt.id);
+            let raw = db.scheduler_record(&receipt.key()).unwrap().unwrap();
+            let saved: ExecutionReceipt = serde_json::from_str(&raw).unwrap();
+            assert_eq!(saved.outcome, "interrupted");
+            recover_interrupted_claims(&db).unwrap();
+            assert_eq!(db.scheduler_record(&receipt.key()).unwrap(), Some(raw));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn conflicting_receipt_rolls_back_schedule_claim() {
+        let db = Db::open_in_memory().unwrap();
+        let mut record = job("first", "transfer-a");
+        assert!(write_record(&db, None, &record).unwrap());
+        let before = db.scheduler_record(KEY).unwrap();
+        record.revision = 2;
+        record.outcome = "claimed".into();
+        record.config.last_run_at = 123;
+        record_execution(&mut record, "transfer-a", 123);
+        let key = record.last_execution.as_ref().unwrap().key();
+        db.settings_set(&key, "conflicting receipt").unwrap();
+        assert!(write_record(&db, Some(1), &record).is_err());
+        assert_eq!(db.scheduler_record(KEY).unwrap(), before);
+        assert_eq!(
+            db.scheduler_record(&key).unwrap().as_deref(),
+            Some("conflicting receipt")
+        );
     }
 }

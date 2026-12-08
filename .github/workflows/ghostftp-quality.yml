@@ -465,28 +465,39 @@ jobs:
         run: |
           set -euo pipefail
 
-          apt_retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              echo "APT attempt $attempt/3: $*"
+          packages=(libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dbus gnome-keyring libsecret-tools)
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Dpkg::Use-Pty=0)
+
+          # Bound network operations only. Never kill dpkg during unpack/configure:
+          # a timed-out install leaves the runner's package database interrupted.
+          apt_network_retry() {
+            local limit="$1" attempt
+            shift
+            for attempt in 1 2; do
+              echo "APT network attempt $attempt/2: $*"
               if sudo env DEBIAN_FRONTEND=noninteractive \
-                timeout --signal=TERM --kill-after=30s 8m \
-                apt-get -o Acquire::Retries=3 \
-                  -o Acquire::http::Timeout=30 \
-                  -o Acquire::https::Timeout=30 \
-                  -o Dpkg::Use-Pty=0 "$@"; then
+                timeout --signal=TERM --kill-after=30s "$limit" \
+                apt-get "${apt_options[@]}" "$@"; then
                 return 0
               fi
-              if [ "$attempt" -lt 3 ]; then
+              if [ "$attempt" -lt 2 ]; then
                 sleep $((attempt * 10))
               fi
             done
-            echo "::error::APT prerequisites failed after 3 bounded attempts."
+            echo "::error::APT network prerequisites failed after 2 bounded attempts."
             return 1
           }
 
-          apt_retry update
-          apt_retry install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dbus gnome-keyring libsecret-tools
+          # Repair any pre-existing interrupted configuration before fetching.
+          sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+          apt_network_retry 3m update
+          apt_network_retry 15m install -y --download-only "${packages[@]}"
+          # All archives are local now. The job-level timeout remains the safety
+          # bound; no per-command timeout can interrupt dpkg and poison a retry.
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" \
+            install -y --no-download "${packages[@]}"
+          pkg-config --exists webkit2gtk-4.1 ayatana-appindicator3-0.1 librsvg-2.0
+          command -v patchelf dbus-run-session gnome-keyring-daemon secret-tool >/dev/null
 
       - name: Prepare desktop frontendDist for Rust checks
         shell: bash

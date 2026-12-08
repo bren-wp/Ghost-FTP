@@ -1,10 +1,11 @@
 use crate::remotefs::{FileKind, RemoteFs};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Direction of a one-way sync. Bidirectional is intentionally out of scope —
 /// it needs conflict resolution UI that's a project of its own.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncDirection {
     LocalToRemote,
@@ -14,14 +15,14 @@ pub enum SyncDirection {
 /// How aggressive the sync is. Additive only copies missing/newer files;
 /// Mirror also deletes files on the destination that don't exist on the
 /// source. We default to Additive in the UI since Mirror is destructive.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncStrategy {
     Additive,
     Mirror,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncReason {
     Missing,     // not present on destination
@@ -30,7 +31,7 @@ pub enum SyncReason {
     Edited,      // same size, but the sync_state index says the source changed
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncFile {
     pub relative: String,
@@ -40,16 +41,20 @@ pub struct SyncFile {
     pub reason: SyncReason,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncDelete {
     pub relative: String,
     pub path: String,
     pub kind: FileKind,
     pub size: u64,
+    #[serde(default)]
+    pub modified: i64,
+    #[serde(default)]
+    pub etag: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPlan {
     pub direction: SyncDirection,
@@ -59,6 +64,10 @@ pub struct SyncPlan {
     pub copies: Vec<SyncFile>,
     pub deletes: Vec<SyncDelete>,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub inventory_fingerprint: String,
+    #[serde(default)]
+    pub preview_session_id: Option<String>,
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -131,6 +140,7 @@ pub(crate) async fn plan_indexed(
     // would incorrectly schedule its destination files for deletion.
     let local_tree = crate::scan::walk_tree_strict(local_fs, local_root).await?;
     let remote_tree = crate::scan::walk_tree_strict(remote_fs, remote_root).await?;
+    let inventory_fingerprint = inventory_fingerprint(&local_tree, &remote_tree)?;
 
     // Borrow both trees only for the diff, then move the source tree out to hand
     // back to the caller (moving while `source`/`dest` still borrow would fail).
@@ -177,6 +187,8 @@ pub(crate) async fn plan_indexed(
                         path: d.absolute.clone(),
                         kind: FileKind::File,
                         size: d.size,
+                        modified: d.modified,
+                        etag: d.etag.clone(),
                     });
                 }
             }
@@ -198,9 +210,95 @@ pub(crate) async fn plan_indexed(
             copies,
             deletes,
             total_bytes,
+            inventory_fingerprint,
+            preview_session_id: None,
         },
         source_tree,
     ))
+}
+
+// Bind the reviewed operation list to both observed inventories. This is a
+// freshness signal, not a content hash or an authentication token.
+fn inventory_fingerprint(
+    local: &crate::scan::ScanTree,
+    remote: &crate::scan::ScanTree,
+) -> Result<String> {
+    let mut digest = Sha256::new();
+    for tree in [local, remote] {
+        digest.update((tree.files.len() as u64).to_le_bytes());
+        for (relative, entry) in &tree.files {
+            let encoded = serde_json::to_vec(&(
+                relative,
+                &entry.absolute,
+                entry.size,
+                entry.modified,
+                &entry.etag,
+            ))?;
+            digest.update((encoded.len() as u64).to_le_bytes());
+            digest.update(encoded);
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) async fn validate_manual_preview(
+    local_fs: &dyn RemoteFs,
+    remote_fs: &dyn RemoteFs,
+    session_id: &str,
+    reviewed: &SyncPlan,
+) -> Result<SyncPlan> {
+    anyhow::ensure!(
+        reviewed.preview_session_id.as_deref() == Some(session_id),
+        "The sync connection changed; create a new preview"
+    );
+    let mut current = plan(
+        local_fs,
+        remote_fs,
+        &reviewed.local_root,
+        &reviewed.remote_root,
+        reviewed.direction,
+        reviewed.strategy,
+    )
+    .await?;
+    current.preview_session_id = Some(session_id.into());
+    anyhow::ensure!(
+        &current == reviewed,
+        "The sync inventory or operation list changed; create a new preview"
+    );
+    Ok(current)
+}
+
+// Revalidate all selected deletes after the copies finish. Folder sync may
+// have excluded some candidates; never expand its selected delete set.
+pub(crate) async fn validate_pending_deletes(
+    local_fs: &dyn RemoteFs,
+    remote_fs: &dyn RemoteFs,
+    local_root: &str,
+    remote_root: &str,
+    direction: SyncDirection,
+    deletes: &[SyncDelete],
+) -> Result<()> {
+    let current = plan(
+        local_fs,
+        remote_fs,
+        local_root,
+        remote_root,
+        direction,
+        SyncStrategy::Mirror,
+    )
+    .await?;
+    let by_relative: std::collections::BTreeMap<_, _> = current
+        .deletes
+        .iter()
+        .map(|entry| (&entry.relative, entry))
+        .collect();
+    for entry in deletes {
+        anyhow::ensure!(
+            by_relative.get(&entry.relative) == Some(&entry),
+            "A pending sync deletion changed; review a new plan"
+        );
+    }
+    Ok(())
 }
 
 /// True when the current source entry differs from what the index recorded at
@@ -393,6 +491,65 @@ mod index_tests {
         assert!(plan.copies.iter().any(|file| {
             file.relative == "changed.txt" && matches!(file.reason, SyncReason::Edited)
         }));
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_preview_rejects_changed_inventory_and_modified_operations() {
+        let src = scratch("preview-src");
+        let dst = scratch("preview-dst");
+        let fs = LocalFs;
+        std::fs::write(src.join("source.txt"), "hello").unwrap();
+        std::fs::write(dst.join("old.txt"), "old").unwrap();
+        let mut reviewed = plan(
+            &fs,
+            &fs,
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            SyncDirection::LocalToRemote,
+            SyncStrategy::Mirror,
+        )
+        .await
+        .unwrap();
+        reviewed.preview_session_id = Some("session-a".into());
+        assert!(validate_manual_preview(&fs, &fs, "session-a", &reviewed)
+            .await
+            .is_ok());
+        assert!(validate_manual_preview(&fs, &fs, "session-b", &reviewed)
+            .await
+            .is_err());
+
+        let mut modified = reviewed.clone();
+        modified.deletes[0].path = dst.join("unreviewed.txt").to_string_lossy().into_owned();
+        assert!(validate_manual_preview(&fs, &fs, "session-a", &modified)
+            .await
+            .is_err());
+
+        // The operation list still has the same path and size, but the
+        // destination's observed modification time is different.
+        let prior = std::fs::metadata(dst.join("old.txt")).unwrap();
+        let seconds = prior
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        set_mtime(&dst.join("old.txt"), seconds.saturating_sub(10));
+        assert!(validate_manual_preview(&fs, &fs, "session-a", &reviewed)
+            .await
+            .is_err());
+        assert!(validate_pending_deletes(
+            &fs,
+            &fs,
+            &reviewed.local_root,
+            &reviewed.remote_root,
+            reviewed.direction,
+            &reviewed.deletes,
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read(dst.join("old.txt")).unwrap(), b"old");
         std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&dst).unwrap();
     }

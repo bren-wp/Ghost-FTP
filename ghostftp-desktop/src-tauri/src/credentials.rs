@@ -121,12 +121,23 @@ pub(crate) fn clear_recovery_test_vault() {
 }
 
 #[cfg(test)]
+pub(crate) fn transfer_authorization_test_vault_configured() -> bool {
+    RECOVERY_TEST_VAULT.with(|state| state.borrow().as_ref().is_some_and(|vault| !vault.native))
+}
+
+#[cfg(test)]
 fn test_recovery_path(service: &str, account: &str) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
 
     if !service.starts_with("com.ghostftp.download-recovery")
         && service != "com.ghostftp.update-recovery-head.v1"
         && service != "com.ghostftp.update-recovery-history.v1"
+        && service != "com.ghostftp.transfer-authorization.v1"
+        && service != "com.ghostftp.transfer-admission.v1"
+        && service != "com.ghostftp.transfer-catalog.v1"
+        && service != "com.ghostftp.transfer-catalog.v2"
+        && service != "com.ghostftp.transfer-catalog.v3"
+        && service != "com.ghostftp.transfer-catalog-witness.v1"
     {
         return None;
     }

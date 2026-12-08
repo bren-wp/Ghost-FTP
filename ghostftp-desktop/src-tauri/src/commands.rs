@@ -1082,14 +1082,30 @@ pub async fn read_file_preview(session_id: String, path: String) -> Result<Strin
         return Err("preview is only supported for local files".into());
     }
     let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
         let meta = std::fs::metadata(&path)?;
-        if meta.len() > MAX_PREVIEW_BYTES {
+        if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or oversized preview file",
+            ));
+        }
+        let file = std::fs::File::open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid preview file",
+            ));
+        }
+        let mut data = Vec::new();
+        file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_PREVIEW_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "file too large for preview",
             ));
         }
-        std::fs::read(&path)
+        Ok(data)
     })
     .await
     .map_err(err)?
@@ -1308,6 +1324,11 @@ pub async fn transfer_retry(
                         "Saved profile {profile_id} no longer exists; reconnect the destination manually before retrying this interrupted transfer"
                     )
                 })?;
+            state
+                .transfers
+                .validate_recovery_destination(&transfer_id, &profile)
+                .await
+                .map_err(err)?;
             hydrate_profile_secrets(&mut profile).map_err(err)?;
             let session_id = state
                 .sessions
@@ -2202,7 +2223,7 @@ pub async fn sync_plan(
 ) -> Result<SyncPlan, String> {
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for(&session_id, &state).await?;
-    sync::plan(
+    let mut plan = sync::plan(
         local_fs.as_ref(),
         remote_fs.as_ref(),
         &local_path,
@@ -2211,7 +2232,9 @@ pub async fn sync_plan(
         strategy,
     )
     .await
-    .map_err(err)
+    .map_err(err)?;
+    plan.preview_session_id = Some(session_id);
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -2226,7 +2249,12 @@ pub async fn sync_execute(
         .get(&session_id)
         .await
         .ok_or_else(|| format!("session {session_id} not found"))?;
-    execute_sync_plan(session, plan, &state.transfers, &app)
+    let local_fs = crate::remotefs::local::LocalFs;
+    let remote_fs = fs_for_session(&session);
+    let current = sync::validate_manual_preview(&local_fs, remote_fs.as_ref(), &session_id, &plan)
+        .await
+        .map_err(err)?;
+    execute_sync_plan(session, current, &state.transfers, &app)
         .await
         .map_err(err)
 }
@@ -2287,6 +2315,15 @@ pub(crate) async fn execute_sync_plan(
     // by the background reconciler before advancing its source index.
     if !plan.deletes.is_empty() {
         crate::foldersync::wait_for_transfers(transfers, &ids).await?;
+        sync::validate_pending_deletes(
+            local_fs.as_ref(),
+            remote_fs.as_ref(),
+            &plan.local_root,
+            &plan.remote_root,
+            plan.direction,
+            &plan.deletes,
+        )
+        .await?;
     }
     for d in plan.deletes {
         let fs: &dyn RemoteFs = match plan.direction {
@@ -2657,8 +2694,7 @@ pub async fn settings_get_all(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     let mut settings = state.db.settings_get_all().map_err(err)?;
-    settings.remove(crate::manual_update::UPDATE_ATTEMPT_KEY);
-    settings.remove(crate::transfer_scheduler::KEY);
+    settings.retain(|key, _| crate::manual_update::ensure_public_setting(key).is_ok());
     Ok(settings)
 }
 

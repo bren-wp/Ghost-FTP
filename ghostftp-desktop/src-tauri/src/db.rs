@@ -234,6 +234,19 @@ impl RecoveryPhase {
     }
 }
 
+/// Owns the recovery lock until the entire protected operation finishes.
+/// Explicit unlock also releases a Unix flock when a concurrent fork has
+/// temporarily inherited the open file description before exec.
+pub(crate) struct RecoveryLock(std::fs::File);
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "explicit recovery lock release failed");
+        }
+    }
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
     recovery_root: Option<std::path::PathBuf>,
@@ -463,7 +476,7 @@ impl Db {
 
     /// Keep this file open through the entire promotion, including blocking
     /// workers. Never unlink the lock file on release.
-    pub(crate) fn recovery_lock(&self) -> Result<std::fs::File> {
+    pub(crate) fn recovery_lock(&self) -> Result<RecoveryLock> {
         let root = self
             .recovery_root
             .as_ref()
@@ -505,6 +518,7 @@ impl Db {
         }
         file.try_lock()
             .context("another recovery operation is active")?;
+        let lock = RecoveryLock(file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -517,7 +531,7 @@ impl Db {
                 "recovery lock entry changed"
             );
         }
-        Ok(file)
+        Ok(lock)
     }
 
     /// SQLite is the authoritative persisted configuration for watched
@@ -835,18 +849,49 @@ impl Db {
         expected: Option<&str>,
         next: &str,
     ) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        self.scheduler_compare_and_set_with_receipts(key, expected, next, &[])
+    }
+
+    /// The schedule claim and its independent admission receipt must commit
+    /// together. A failed receipt insert/update rolls back the claim.
+    pub(crate) fn scheduler_compare_and_set_with_receipts(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        next: &str,
+        receipts: &[(String, Option<String>, String)],
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_ms();
         let changed = match expected {
-            Some(previous) => conn.execute(
+            Some(previous) => tx.execute(
                 "UPDATE settings SET value = ?2, updated_ms = ?3 WHERE key = ?1 AND value = ?4",
-                rusqlite::params![key, next, now_ms(), previous],
+                rusqlite::params![key, next, now, previous],
             )?,
-            None => conn.execute(
+            None => tx.execute(
                 "INSERT OR IGNORE INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)",
-                rusqlite::params![key, next, now_ms()],
+                rusqlite::params![key, next, now],
             )?,
         };
-        Ok(changed == 1)
+        if changed != 1 {
+            return Ok(false);
+        }
+        for (receipt_key, previous, payload) in receipts {
+            let changed = match previous {
+                Some(previous) => tx.execute(
+                    "UPDATE settings SET value = ?2, updated_ms = ?3 WHERE key = ?1 AND value = ?4",
+                    rusqlite::params![receipt_key, payload, now, previous],
+                )?,
+                None => tx.execute(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_ms) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![receipt_key, payload, now],
+                )?,
+            };
+            anyhow::ensure!(changed == 1, "Schedule execution receipt conflict");
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Upsert one setting (`value` is a raw JSON string).
@@ -1306,28 +1351,34 @@ impl Db {
         bytes: u64,
         budget_bytes: u64,
     ) -> Result<Vec<String>> {
+        anyhow::ensure!(bytes <= budget_bytes, "thumbnail exceeds cache budget");
+        let bytes = i64::try_from(bytes).context("thumbnail size exceeds SQLite range")?;
         let now = now_ms();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO thumb_cache (key, session_id, bytes, created_ms, used_ms)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(key) DO UPDATE SET bytes = excluded.bytes, used_ms = excluded.used_ms",
-            rusqlite::params![key, session_id, bytes as i64, now],
+            rusqlite::params![key, session_id, bytes, now],
         )?;
 
         let total: i64 =
-            conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM thumb_cache", [], |r| {
+            tx.query_row("SELECT COALESCE(SUM(bytes), 0) FROM thumb_cache", [], |r| {
                 r.get(0)
             })?;
-        if (total as u64) <= budget_bytes {
+        let total = u64::try_from(total).context("negative thumbnail cache total")?;
+        if total <= budget_bytes {
+            tx.commit()?;
             return Ok(Vec::new());
         }
 
         // Evict oldest-used first, but never the row we just wrote.
-        let mut over = total as u64 - budget_bytes;
+        let mut over = total - budget_bytes;
         let mut evicted = Vec::new();
-        let mut stmt = conn
-            .prepare("SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC")?;
+        let mut stmt = tx.prepare(
+            "SELECT key, bytes FROM thumb_cache WHERE key != ?1 ORDER BY used_ms ASC, key ASC",
+        )?;
         let victims: Vec<(String, i64)> = stmt
             .query_map([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1336,11 +1387,44 @@ impl Db {
             if over == 0 {
                 break;
             }
-            conn.execute("DELETE FROM thumb_cache WHERE key = ?1", [&k])?;
-            over = over.saturating_sub(b as u64);
+            tx.execute("DELETE FROM thumb_cache WHERE key = ?1", [&k])?;
+            over = over.saturating_sub(u64::try_from(b).context("negative thumbnail size")?);
             evicted.push(k);
         }
+        anyhow::ensure!(over == 0, "thumbnail cache budget could not be satisfied");
+        tx.commit()?;
         Ok(evicted)
+    }
+
+    /// Bounded snapshot in retention order for startup cache reconciliation.
+    pub(crate) fn thumb_inventory(&self, limit: u32) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key, bytes FROM thumb_cache ORDER BY used_ms DESC, key ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([i64::from(limit) + 1], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            rows.len() <= limit as usize,
+            "thumbnail inventory limit exceeded"
+        );
+        Ok(rows)
+    }
+
+    /// Remove invalid index rows together. The files are disposable cache
+    /// artifacts; only delete them after this transaction commits.
+    pub(crate) fn thumb_remove_keys(&self, keys: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM thumb_cache WHERE key = ?1")?;
+            for key in keys {
+                stmt.execute([key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Drop the index rows for a session's thumbnails, returning their `key`s so
@@ -1877,6 +1961,25 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_eviction_failure_rolls_back_insert_and_preserves_old_rows() {
+        let db = Db::open_in_memory().unwrap();
+        db.thumb_record("old", "session", 60, 100).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_thumb_delete BEFORE DELETE ON thumb_cache
+                 BEGIN SELECT RAISE(ABORT, 'injected eviction failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(db.thumb_record("new", "session", 60, 100).is_err());
+        assert!(db.thumb_touch("old").unwrap());
+        assert!(!db.thumb_touch("new").unwrap());
+        assert!(db.thumb_record("oversize", "session", 101, 100).is_err());
+        assert!(!db.thumb_touch("oversize").unwrap());
+    }
+
+    #[test]
     fn thumb_cache_touch_record_and_lru_evict() {
         // `used_ms` has millisecond resolution; space the ordered operations out
         // so the LRU tiebreak is deterministic (real views are seconds apart).
@@ -1925,6 +2028,31 @@ mod tests {
         assert!(second.recovery_lock().is_ok());
         drop(first);
         drop(second);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_lock_releases_even_with_inherited_file_description() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-recovery-inherited-lock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let lock = db.recovery_lock().unwrap();
+        // A duplicated descriptor shares the open file description, just
+        // like a descriptor temporarily inherited by a fork before exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(db.recovery_lock().is_err());
+        drop(lock);
+        let next = db.recovery_lock().unwrap();
+        assert!(db.recovery_lock().is_err());
+        drop(inherited);
+        assert!(db.recovery_lock().is_err());
+        drop(next);
+        assert!(db.recovery_lock().is_ok());
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 

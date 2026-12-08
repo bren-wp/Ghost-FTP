@@ -1,4 +1,4 @@
-> **Current source: Ghost FTP v0.99.99 Stable candidate; previously published v0.99.98 (3 December 2026). Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Current source: Ghost FTP v1.0.0 Stable candidate; previously published v0.99.99. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP — Project Status & Recommended Next Work
 
@@ -14,7 +14,7 @@ Historical 0.99.4 development notes (following 0.99.3) are retained below for re
 
 Historical 0.93.0 findings remain as context; current development and open Issues are tracked in the **0.95.30** release notes.
 
-Previous canonical release: **0.99.98**. Live publication state is determined from GitHub Releases.
+Previous canonical release: **0.99.99**. Live publication state is determined from GitHub Releases.
 
 ## Cloud capabilities — 0.93.0 candidate
 

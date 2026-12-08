@@ -207,10 +207,26 @@ if (previousPublishedVersion && previousVersion) {
   "docs/audits/PROJECT.md",
   "docs/audits/SECURITY.md",
   "docs/releases/VERSIONING.md",
-  "docs/product/FEATURES.md"
+  "docs/product/FEATURES.md",
+  "docs/product/STATUS_AND_NEXT.md"
 ]) {
     apply(rel, alignOperational(read(rel), version, previousPublishedVersion, previousVersion, config.channel));
   }
+  const rel = "docs/release/PROCESS.md";
+  const label = config.channel === "stable" ? "Stable" : "Preview";
+  let source = replaceRequired(
+    read(rel),
+    /^(\*\*Active source:\*\* )\d+\.\d+\.\d+ (?:Stable|Preview)/m,
+    (_, prefix) => prefix + version + " " + label,
+    rel,
+  );
+  source = replaceRequired(
+    source,
+    /(\*\*Previous canonical public release:\*\* v)(\d+\.\d+\.\d+)( \([^\r\n)]*\))?/,
+    (_, prefix, old, date = "") => prefix + previousPublishedVersion + (old === previousPublishedVersion ? date : ""),
+    rel,
+  );
+  apply(rel, source);
 }
 
 // Documentation screenshots intentionally stay pinned to the newest published
