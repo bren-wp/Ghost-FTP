@@ -164,7 +164,9 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
                         );
                         strict_path_bytes = strict_path_bytes
                             .checked_add(relative.len() + entry.path.len())
-                            .ok_or_else(|| anyhow::anyhow!("sync inventory path budget overflow"))?;
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("sync inventory path budget overflow")
+                            })?;
                         anyhow::ensure!(
                             strict_path_bytes <= MAX_STRICT_PATH_BYTES,
                             "sync inventory exceeds the path budget"
@@ -294,12 +296,8 @@ mod strict_sync_scan_tests {
             "x"
         );
         assert_eq!(
-            strict_relative_child(
-                "C:\\data",
-                "C:\\data\\sub",
-                &file("x", "C:\\data\\sub\\x"),
-            )
-            .unwrap(),
+            strict_relative_child("C:\\data", "C:\\data\\sub", &file("x", "C:\\data\\sub\\x"),)
+                .unwrap(),
             "sub/x"
         );
     }
@@ -344,7 +342,8 @@ mod strict_sync_scan_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn strict_scan_refuses_links_instead_of_treating_them_as_missing_files() {
-        let root = std::env::temp_dir().join(format!("ghostftp-link-scan-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-link-scan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("target"), b"keep").unwrap();
         std::os::unix::fs::symlink("target", root.join("link")).unwrap();
