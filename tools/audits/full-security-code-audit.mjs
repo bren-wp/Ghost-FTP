@@ -135,14 +135,14 @@ const REQUIRED = [
     "UploadPromotionUnconfirmed",
     "fn is_terminal_transfer_status(",
     "ledger_serial: Mutex<()>",
-    "retry_serial: Mutex<()>",
+    "retry_serial: RetryGates",
     "async fn mark_canceled(",
     "self.mark_canceled(id).await",
     "flag.store(true, Ordering::Release);",
     "async fn finish_transfer(",
     "async fn reset_for_retry(",
     "let _ledger = self.ledger_serial.lock().await;",
-    "let _retry = self.retry_serial.lock().await;",
+    "let _retry = self.retry_serial.lock(id).await;",
     "if is_terminal_transfer_status(transfer.status)",
     "mgr.finish_transfer(id, result).await",
     
@@ -152,6 +152,20 @@ const REQUIRED = [
   
   // Guards and their regression cases remain mandatory after the transfer.rs
   // split. Check each *real* destination file, never a consolidated text blob.
+  ["ghostftp-desktop/src-tauri/src/transfer/retry_gate.rs", [
+    "entries: Mutex<HashMap<String, Weak<Mutex<()>>>>",
+    "entries.get(id).and_then(Weak::upgrade)",
+    "self.gate(id).await.lock_owned().await",
+    "retry_and_cancel_gate_serializes_same_id_not_unrelated_ids()",
+    "retired_transfer_gates_are_collected_without_replacing_live_gates()",
+  ]],
+  ["ghostftp-desktop/src-tauri/src/transfer_scheduler.rs", [
+    "MAX_IN_FLIGHT_ADMISSIONS.saturating_sub(in_flight.len())",
+    "!in_flight.contains(&record.id)",
+    'record.outcome != "claimed"',
+    "write_record(&state.db, Some(previous_revision), &record)",
+    "due_batch_excludes_in_flight_claimed_and_future_jobs()",
+  ]],
   ["ghostftp-desktop/src-tauri/src/transfer/integrity.rs", [
     "fn completed_transfer_size(",
     "fn checked_object_download_progress(",

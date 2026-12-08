@@ -964,9 +964,9 @@ pub struct TransferManager {
     /// this gate an older progress snapshot can be persisted after a terminal
     /// Done/Canceled record, making crash recovery falsely show active work.
     ledger_serial: Mutex<()>,
-    /// Prevent simultaneous Retry actions from aborting each other's workers
-    /// or enqueueing the same transfer twice.
-    retry_serial: Mutex<()>,
+    /// Serialize Retry and Cancel for the same transfer without blocking
+    /// unrelated transfers on slow network preparation or vault I/O.
+    retry_serial: RetryGates,
     /// Throttle progress persistence to avoid turning a fast transfer into a
     /// high-frequency SQLite writer. State transitions still flush immediately.
     persisted_at: Mutex<HashMap<String, Instant>>,
@@ -1072,6 +1072,8 @@ use self::integrity::{
 mod download_staging;
 mod recovery_authorization;
 mod remote_upload_staging;
+mod retry_gate;
+use retry_gate::RetryGates;
 use download_staging::{
     cleanup_failed_download_staging, cleanup_owned_regular_staging_file,
     create_new_delta_upload_patch, create_new_download_staging, download_staging_path,
@@ -1348,7 +1350,7 @@ impl TransferManager {
             recovered_retry: Mutex::new(recovered_retry),
             db,
             ledger_serial: Mutex::new(()),
-            retry_serial: Mutex::new(()),
+            retry_serial: RetryGates::default(),
             persisted_at: Mutex::new(HashMap::new()),
             queue_gen: watch::channel(0).0,
             bucket: Arc::new(TokenBucket::new()),
@@ -2224,7 +2226,7 @@ impl TransferManager {
         scheduled_retry: Option<(&crate::session::SessionManager, &str)>,
     ) -> Result<()> {
         let _admission = self.transfer_admission()?;
-        let _retry = self.retry_serial.lock().await;
+        let _retry = self.retry_serial.lock(id).await;
         match self.get(id).await.map(|t| t.status) {
             Some(TransferStatus::Error) | Some(TransferStatus::Canceled) => {}
             Some(TransferStatus::Done) if repeat.is_some() => {}
@@ -2516,7 +2518,7 @@ impl TransferManager {
         // Cancel and manual Retry must not race to abort/re-register the same
         // worker. finish_transfer uses the ledger lock to resolve Cancel vs
         // Done deterministically before either becomes terminal.
-        let _retry = self.retry_serial.lock().await;
+        let _retry = self.retry_serial.lock(id).await;
         let Some(canceled) = self.mark_canceled(id).await else {
             // An already-completed transfer cannot retroactively be canceled.
             return Ok(());
