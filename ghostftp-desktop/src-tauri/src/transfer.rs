@@ -1676,6 +1676,9 @@ impl TransferManager {
                 let Ok(_admission) = self.background_admission() else {
                     break;
                 };
+                // Order the repaired event after any original terminal
+                // event and before a subsequent retry or cancellation.
+                let _retry = self.retry_serial.lock(&id).await;
                 self.reconcile_terminal(&id, Some(&app)).await;
             }
         }
@@ -1755,19 +1758,13 @@ impl TransferManager {
 
         if !force {
             let now = Instant::now();
-            let mut persisted_at = self.persisted_at.lock().await;
+            let persisted_at = self.persisted_at.lock().await;
             if persisted_at
                 .get(&transfer.id)
                 .is_some_and(|last| now.duration_since(*last) < TRANSFER_LEDGER_PROGRESS_INTERVAL)
             {
                 return;
             }
-            persisted_at.insert(transfer.id.clone(), now);
-        } else {
-            self.persisted_at
-                .lock()
-                .await
-                .insert(transfer.id.clone(), Instant::now());
         }
 
         let priority = self
@@ -1798,15 +1795,16 @@ impl TransferManager {
             if db
                 .transfer_ledger_upsert(&envelope.transfer.id, &payload)
                 .is_ok()
-                && matches!(
-                    envelope.transfer.status,
-                    TransferStatus::Done
-                        | TransferStatus::Skipped
-                        | TransferStatus::Error
-                        | TransferStatus::Canceled
-                )
             {
-                self.prune_terminal_history().await;
+                // A failed write must never advance the successful-write
+                // throttle marker and suppress the next progress checkpoint.
+                self.persisted_at
+                    .lock()
+                    .await
+                    .insert(envelope.transfer.id.clone(), Instant::now());
+                if is_terminal_transfer_status(envelope.transfer.status) {
+                    self.prune_terminal_history().await;
+                }
             }
         }
     }
@@ -6663,6 +6661,9 @@ async fn dispatch_upload(
 /// Terminal transition, persistence and emitted event agree even when Cancel
 /// arrives between the network acknowledgment and finalization.
 async fn finalize(mgr: &Arc<TransferManager>, id: &str, app: &AppHandle, result: Result<()>) {
+    // Keep terminal publication, its event and the old worker's removal
+    // together relative to Retry, Cancel and terminal reconciliation.
+    let _retry = mgr.retry_serial.lock(id).await;
     if let Some(transfer) = mgr.finish_transfer(id, result).await {
         match transfer.status {
             TransferStatus::Done => {
