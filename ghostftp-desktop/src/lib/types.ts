@@ -343,6 +343,8 @@ export interface SyncDelete {
   path: string;
   kind: FileKind;
   size: number;
+  modified: number;
+  etag: string | null;
 }
 
 export interface SyncPlan {
@@ -353,6 +355,8 @@ export interface SyncPlan {
   copies: SyncFile[];
   deletes: SyncDelete[];
   totalBytes: number;
+  inventoryFingerprint: string;
+  previewSessionId: string | null;
 }
 
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----

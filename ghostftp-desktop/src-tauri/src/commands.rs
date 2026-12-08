@@ -2207,7 +2207,7 @@ pub async fn sync_plan(
 ) -> Result<SyncPlan, String> {
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for(&session_id, &state).await?;
-    sync::plan(
+    let mut plan = sync::plan(
         local_fs.as_ref(),
         remote_fs.as_ref(),
         &local_path,
@@ -2216,7 +2216,9 @@ pub async fn sync_plan(
         strategy,
     )
     .await
-    .map_err(err)
+    .map_err(err)?;
+    plan.preview_session_id = Some(session_id);
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -2231,7 +2233,12 @@ pub async fn sync_execute(
         .get(&session_id)
         .await
         .ok_or_else(|| format!("session {session_id} not found"))?;
-    execute_sync_plan(session, plan, &state.transfers, &app)
+    let local_fs = crate::remotefs::local::LocalFs;
+    let remote_fs = fs_for_session(&session);
+    let current = sync::validate_manual_preview(&local_fs, remote_fs.as_ref(), &session_id, &plan)
+        .await
+        .map_err(err)?;
+    execute_sync_plan(session, current, &state.transfers, &app)
         .await
         .map_err(err)
 }
@@ -2292,6 +2299,15 @@ pub(crate) async fn execute_sync_plan(
     // by the background reconciler before advancing its source index.
     if !plan.deletes.is_empty() {
         crate::foldersync::wait_for_transfers(transfers, &ids).await?;
+        sync::validate_pending_deletes(
+            local_fs.as_ref(),
+            remote_fs.as_ref(),
+            &plan.local_root,
+            &plan.remote_root,
+            plan.direction,
+            &plan.deletes,
+        )
+        .await?;
     }
     for d in plan.deletes {
         let fs: &dyn RemoteFs = match plan.direction {

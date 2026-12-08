@@ -45,6 +45,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const [strategy, setStrategy] = useState<SyncStrategy>("additive");
   const [plan, setPlan] = useState<SyncPlan | null>(null);
   const [planning, setPlanning] = useState(false);
+  const requestInFlight = useRef(false);
   const [executing, setExecuting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -55,8 +56,13 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   // a sync root (e.g. an object-store flat prefix). We don't gate on that
   // here — the planner returns an empty list and the user sees the result.
 
+  const currentPlan = plan && plan.previewSessionId === sessionId &&
+    plan.localRoot === localPath && plan.remoteRoot === remotePath &&
+    plan.direction === direction && plan.strategy === strategy ? plan : null;
+
   const computePlan = async () => {
-    if (!sessionId) return;
+    if (!sessionId || requestInFlight.current) return;
+    requestInFlight.current = true;
     setPlanning(true);
     setError(null);
     setPlan(null);
@@ -72,26 +78,31 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     } catch (e) {
       setError(messageOf(e));
     } finally {
+      requestInFlight.current = false;
       setPlanning(false);
     }
   };
 
   const execute = async () => {
-    if (!sessionId || !plan) return;
+    if (!sessionId || !currentPlan || requestInFlight.current) return;
+    requestInFlight.current = true;
     setExecuting(true);
     setError(null);
     try {
-      await ipc.syncExecute(sessionId, plan);
+      await ipc.syncExecute(sessionId, currentPlan);
       onClose();
       openDialog("transferCenter");
     } catch (e) {
       setError(messageOf(e));
+      setPlan(null);
       setExecuting(false);
+    } finally {
+      requestInFlight.current = false;
     }
   };
 
   const totalOps =
-    (plan?.copies.length ?? 0) + (plan?.deletes.length ?? 0);
+    (currentPlan?.copies.length ?? 0) + (currentPlan?.deletes.length ?? 0);
 
   return (
     <div className="fixed inset-0 z-modal flex items-center justify-center bg-black/60 backdrop-blur-sm">
@@ -177,7 +188,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           <div className="flex justify-end">
             <button
               onClick={computePlan}
-              disabled={!sessionId || planning}
+              disabled={!sessionId || planning || executing}
               className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
             >
               {planning ? (
@@ -185,7 +196,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               ) : (
                 <RefreshCw size={12} />
               )}
-              {plan ? "Re-plan" : "Plan"}
+              {currentPlan ? "Re-plan" : "Plan"}
             </button>
           </div>
         </div>
@@ -197,14 +208,14 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           </div>
         )}
 
-        {plan && (
-          <PlanSummary plan={plan} />
+        {currentPlan && (
+          <PlanSummary plan={currentPlan} />
         )}
 
         <div className="mt-auto flex items-center justify-between gap-2 border-t border-border bg-bg-subtle px-4 py-3 text-[11px] text-text-dim">
           <span>
-            {plan
-              ? `${plan.copies.length} copies · ${plan.deletes.length} deletes · ${fmtBytes(plan.totalBytes)}`
+            {currentPlan
+              ? `${currentPlan.copies.length} copies · ${currentPlan.deletes.length} deletes · ${fmtBytes(currentPlan.totalBytes)}`
               : "Nothing planned yet."}
           </span>
           <div className="flex items-center gap-2">
@@ -216,7 +227,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
             </button>
             <button
               onClick={execute}
-              disabled={!plan || totalOps === 0 || executing}
+              disabled={!currentPlan || totalOps === 0 || planning || executing}
               className="btn-accent flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             >
               {executing ? (
