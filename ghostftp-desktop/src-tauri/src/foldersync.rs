@@ -44,9 +44,6 @@ const DEBOUNCE: Duration = Duration::from_millis(700);
 /// running in the TransferManager; we just stop blocking the pair's status on
 /// them so the next tick can proceed).
 const TRANSFER_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
-/// Delta-sync temp files older than this are crash litter (Plan 23 Phase 3) —
-/// a live transfer's temps are minutes old at most.
-const DELTA_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -730,14 +727,10 @@ async fn reconcile_inner(
         FolderSync::validate_pair(pair)?;
         FolderSync::validate_mirror_local_root(Path::new(&pair.local_root), true)?;
     }
-    // Delta-sync temp hygiene (Plan 23 Phase 3): a crash mid-delta can strand
-    // `.ghostftp-patch-*` / `.ghostftp-new-*` / `.ghostftp-delta-*.tmp` files next to the
-    // synced files. Best-effort sweep of day-old ones, once per reconcile,
-    // LOCAL root only — remote-side temps are the daemon's own concern.
-    {
-        let root = pair.local_root.clone();
-        let _ = tokio::task::spawn_blocking(move || sweep_delta_temps(Path::new(&root))).await;
-    }
+    // Never sweep local files based on their names or age. A name is not
+    // ownership evidence, and a paused transfer may outlive any time limit.
+    // Transfers clean their own exclusively created staging files; ambiguous
+    // crash leftovers must be retained until journal-backed recovery exists.
 
     // Ensure a live session for this pair's connection.
     let session = ensure_session(app, state, pair, session_id).await?;
@@ -824,72 +817,6 @@ fn snapshot_index(
 ) -> Result<()> {
     db.replace_sync_state_snapshot(pair_id, &source_tree.files, now_ms())
         .context("commit atomic sync history")
-}
-
-// Bound temporary-file cleanup work after crashes and watcher storms.
-const DELTA_SWEEP_MAX_ENTRIES: usize = 100_000;
-const DELTA_SWEEP_MAX_DEPTH: usize = 64;
-
-/// Remove stale delta transfer temps inside a selected local sync tree.
-/// Do not traverse symlinked directories or remove symlinked files. This
-/// preflight is not descriptor-relative and does not close every TOCTOU race.
-fn sweep_delta_temps(root: &Path) {
-    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
-        return;
-    };
-    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
-        return;
-    }
-    let mut directories = vec![(root.to_path_buf(), 0usize)];
-    let mut visited = 0usize;
-    while let Some((directory, depth)) = directories.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries {
-            if visited >= DELTA_SWEEP_MAX_ENTRIES {
-                tracing::warn!("folder sync: delta temp sweep entry limit reached");
-                return;
-            }
-            visited += 1;
-            let Ok(entry) = entry else { continue };
-            let path = entry.path();
-            // DirEntry::metadata follows symlinks; symlink_metadata does not.
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if depth < DELTA_SWEEP_MAX_DEPTH {
-                    directories.push((path, depth + 1));
-                }
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_delta_temp = name.contains(".ghostftp-patch-")
-                || name.contains(".ghostftp-new-")
-                || name.contains(".ghostftp-delta-");
-            if !is_delta_temp {
-                continue;
-            }
-            let stale = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .map(|age| age > DELTA_TEMP_MAX_AGE)
-                .unwrap_or(false);
-            if stale {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    tracing::debug!("folder sync: delta temp sweep {}: {e:#}", path.display());
-                }
-            }
-        }
-    }
 }
 
 /// Return a live `Arc<Session>` for the pair, reusing the cached session id when
@@ -1169,7 +1096,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::{
         apply_safety, glob_match, is_excluded, is_internal_transfer_temp, load_settings,
-        sweep_delta_temps, transfer_batch_complete, SyncMode, SyncPair,
+        transfer_batch_complete, SyncMode, SyncPair,
     };
     use crate::sync::{self, SyncDirection, SyncStrategy};
     use crate::transfer::TransferStatus;
@@ -1432,101 +1359,35 @@ mod tests {
         std::fs::write(p, body).unwrap();
     }
 
-    /// Delta-temp sweep (Plan 23 Phase 3): stale `*.ghostftp-patch-*` /
-    /// `*.ghostftp-new-*` / `*.ghostftp-delta-*.tmp` files are removed (even nested);
-    /// fresh temps and normal files are untouched.
-    #[test]
-    fn delta_temp_sweep_removes_only_stale_temps() {
-        use std::time::{Duration, SystemTime};
-
-        let root = scratch("sweep");
-        write(&root, "sub/.ghostftp-patch-abc", "x");
-        write(&root, "file.bin.ghostftp-new-123-4", "x");
-        write(&root, ".ghostftp-delta-xyz.tmp", "x");
-        write(&root, "fresh.ghostftp-patch-def", "x");
-        write(&root, "normal.txt", "x");
-
-        // Age the three stale temps past the 24 h cutoff.
-        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
-        for rel in [
-            "sub/.ghostftp-patch-abc",
+    #[tokio::test]
+    async fn stale_user_files_with_delta_like_names_are_not_internal_temps() {
+        let local = scratch("user-delta-like-local");
+        let remote = scratch("user-delta-like-remote");
+        let names = [
+            "sub/report.ghostftp-patch-notes",
             "file.bin.ghostftp-new-123-4",
-            ".ghostftp-delta-xyz.tmp",
-        ] {
+            "archive.ghostftp-delta-2025.tmp",
+        ];
+        for name in names {
+            write(&local, name, "user data");
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
             std::fs::File::options()
                 .write(true)
-                .open(root.join(rel))
+                .open(local.join(name))
                 .unwrap()
                 .set_modified(old)
                 .unwrap();
         }
 
-        sweep_delta_temps(&root);
-
-        assert!(
-            !root.join("sub/.ghostftp-patch-abc").exists(),
-            "stale nested patch swept"
-        );
-        assert!(
-            !root.join("file.bin.ghostftp-new-123-4").exists(),
-            "stale assemble temp swept"
-        );
-        assert!(
-            !root.join(".ghostftp-delta-xyz.tmp").exists(),
-            "stale download temp swept"
-        );
-        assert!(
-            root.join("fresh.ghostftp-patch-def").exists(),
-            "fresh temp survives"
-        );
-        assert!(root.join("normal.txt").exists(), "normal file survives");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn delta_sweep_does_not_follow_symlinks_outside_sync_root() {
-        use std::os::unix::fs::symlink;
-        use std::time::{Duration, SystemTime};
-
-        let root = scratch("sweep_symlink_root");
-        let outside = scratch("sweep_symlink_outside");
-        write(&outside, ".ghostftp-patch-secret", "keep");
-        write(&outside, "nested/.ghostftp-delta-secret.tmp", "keep too");
-        write(&root, ".ghostftp-patch-stale", "remove");
-        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
-        for path in [
-            root.join(".ghostftp-patch-stale"),
-            outside.join(".ghostftp-patch-secret"),
-            outside.join("nested/.ghostftp-delta-secret.tmp"),
-        ] {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
+        let mut plan = plan_dirs(&local, &remote).await;
+        assert!(apply_safety(&mut plan, &pair(&[], 100), true).is_none());
+        assert_eq!(plan.copies.len(), names.len());
+        assert!(plan.deletes.is_empty());
+        for name in names {
+            assert_eq!(std::fs::read(local.join(name)).unwrap(), b"user data");
         }
-        symlink(&outside, root.join("linked_folder")).unwrap();
-        symlink(
-            outside.join(".ghostftp-patch-secret"),
-            root.join(".ghostftp-patch-linked"),
-        )
-        .unwrap();
-        sweep_delta_temps(&root);
-        assert!(!root.join(".ghostftp-patch-stale").exists());
-        assert!(root.join("linked_folder").is_symlink());
-        assert!(root.join(".ghostftp-patch-linked").is_symlink());
-        assert_eq!(
-            std::fs::read(outside.join(".ghostftp-patch-secret")).unwrap(),
-            b"keep"
-        );
-        assert!(outside.join("nested/.ghostftp-delta-secret.tmp").exists());
-        sweep_delta_temps(&root.join("linked_folder"));
-        assert!(outside.join(".ghostftp-patch-secret").exists());
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::remove_dir_all(local).unwrap();
+        std::fs::remove_dir_all(remote).unwrap();
     }
 
     fn pair(exclude: &[&str], cap: u32) -> SyncPair {
