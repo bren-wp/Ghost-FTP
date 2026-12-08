@@ -1559,27 +1559,27 @@ impl TransferManager {
     /// so a concurrent Cancel cannot be overwritten by a late completion.
     async fn finish_transfer(&self, id: &str, result: Result<()>) -> Option<Transfer> {
         let _ledger = self.ledger_serial.lock().await;
-        let mut snapshot = self.get(id).await?;
-        if is_terminal_transfer_status(snapshot.status) {
+        let mut transfer = self.get(id).await?;
+        if is_terminal_transfer_status(transfer.status) {
             return None;
         }
         let completion = match result {
-            Ok(()) => completed_transfer_size(snapshot.size, snapshot.transferred).map(|_| ()),
+            Ok(()) => completed_transfer_size(transfer.size, transfer.transferred).map(|_| ()),
             Err(error) => Err(error),
         };
         match completion {
             Ok(()) => {
-                snapshot.status = TransferStatus::Done;
-                if snapshot.size == 0 {
-                    snapshot.size = snapshot.transferred;
+                transfer.status = TransferStatus::Done;
+                if transfer.size == 0 {
+                    transfer.size = transfer.transferred;
                 }
             }
             Err(error) => {
-                snapshot.status = TransferStatus::Error;
-                snapshot.error = Some(safe_transfer_failure(&error).to_string());
+                transfer.status = TransferStatus::Error;
+                transfer.error = Some(safe_transfer_failure(&error).to_string());
             }
         }
-        Some(self.publish_terminal_or_defer(snapshot).await)
+        Some(self.publish_terminal_or_defer(transfer).await)
     }
 
     async fn ensure_terminal_saved(&self, id: &str) -> Result<()> {
