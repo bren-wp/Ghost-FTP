@@ -52,3 +52,11 @@ The frontend previously imported v2 (or v1 if v2 was absent) and removed both lo
 Candidate tests in `ghostftp-desktop/scripts/check-transfer-schedule.mjs`: distinct keys; changed source during save; empty malformed snapshot; existing migration, retry and deletion regressions. Execution pending.
 
 All 24 development phases, 18 production criteria, 24 languages, 59 references and 19 assets remain required. Do not merge or publish until mandatory verification is complete. Historical visual evidence and published v1.0.0 remain unchanged.
+
+## Scheduler native arming and lossless legacy validation
+
+Baseline `c92a968812718a6ddbd2e2798e25586ffc306bdd`: Quality #5143 (48144272014), Protocol E2E #4989 (48144272001), Windows hardening #4174 (48144272320), native vault integration #155 (48144272008) and failure injection #154 (48144271870) succeeded. Quality #5142 had failed the screenshot provenance check; the intervening pinned-provenance correction resolved it. These are historical exact-head CI results, not evidence for the next candidate.
+
+- FAIL (static reproduction): IPC accepted caller-controlled lastRunAt on arming, allowing stale or artificially future occurrence markers. Native arming now sets its own clock marker after asynchronous connection validation; elapsed or nonexistent one-shot times are rejected. Disarmed migration retains the historical marker. Regression tests exercise low/high markers, a future/elapsed one-shot and disarmed history.
+- FAIL (static reproduction): migration silently normalized malformed object fields and removed the original. Validate the known legacy schema before import, reject unknown fields and preserve the original bytes on invalid data; retain a valid repeatCompleted preference while migrating disarmed. Regression coverage extended.
+- Remaining: per-job scheduling is still serial and retry admission uses a shared retry mutex. No OS service, timezone persistence, authenticated ledger completion, or native UI end-to-end pass is claimed. New tests require candidate CI; real-device power-loss and authorized cloud acceptance remain pending.

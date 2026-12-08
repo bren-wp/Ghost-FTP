@@ -307,7 +307,12 @@ test("unresolved admission cannot be modified or removed by frontend actions", a
 
 
 test("invalid legacy records preserve original data without blocking manual scheduling", async () => {
-  for (const raw of ["", "{broken", "null", "[]", "42", '"invalid"']) {
+  for (const raw of ["", "{broken", "null", "[]", "42", '"invalid"', "{}",
+    '{"mode":"daily","date":"2026-02-30","time":"13:00","transferId":"old","armed":true,"lastRunAt":123}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":123,"extra":"preserve me"}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":"false","lastRunAt":123}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":-1}',
+    '{"mode":"daily","date":"2026-01-01","time":"13:00","transferId":"old","armed":true,"lastRunAt":123,"repeatCompleted":"yes"}']) {
     const { persisted, getNative, getJobs } = seedMigration();
     const previous = persisted.get("ghostftp.transferSchedule.v1");
     persisted.set("ghostftp.transferSchedule.v2", raw);
@@ -354,4 +359,15 @@ test("migration preserves a source snapshot changed during the native save", asy
   assert.equal(getNative().config.transferId, "old");
   assert.equal(getNative().config.armed, false);
   assert.equal(persisted.get("ghostftp.transferSchedule.v1"), changed);
+});
+
+test("migration preserves the saved repeat preference without arming execution", async () => {
+  const { persisted, getNative } = seedMigration();
+  const original = JSON.parse(persisted.get("ghostftp.transferSchedule.v1"));
+  persisted.set("ghostftp.transferSchedule.v2", JSON.stringify({ ...original, repeatCompleted: true }));
+  await initializeNativeSchedule();
+  assert.equal(getNative().config.repeatCompleted, true);
+  assert.equal(getNative().config.armed, false);
+  assert.equal(getNative().config.lastRunAt, original.lastRunAt);
+  assert.equal(persisted.has("ghostftp.transferSchedule.v2"), false);
 });

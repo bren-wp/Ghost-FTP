@@ -109,6 +109,30 @@ impl Schedule {
         Ok((date, time))
     }
 
+    // IPC callers supply a calendar choice, not authorization to replay a
+    // consumed occurrence. Use the native clock at the point of arming.
+    fn prepare_save<T: TimeZone>(&mut self, now: DateTime<T>) -> Result<()> {
+        let (date, time) = self.calendar()?;
+        if !self.armed {
+            return Ok(());
+        }
+        let marker = now.timestamp_millis();
+        anyhow::ensure!(marker >= 0, "Invalid system clock");
+        if self.mode == "once" {
+            let due = now
+                .timezone()
+                .from_local_datetime(&date.and_time(time))
+                .earliest()
+                .context("Choose a valid future date and time")?;
+            anyhow::ensure!(
+                due.timestamp_millis() > marker,
+                "Choose a valid future date and time"
+            );
+        }
+        self.last_run_at = marker;
+        Ok(())
+    }
+
     fn due<T: TimeZone>(&self, now: DateTime<T>) -> Result<Option<i64>> {
         let (start, time) = self.calendar()?;
         if !self.armed || self.mode == "off" {
@@ -336,7 +360,7 @@ pub async fn transfer_schedule_delete(
 
 #[tauri::command]
 pub async fn transfer_schedule_save(
-    config: Schedule,
+    mut config: Schedule,
     expected_revision: Option<u64>,
     job_id: Option<String>,
     state: State<'_, AppState>,
@@ -387,6 +411,11 @@ pub async fn transfer_schedule_save(
             );
         }
     }
+    // Recheck after asynchronous session validation: a one-shot occurrence
+    // may have elapsed while waiting for the original connection.
+    config
+        .prepare_save(Local::now())
+        .map_err(|error| error.to_string())?;
     let record = Record {
         id: job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         config,
@@ -553,6 +582,49 @@ mod tests {
                     .unwrap()
                     .timestamp_millis()
             )
+        );
+    }
+
+    #[test]
+    fn native_arming_ignores_client_occurrence_marker() {
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+        for marker in [0, i64::MAX] {
+            let mut daily = schedule("daily");
+            daily.last_run_at = marker;
+            daily.prepare_save(now).unwrap();
+            assert_eq!(daily.last_run_at, now.timestamp_millis());
+            assert_eq!(daily.due(now).unwrap(), None);
+            let tomorrow = zone.with_ymd_and_hms(2026, 12, 4, 13, 0, 0).unwrap();
+            assert_eq!(
+                daily.due(tomorrow).unwrap(),
+                Some(tomorrow.timestamp_millis())
+            );
+        }
+    }
+
+    #[test]
+    fn native_arming_rejects_elapsed_one_shot_but_retains_disarmed_history() {
+        let zone = FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 1, 13, 0, 0).unwrap();
+        let mut once = schedule("once");
+        once.last_run_at = 123;
+        assert!(once.prepare_save(now).is_err());
+        assert_eq!(once.last_run_at, 123);
+
+        once.armed = false;
+        once.prepare_save(now).unwrap();
+        assert_eq!(once.last_run_at, 123);
+
+        once.armed = true;
+        once.date = "2026-12-02".into();
+        once.prepare_save(now).unwrap();
+        assert_eq!(once.last_run_at, now.timestamp_millis());
+        assert_eq!(once.due(now).unwrap(), None);
+        let tomorrow = zone.with_ymd_and_hms(2026, 12, 2, 13, 0, 0).unwrap();
+        assert_eq!(
+            once.due(tomorrow).unwrap(),
+            Some(tomorrow.timestamp_millis())
         );
     }
 
