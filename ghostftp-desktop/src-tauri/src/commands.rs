@@ -2662,8 +2662,7 @@ pub async fn settings_get_all(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     let mut settings = state.db.settings_get_all().map_err(err)?;
-    settings.remove(crate::manual_update::UPDATE_ATTEMPT_KEY);
-    settings.remove(crate::transfer_scheduler::KEY);
+    settings.retain(|key, _| crate::manual_update::ensure_public_setting(key).is_ok());
     Ok(settings)
 }
 

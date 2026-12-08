@@ -88,7 +88,9 @@ pub async fn check_manual_update() -> Result<Option<String>, String> {
 pub(crate) const UPDATE_ATTEMPT_KEY: &str = "nativeUpdateAttemptV1";
 
 pub(crate) fn ensure_public_setting(key: &str) -> Result<(), String> {
-    if key == crate::transfer_scheduler::KEY {
+    if key == crate::transfer_scheduler::KEY
+        || key.starts_with(crate::transfer_scheduler::EXECUTION_KEY_PREFIX)
+    {
         return Err("Reserved native transfer schedule state".into());
     }
     if key == UPDATE_ATTEMPT_KEY {
@@ -205,6 +207,10 @@ mod tests {
     #[test]
     fn native_update_record_is_not_a_public_setting() {
         assert!(ensure_public_setting(UPDATE_ATTEMPT_KEY).is_err());
+        assert!(ensure_public_setting(crate::transfer_scheduler::KEY).is_err());
+        let prefix = crate::transfer_scheduler::EXECUTION_KEY_PREFIX;
+        assert!(ensure_public_setting(prefix).is_err());
+        assert!(ensure_public_setting(&format!("{prefix}arbitrary-id")).is_err());
         assert!(ensure_public_setting("appTheme").is_ok());
     }
 

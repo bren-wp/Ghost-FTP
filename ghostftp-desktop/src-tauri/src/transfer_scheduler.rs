@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) const KEY: &str = "nativeTransferScheduleV1";
+pub(crate) const EXECUTION_KEY_PREFIX: &str = "nativeTransferExecutionV1:";
 const MAX_JOBS: usize = 128;
 
 fn legacy_job_id() -> String {
@@ -53,7 +54,7 @@ struct ExecutionReceipt {
 
 impl ExecutionReceipt {
     fn key(&self) -> String {
-        format!("nativeTransferExecutionV1:{}", self.id)
+        format!("{EXECUTION_KEY_PREFIX}{}", self.id)
     }
 
     fn change(&self, prior: Option<&Self>) -> Result<(String, Option<String>, String)> {
@@ -155,7 +156,7 @@ impl Schedule {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredSchedules {
-    Single(Record),
+    Single(Box<Record>),
     Multiple(Vec<Record>),
 }
 
@@ -163,7 +164,7 @@ fn read_records(db: &Db) -> Result<(Option<String>, Vec<Record>)> {
     let raw = db.scheduler_record(KEY)?;
     let records = match raw.as_deref() {
         Some(value) => match serde_json::from_str::<StoredSchedules>(value)? {
-            StoredSchedules::Single(record) => vec![record],
+            StoredSchedules::Single(record) => vec![*record],
             StoredSchedules::Multiple(records) => records,
         },
         None => Vec::new(),
