@@ -2274,11 +2274,7 @@ async fn three_way_capture(
     local_path: &str,
     remote_path: &str,
     state: &AppState,
-) -> anyhow::Result<(
-    String,
-    sync::three_way::Snapshot,
-    sync::three_way::Snapshot,
-)> {
+) -> anyhow::Result<(String, sync::three_way::Snapshot, sync::three_way::Snapshot)> {
     let session = state
         .sessions
         .get(session_id)
@@ -2351,10 +2347,9 @@ pub async fn sync_three_way_preview(
     remote_path: String,
     state: State<'_, AppState>,
 ) -> Result<sync::three_way::Preview, String> {
-    let (scope, local, remote) =
-        three_way_capture(&session_id, &local_path, &remote_path, &state)
-            .await
-            .map_err(err)?;
+    let (scope, local, remote) = three_way_capture(&session_id, &local_path, &remote_path, &state)
+        .await
+        .map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
     sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote).map_err(err)
 }
@@ -2368,14 +2363,12 @@ pub async fn sync_three_way_checkpoint(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let _maintenance = state.transfers.background_admission().map_err(err)?;
-    let (scope, local, remote) =
-        three_way_capture(&session_id, &local_path, &remote_path, &state)
-            .await
-            .map_err(err)?;
+    let (scope, local, remote) = three_way_capture(&session_id, &local_path, &remote_path, &state)
+        .await
+        .map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
-    let current =
-        sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
-            .map_err(err)?;
+    let current = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
+        .map_err(err)?;
     sync::three_way::verify_checkpoint_preview(&current, &fingerprint).map_err(err)?;
     let saved = state
         .db

@@ -52,7 +52,11 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     remotePath: string;
     result: ThreeWayPreview;
   } | null>(null);
-  const [baselineSaved, setBaselineSaved] = useState(false);
+  const [baselineSaved, setBaselineSaved] = useState<{
+    sessionId: string;
+    localPath: string;
+    remotePath: string;
+  } | null>(null);
   const [planning, setPlanning] = useState(false);
   const requestInFlight = useRef(false);
   const [executing, setExecuting] = useState(false);
@@ -84,7 +88,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     setError(null);
     setPlan(null);
     setComparison(null);
-    setBaselineSaved(false);
+    setBaselineSaved(null);
     try {
       const result = await ipc.syncThreeWayPreview(sessionId, localPath, remotePath);
       setComparison({ sessionId, localPath, remotePath, result });
@@ -102,11 +106,11 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     requestInFlight.current = true;
     setPlanning(true);
     setError(null);
-    setBaselineSaved(false);
+    setBaselineSaved(null);
     try {
       await ipc.syncThreeWayCheckpoint(sessionId, localPath, remotePath, currentComparison.fingerprint);
       setComparison(null);
-      setBaselineSaved(true);
+      setBaselineSaved({ sessionId, localPath, remotePath });
     } catch (e) {
       setError(messageOf(e));
       setComparison(null);
@@ -123,7 +127,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     setError(null);
     setPlan(null);
     setComparison(null);
-    setBaselineSaved(false);
+    setBaselineSaved(null);
     try {
       const result = await ipc.syncPlan(
         sessionId,
@@ -306,9 +310,12 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
         )}
 
         {currentComparison && (
-          <ThreeWaySummary preview={currentComparison} onSave={saveBaseline} busy={planning} />
+          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} busy={planning} />
         )}
-        {baselineSaved && !comparison && (
+        {baselineSaved && !comparison &&
+          baselineSaved.sessionId === sessionId &&
+          baselineSaved.localPath === localPath &&
+          baselineSaved.remotePath === remotePath && (
           <div role="status" className="mx-4 mb-3 text-xs text-success">
             Common baseline saved.
           </div>
@@ -364,6 +371,10 @@ function ThreeWaySummary({
   busy: boolean;
 }) {
   const entries = Object.entries(preview.decisions);
+  const pageSize = 200;
+  const [page, setPage] = useState(0);
+  const pageCount = Math.max(1, Math.ceil(entries.length / pageSize));
+  const start = page * pageSize;
   return (
     <div className="mx-4 mb-3 min-h-0 overflow-auto rounded-md border border-border bg-bg-subtle text-xs">
       <div className="space-y-2 border-b border-border p-3">
@@ -382,14 +393,20 @@ function ThreeWaySummary({
           </>
         )}
       </div>
-      {entries.slice(0, 200).map(([path, decision]) => (
+      {entries.slice(start, start + pageSize).map(([path, decision]) => (
         <Row key={path} dangerTone={decision === "conflict" || decision === "reviewDeletion"}>
           <span className="shrink-0">{comparisonLabels[decision]}</span>
-          <span className="min-w-0 flex-1 break-all font-mono">{path}</span>
+          <code className="min-w-0 flex-1 break-all font-mono">{path}</code>
         </Row>
       ))}
-      {entries.length > 200 && (
-        <p className="p-3 text-text-muted">…and {entries.length - 200} more</p>
+      {entries.length > 0 && (
+        <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-panel p-2 text-text-muted">
+          <span><span>Differences:</span> <code>{start + 1}–{Math.min(start + pageSize, entries.length)} / {entries.length}</code></span>
+          <div className="flex gap-2">
+            <button type="button" disabled={busy || page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} className="rounded border border-border px-2 py-1 hover:bg-bg-hover disabled:opacity-40">Previous</button>
+            <button type="button" disabled={busy || page + 1 >= pageCount} onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))} className="rounded border border-border px-2 py-1 hover:bg-bg-hover disabled:opacity-40">Next</button>
+          </div>
+        </div>
       )}
     </div>
   );
