@@ -21,6 +21,8 @@ import type {
   SyncPlan,
   SyncReason,
   SyncStrategy,
+  ThreeWayPreview,
+  ThreeWayDecision,
 } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import { messageOf } from "@/lib/errors";
@@ -44,6 +46,13 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const [direction, setDirection] = useState<SyncDirection>("localToRemote");
   const [strategy, setStrategy] = useState<SyncStrategy>("additive");
   const [plan, setPlan] = useState<SyncPlan | null>(null);
+  const [comparison, setComparison] = useState<{
+    sessionId: string;
+    localPath: string;
+    remotePath: string;
+    result: ThreeWayPreview;
+  } | null>(null);
+  const [baselineSaved, setBaselineSaved] = useState(false);
   const [planning, setPlanning] = useState(false);
   const requestInFlight = useRef(false);
   const [executing, setExecuting] = useState(false);
@@ -63,12 +72,58 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     plan.localRoot === localPath && plan.remoteRoot === remotePath &&
     plan.direction === direction && plan.strategy === strategy ? plan : null;
 
+  const currentComparison = comparison &&
+    comparison.sessionId === sessionId &&
+    comparison.localPath === localPath &&
+    comparison.remotePath === remotePath ? comparison.result : null;
+
+  const compareFolders = async () => {
+    if (!sessionId || requestInFlight.current) return;
+    requestInFlight.current = true;
+    setPlanning(true);
+    setError(null);
+    setPlan(null);
+    setComparison(null);
+    setBaselineSaved(false);
+    try {
+      const result = await ipc.syncThreeWayPreview(sessionId, localPath, remotePath);
+      setComparison({ sessionId, localPath, remotePath, result });
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      requestInFlight.current = false;
+      setPlanning(false);
+    }
+  };
+
+  const saveBaseline = async () => {
+    if (!sessionId || !currentComparison || requestInFlight.current ||
+      Object.keys(currentComparison.decisions).length !== 0) return;
+    requestInFlight.current = true;
+    setPlanning(true);
+    setError(null);
+    setBaselineSaved(false);
+    try {
+      await ipc.syncThreeWayCheckpoint(sessionId, localPath, remotePath, currentComparison.fingerprint);
+      setComparison(null);
+      setBaselineSaved(true);
+    } catch (e) {
+      setError(messageOf(e));
+      setComparison(null);
+    } finally {
+      requestInFlight.current = false;
+      setPlanning(false);
+    }
+  };
+
   const computePlan = async () => {
     if (!sessionId || requestInFlight.current) return;
     requestInFlight.current = true;
     setPlanning(true);
     setError(null);
     setPlan(null);
+    setComparison(null);
+    setBaselineSaved(false);
     try {
       const result = await ipc.syncPlan(
         sessionId,
@@ -213,7 +268,17 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
             </div>
           )}
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap justify-end gap-2">
+            {["ftp", "ftps", "sftp"].includes(activeProfile?.protocol ?? "") && (
+              <button
+                onClick={compareFolders}
+                disabled={!sessionId || planning || executing}
+                className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
+              >
+                <ArrowRightLeft size={12} />
+                Compare both folders
+              </button>
+            )}
             <button
               onClick={computePlan}
               disabled={!sessionId || planning || executing}
@@ -238,6 +303,15 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
 
         {currentPlan && (
           <PlanSummary plan={currentPlan} />
+        )}
+
+        {currentComparison && (
+          <ThreeWaySummary preview={currentComparison} onSave={saveBaseline} busy={planning} />
+        )}
+        {baselineSaved && !comparison && (
+          <div role="status" className="mx-4 mb-3 text-xs text-success">
+            Common baseline saved.
+          </div>
         )}
 
         <div className="mt-auto flex items-center justify-between gap-2 border-t border-border bg-bg-subtle px-4 py-3 text-[11px] text-text-dim">
@@ -269,6 +343,54 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+const comparisonLabels: Record<ThreeWayDecision, string> = {
+  copyLocalToRemote: "Local → Remote",
+  copyRemoteToLocal: "Remote → Local",
+  reviewDeletion: "Review deletion",
+  conflict: "Conflict",
+};
+
+function ThreeWaySummary({
+  preview,
+  onSave,
+  busy,
+}: {
+  preview: ThreeWayPreview;
+  onSave: () => void;
+  busy: boolean;
+}) {
+  const entries = Object.entries(preview.decisions);
+  return (
+    <div className="mx-4 mb-3 min-h-0 overflow-auto rounded-md border border-border bg-bg-subtle text-xs">
+      <div className="space-y-2 border-b border-border p-3">
+        <p>{preview.baselineRevision ? "Compared with saved baseline." : "No common baseline saved."}</p>
+        <p className="text-text-muted">Comparison only. No files are changed.</p>
+        {entries.length === 0 && (
+          <>
+            <p>Both folders match.</p>
+            <button
+              onClick={onSave}
+              disabled={busy}
+              className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
+            >
+              Save common baseline
+            </button>
+          </>
+        )}
+      </div>
+      {entries.slice(0, 200).map(([path, decision]) => (
+        <Row key={path} dangerTone={decision === "conflict" || decision === "reviewDeletion"}>
+          <span className="shrink-0">{comparisonLabels[decision]}</span>
+          <span className="min-w-0 flex-1 break-all font-mono">{path}</span>
+        </Row>
+      ))}
+      {entries.length > 200 && (
+        <p className="p-3 text-text-muted">…and {entries.length - 200} more</p>
+      )}
     </div>
   );
 }

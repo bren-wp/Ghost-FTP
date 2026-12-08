@@ -21,6 +21,7 @@ import type {
   FtpNetworkDiagnostic,
   SyncDirection,
   SyncPlan,
+  ThreeWayPreview,
   SyncStrategy,
   TerminalDataEvent,
   TerminalExitEvent,
@@ -434,6 +435,15 @@ export const ipc = {
       direction,
       strategy,
     }),
+
+  syncThreeWayPreview: (sessionId: SessionId, localPath: string, remotePath: string) =>
+    invoke<ThreeWayPreview>("sync_three_way_preview", { sessionId, localPath, remotePath }),
+  syncThreeWayCheckpoint: (
+    sessionId: SessionId,
+    localPath: string,
+    remotePath: string,
+    fingerprint: string,
+  ) => invoke<string>("sync_three_way_checkpoint", { sessionId, localPath, remotePath, fingerprint }),
 
   syncExecute: (sessionId: SessionId, plan: SyncPlan) =>
     invoke<string[]>("sync_execute", { sessionId, plan }),

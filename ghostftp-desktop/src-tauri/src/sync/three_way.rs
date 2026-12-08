@@ -229,6 +229,64 @@ pub fn scope(identity: &str, local_root: &str, remote_root: &str) -> Result<Stri
     Ok(format!("{:x}", Sha256::digest(encoded)))
 }
 
+/// A read-only preview. The fingerprint binds the actual content, both
+/// roots (via scope), the connection session and the loaded checkpoint.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub baseline_revision: Option<String>,
+    pub fingerprint: String,
+    pub decisions: BTreeMap<String, Decision>,
+}
+
+pub fn preview(
+    scope: &str,
+    session_id: &str,
+    baseline: Option<&Checkpoint>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<Preview> {
+    validate_scope(scope)?;
+    anyhow::ensure!(!session_id.is_empty(), "missing comparison session");
+    let decisions = compare(baseline, local, remote)?;
+    let baseline_revision = baseline.map(|base| base.revision.clone());
+    let mut digest = Sha256::new();
+    // Stream JSON into the digest rather than building another full inventory
+    // buffer. Both maps have deterministic key order.
+    struct DigestWriter<'a>(&'a mut Sha256);
+    impl std::io::Write for DigestWriter<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.update(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(
+        DigestWriter(&mut digest),
+        &(scope, session_id, &baseline_revision, local, remote),
+    )?;
+    Ok(Preview {
+        baseline_revision,
+        fingerprint: format!("{:x}", digest.finalize()),
+        decisions,
+    })
+}
+
+pub fn verify_checkpoint_preview(current: &Preview, reviewed: &str) -> Result<()> {
+    anyhow::ensure!(
+        current.fingerprint == reviewed,
+        "Folder contents or baseline changed; compare again"
+    );
+    anyhow::ensure!(
+        current.decisions.is_empty(),
+        "Folders differ; resolve differences before saving a baseline"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +330,25 @@ mod tests {
             compare(None, &left, &right).unwrap()["data.txt"],
             Decision::Conflict
         );
+    }
+
+    #[test]
+    fn reviewed_checkpoint_is_bound_to_content_session_and_revision() {
+        let scope = scope("identity", "/local", "/remote").unwrap();
+        let same = single(b"old");
+        let edited = single(b"new");
+        let reviewed = preview(&scope, "session", None, &same, &same).unwrap();
+        assert!(verify_checkpoint_preview(&reviewed, &reviewed.fingerprint).is_ok());
+        let changed = preview(&scope, "session", None, &edited, &edited).unwrap();
+        assert!(verify_checkpoint_preview(&changed, &reviewed.fingerprint).is_err());
+        let different = preview(&scope, "session", None, &same, &edited).unwrap();
+        assert!(verify_checkpoint_preview(&different, &different.fingerprint).is_err());
+        let reconnected = preview(&scope, "other", None, &same, &same).unwrap();
+        assert!(verify_checkpoint_preview(&reconnected, &reviewed.fingerprint).is_err());
+        let base =
+            Checkpoint::new(uuid::Uuid::new_v4().to_string(), same.clone(), same.clone()).unwrap();
+        let advanced = preview(&scope, "session", Some(&base), &same, &same).unwrap();
+        assert!(verify_checkpoint_preview(&advanced, &reviewed.fingerprint).is_err());
     }
 
     #[test]

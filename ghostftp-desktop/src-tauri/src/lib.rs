@@ -553,6 +553,8 @@ original user data and staged restore were preserved for repair"
             commands::import_putty,
             commands::save_imported_profiles,
             commands::sync_plan,
+            commands::sync_three_way_preview,
+            commands::sync_three_way_checkpoint,
             commands::sync_execute,
             commands::start_edit,
             commands::stop_edit,
