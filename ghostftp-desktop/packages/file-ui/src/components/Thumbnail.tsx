@@ -88,7 +88,7 @@ export function Thumbnail({
       io.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [sessionId, entry.path, entry.name, size, load]);
+  }, [sessionId, entry.path, entry.name, entry.size, entry.modified, entry.etag, size, load]);
 
   return (
     <div
@@ -148,8 +148,11 @@ async function downscale(
     bitmap.close();
     return null;
   }
-  ctx.drawImage(bitmap, 0, 0, w, h);
-  bitmap.close();
+  try {
+    ctx.drawImage(bitmap, 0, 0, w, h);
+  } finally {
+    bitmap.close();
+  }
 
   const out = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), "image/png")

@@ -48,6 +48,7 @@ pub const CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 /// gate already bounds requests to the rows on screen; this second cap keeps a
 /// screenful scrolling into view all at once from swamping the session pool.
 const PER_SESSION_CONCURRENCY: usize = 4;
+const GLOBAL_PREVIEW_CONCURRENCY: usize = 4;
 
 /// Longest edge (in px) of the cached thumbnail. The grid renders at 56 CSS px;
 /// caching a little larger keeps a Retina grid crisp and lets list/detail rows
@@ -61,6 +62,7 @@ pub struct PreviewManager {
     /// One semaphore per session id, created on first use — the per-connection
     /// concurrency cap.
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
+    pipeline: Arc<Semaphore>,
 }
 
 impl PreviewManager {
@@ -70,12 +72,16 @@ impl PreviewManager {
         Self {
             cache_dir,
             gates: Mutex::new(HashMap::new()),
+            pipeline: Arc::new(Semaphore::new(GLOBAL_PREVIEW_CONCURRENCY)),
         }
     }
 
     /// The per-connection fetch gate, lazily created.
     async fn gate(&self, session_id: &str) -> Arc<Semaphore> {
         let mut gates = self.gates.lock().await;
+        // The map owns one reference. Active acquisitions and waiters own
+        // additional references, so pruning cannot split a live session gate.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
         gates
             .entry(session_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(PER_SESSION_CONCURRENCY)))
@@ -116,18 +122,30 @@ impl PreviewManager {
             // regenerate; thumb_record below re-asserts the row.
         }
 
-        // Bounded fetch under the per-connection concurrency cap. The permit is
-        // held only across the network read, then released before the CPU-bound
-        // decode so a slow decode never blocks another row's fetch.
-        let raw = {
-            let gate = self.gate(session_id).await;
-            let _permit = gate.acquire_owned().await.context("preview gate closed")?;
-            read_head(session.as_deref(), path, MAX_PREVIEW_FILE_BYTES).await?
-        };
-
-        let png = tokio::task::spawn_blocking(move || downscale_png(&raw, THUMB_MAX_EDGE))
+        // Bound the entire read/decode pipeline, including concurrent sessions.
+        // Move permits into the blocking decoder so cancellation of its async
+        // caller cannot admit more work while the decoder is still running.
+        let session_permit = self
+            .gate(session_id)
             .await
-            .context("thumbnail decode task")??;
+            .acquire_owned()
+            .await
+            .context("preview gate closed")?;
+        let pipeline_permit = self
+            .pipeline
+            .clone()
+            .acquire_owned()
+            .await
+            .context("preview pipeline closed")?;
+        let raw = read_head(session.as_deref(), path, MAX_PREVIEW_FILE_BYTES).await?;
+
+        let png = tokio::task::spawn_blocking(move || {
+            let _session = session_permit;
+            let _pipeline = pipeline_permit;
+            downscale_png(&raw, THUMB_MAX_EDGE)
+        })
+        .await
+        .context("thumbnail decode task")??;
 
         // Cache: write atomically, index, then evict LRU down to budget.
         self.write_atomic(&file, &png).await?;
@@ -196,7 +214,15 @@ fn b64(bytes: &[u8]) -> String {
 /// are re-encoded unchanged. Returns an error for undecodable/unsupported bytes,
 /// which the caller treats as "no preview".
 fn downscale_png(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(bytes).context("decode image")?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("detect image format")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().context("decode image")?;
     let scaled = if img.width().max(img.height()) > max_edge {
         // `thumbnail` is a fast, aspect-preserving box filter — ideal here.
         img.thumbnail(max_edge, max_edge)
@@ -422,12 +448,14 @@ where
     S: futures::Stream<Item = Result<bytes::Bytes>> + Unpin,
 {
     let mut buf = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        buf.extend_from_slice(&chunk?);
-        if buf.len() as u64 >= max {
-            buf.truncate(max as usize);
+    while (buf.len() as u64) < max {
+        let Some(chunk) = stream.next().await else {
             break;
-        }
+        };
+        let chunk = chunk?;
+        let remaining = max - buf.len() as u64;
+        let take = remaining.min(chunk.len() as u64) as usize;
+        buf.extend_from_slice(&chunk[..take]);
     }
     Ok(buf)
 }
@@ -529,6 +557,30 @@ mod tests {
         let small = downscale_png(&tiny_png(), 160).unwrap();
         let d = image::load_from_memory(&small).unwrap();
         assert_eq!((d.width(), d.height()), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn preview_gates_prune_idle_sessions_without_splitting_live_gates() {
+        let mgr = PreviewManager::new(std::env::temp_dir());
+        let live = mgr.gate("live").await;
+        let permit = live.clone().acquire_owned().await.unwrap();
+        for index in 0..1000 {
+            drop(mgr.gate(&format!("closed-{index}")).await);
+        }
+        let again = mgr.gate("live").await;
+        assert!(Arc::ptr_eq(&live, &again));
+        assert_eq!(mgr.gates.lock().await.len(), 1);
+        drop(permit);
+        drop(live);
+        drop(again);
+        drop(mgr.gate("next").await);
+        assert_eq!(mgr.gates.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn capped_stream_does_not_append_bytes_beyond_limit() {
+        let stream = futures::stream::iter([Ok(bytes::Bytes::from_static(b"0123456789"))]);
+        assert_eq!(collect_capped(stream, 3).await.unwrap(), b"012");
     }
 
     #[test]
