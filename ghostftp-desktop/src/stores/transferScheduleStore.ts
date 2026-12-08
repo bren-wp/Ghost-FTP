@@ -97,8 +97,10 @@ async function initializeNativeSchedule() {
     useTransferSchedule.setState({ ...defaults(), ready: true, jobs: [], jobId: null, revision: null, outcome: null });
     return;
   }
-  const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_KEY);
-  if (!raw) { useTransferSchedule.setState({ready: true}); return; }
+  const preferred = localStorage.getItem(STORAGE_KEY);
+  const sourceKey = preferred === null ? LEGACY_KEY : STORAGE_KEY;
+  const raw = preferred ?? localStorage.getItem(LEGACY_KEY);
+  if (raw === null) { useTransferSchedule.setState({ready: true}); return; }
   let config: TransferScheduleData;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -123,8 +125,11 @@ async function initializeNativeSchedule() {
   const migrated = await ipc.transferScheduleSave({ ...config, armed: false }, null, null);
   adopt(migrated);
   try {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(LEGACY_KEY);
+    // Only retire the exact imported snapshot. The other key may contain
+    // different user data, and an awaited IPC write may overlap a legacy edit.
+    if (localStorage.getItem(sourceKey) === raw) {
+      localStorage.removeItem(sourceKey);
+    }
   } catch (error) {
     console.warn("Could not remove migrated transfer schedule", messageOf(error));
   }

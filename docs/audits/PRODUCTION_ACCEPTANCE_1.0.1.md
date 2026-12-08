@@ -1,0 +1,54 @@
+# Ghost FTP 1.0.1 — production acceptance register
+
+Baseline: `c37ecb38914dc35400b8ccf744bc789a16752086` (merged PR #379). GitHub Releases reports v1.0.0 published with 19 assets; this is distribution evidence, not proof of full functional acceptance. No existing release bytes or tags are changed.
+
+Status semantics: PASS = exact candidate execution evidence for the stated scope; FAIL = demonstrated defect; PARTIAL = existing implementation or narrower/historical evidence, full required acceptance incomplete; NOT TESTED = no current candidate execution evidence. A proposed correction remains unverified until its regression and native acceptance run. This register is an initial subsystem inventory, not the complete per-control UI/IPC/native matrix.
+
+| # | Required acceptance | Initial status | Evidence / remaining gate |
+|---|---|---|---|
+| 1 | Repository audit | PARTIAL | Recursive tree inventoried (933 entries); complete source review outstanding. |
+| 2 | Every functional option | PARTIAL | Existing FUNCTIONAL_OPTION_MATRIX.md is incomplete; enumerate each UI/IPC/native route. |
+| 3 | Bug remediation | FAIL | Legacy migration deleted both keys after importing one; targeted candidate and regressions added; run exact-head tests. |
+| 4 | Native file manager | PARTIAL | Existing file-ui and native routes; 10k entries, conflicts, permissions, destructive actions on installed OS builds. |
+| 5 | Connection lifecycle | PARTIAL | Previous session regressions; real reconnect, timeout and network interruption. |
+| 6 | Protocol interoperability | PARTIAL | Baseline protocol E2E run 47964650526 succeeded; diverse real servers, all protocol actions and >4 GiB integrity outstanding. |
+| 7 | Cloud providers | NOT TESTED | Authorized accounts, refresh/revoke and actual remote operations required. |
+| 8 | Transfer engine | PARTIAL | Existing queue and transfer manager; 1/4/8/16/32 jobs, cancellation/resume and SHA-256 evidence required. |
+| 9 | Cross-restart recovery | PARTIAL | Prior release notes document witness/catalog limitations; real restart and power-loss tests. |
+| 10 | Authenticated ledger | PARTIAL | Recovery catalog and admission receipts exist; authenticated state transitions, anti-rollback and reconciliation outstanding. |
+| 11 | Native background service | PARTIAL | In-process Rust scheduler is not an OS service; Windows/Linux service lifecycle and least privilege required. |
+| 12 | Multi-job scheduler | PARTIAL | SQLite CAS, max 128 jobs and execution receipts exist; current loop awaits jobs serially; independent admissions, timezone/missed-run policy and native tests outstanding. |
+| 13 | Bidirectional synchronization | PARTIAL | Existing sync implementation; three-way conflict, dry-run, deletion safety and native failure tests. |
+| 14 | Editor | PARTIAL | Existing native editor; revision checks, crash recovery and overwrite conflict acceptance. |
+| 15 | Search and analysis | NOT TESTED | Search/filter/duplicate/disk usage and large-tree native acceptance. |
+| 16 | Preview | PARTIAL | Prior resource lifecycle audit; cache integrity, memory and crash tests. |
+| 17 | SSH terminal and Agent | PARTIAL | Existing terminal/Agent routes; real authentication, isolation and lifecycle tests. |
+| 18 | Site manager | NOT TESTED | Native profile CRUD, organization, import/export and credential safety. |
+| 19 | Credential protection | PARTIAL | Baseline native-vault candidate/failure workflows successful; real locked/unavailable Windows/Linux vaults and no plaintext fallback acceptance. |
+| 20 | Backup and restore | NOT TESTED | Authenticated backup, atomic restoration, migration and preservation on both OSes. |
+| 21 | Update engine | PARTIAL | Existing signed-update policy; invalid signature, downgrade, interrupted install and rollback tests; manual unsigned release policy unchanged. |
+| 22 | Performance | NOT TESTED | Same-environment before/after CPU, RAM, disk, network and latency measurements. |
+| 23 | Security/backdoor audit | PARTIAL | Baseline quality checks; complete threat model, dependencies, IPC, TLS/SSH, privileges and independent security testing. |
+| 24 | Dead code/semantic clones | PARTIAL | Existing audits; review current tree and remove only demonstrated dead code. |
+| 25 | Modular architecture | PARTIAL | Existing Rust/React/TypeScript modules; complete complexity and duplication review. |
+| 26 | Branding | NOT TESTED | Preserve existing assets; compare genuine candidate captures with approved references. |
+| 27 | 59 native visual references | NOT TESTED | Existing current visual document reports 0/59 verified; require 30 Windows and 29 Linux controlled captures. |
+| 28 | 24 languages | NOT TESTED | Locale completeness, proofreading and actual UI acceptance. |
+| 29 | Installed distributions | PARTIAL | Baseline build succeeded; test install/upgrade/uninstall/rollback and user-data preservation for all formats. |
+| 30 | Stable publication | NOT TESTED | v1.0.1 not published; exact-head and post-merge gates, 19 validated assets, checksum/provenance and published release verification required. |
+
+## Baseline workflow evidence (not candidate evidence)
+
+- Quality #5140: https://github.com/bren-wp/Ghost-FTP/actions/runs/47964650639
+- Native build #4976: https://github.com/bren-wp/Ghost-FTP/actions/runs/47964650509
+- Protocol E2E #4986: https://github.com/bren-wp/Ghost-FTP/actions/runs/47964650526
+- Windows hardening #4171: https://github.com/bren-wp/Ghost-FTP/actions/runs/47964650584
+- Release #4861: https://github.com/bren-wp/Ghost-FTP/actions/runs/47966041882
+
+## Targeted migration correction
+
+The frontend previously imported v2 (or v1 if v2 was absent) and removed both localStorage keys after native save. Distinct non-imported data could be lost; a changed source snapshot could also be deleted after the asynchronous IPC call. Retire only the selected source key if it still matches the snapshot. An empty string is invalid data rather than a missing record. Existing native initialization remains authoritative; no legacy data is automatically armed. This is not a cross-process atomic localStorage transaction, nor a complete native scheduler/service acceptance.
+
+Candidate tests in `ghostftp-desktop/scripts/check-transfer-schedule.mjs`: distinct keys; changed source during save; empty malformed snapshot; existing migration, retry and deletion regressions. Execution pending.
+
+All 24 development phases, 18 production criteria, 24 languages, 59 references and 19 assets remain required. Do not merge or publish until mandatory verification is complete. Historical visual evidence and published v1.0.0 remain unchanged.
