@@ -237,6 +237,9 @@ pub fn run() {
             // previous run swaps in atomically on this launch.
             let data_dir = handle.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            // Never normalize a ledger or promote a pending backup while
+            // another native engine still owns this installation's queue.
+            let engine_owner = db::Db::transfer_engine_lock_at(&data_dir)?;
             match backup::preflight_pending_restore(&data_dir) {
                 Ok(()) => backup::apply_pending_restore(&data_dir)?,
                 Err(error) => {
@@ -349,7 +352,10 @@ original user data and staged restore were preserved for repair"
                 sessions: Arc::new(session::SessionManager::new()),
                 ptys: Arc::new(terminal::PtyManager::new()),
                 profiles: profile_store,
-                transfers: Arc::new(transfer::TransferManager::with_db(db.clone())),
+                transfers: Arc::new(transfer::TransferManager::with_engine_owner(
+                    db.clone(),
+                    engine_owner,
+                )),
                 editors: Arc::new(editor::EditManager::new()),
                 bridge: Arc::new(bridge::BridgeState::load_or_create(&handle).unwrap_or_default()),
                 agent_host: Arc::new(agent_host::AgentHost::load(&handle)?),

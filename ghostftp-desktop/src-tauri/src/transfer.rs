@@ -1004,6 +1004,9 @@ pub struct TransferManager {
     /// Optional shared SQLite store. Unit tests that don't exercise persistence
     /// use `new()`; the desktop app uses `with_db()`.
     db: Option<Arc<crate::db::Db>>,
+    // The production process retains the exclusive native engine lock for
+    // the lifetime of every transfer worker and scheduler reference.
+    _engine_owner: Option<crate::db::RecoveryLock>,
     /// Order mutation and SQLite persistence as one logical operation. Without
     /// this gate an older progress snapshot can be persisted after a terminal
     /// Done/Canceled record, making crash recovery falsely show active work.
@@ -1290,6 +1293,15 @@ impl TransferManager {
         Self::from_db(Some(db))
     }
 
+    pub(crate) fn with_engine_owner(
+        db: Arc<crate::db::Db>,
+        owner: crate::db::RecoveryLock,
+    ) -> Self {
+        let mut manager = Self::with_db(db);
+        manager._engine_owner = Some(owner);
+        manager
+    }
+
     fn from_db(db: Option<Arc<crate::db::Db>>) -> Self {
         let mut transfers = HashMap::new();
         let mut persisted_retry = HashMap::new();
@@ -1457,6 +1469,7 @@ impl TransferManager {
             persisted_retry: Mutex::new(persisted_retry),
             recovered_retry: Mutex::new(recovered_retry),
             db,
+            _engine_owner: None,
             ledger_serial: Mutex::new(()),
             pending_terminal: Mutex::new(HashMap::new()),
             restart_terminal,

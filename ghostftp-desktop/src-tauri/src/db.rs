@@ -487,7 +487,18 @@ impl Db {
             .recovery_root
             .as_ref()
             .context("missing recovery root")?;
-        let path = root.join("ghostftp.recovery.lock");
+        Self::private_native_lock(&root.join("ghostftp.recovery.lock"))
+    }
+
+    /// Independent, lifetime ownership of the desktop transfer engine and
+    /// scheduler. Acquire before applying staged restores or opening the DB.
+    pub(crate) fn transfer_engine_lock_at(root: &Path) -> Result<RecoveryLock> {
+        let root = root.canonicalize().context("resolve transfer data directory")?;
+        Self::private_native_lock(&root.join("ghostftp.transfer-engine.lock"))
+            .context("Could not acquire exclusive Ghost FTP transfer engine ownership")
+    }
+
+    fn private_native_lock(path: &Path) -> Result<RecoveryLock> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -502,7 +513,7 @@ impl Db {
                 .share_mode(3)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let file = options.open(&path).context("open recovery lock")?;
+        let file = options.open(path).context("open recovery lock")?;
         let metadata = file.metadata()?;
         anyhow::ensure!(metadata.is_file(), "recovery lock is not a regular file");
         #[cfg(unix)]
@@ -528,7 +539,7 @@ impl Db {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let current = std::fs::symlink_metadata(&path)?;
+            let current = std::fs::symlink_metadata(path)?;
             anyhow::ensure!(
                 current.is_file()
                     && current.nlink() == 1
@@ -2142,6 +2153,23 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn transfer_owner_is_exclusive_but_allows_independent_recovery_transactions() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-transfer-owner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = Db::transfer_engine_lock_at(&root).unwrap();
+        assert!(Db::transfer_engine_lock_at(&root).is_err());
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        assert!(db.recovery_lock().is_ok());
+        drop(owner);
+        assert!(Db::transfer_engine_lock_at(&root).is_ok());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn recovery_lock_releases_even_with_inherited_file_description() {
@@ -2175,6 +2203,7 @@ mod tests {
             let root = std::path::PathBuf::from(root);
             let db = Db::open(&root.join("ghostftp.db")).unwrap();
             let _lock = db.recovery_lock().unwrap();
+            let _engine = Db::transfer_engine_lock_at(&root).unwrap();
             std::fs::write(root.join("ready"), b"locked").unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
@@ -2202,10 +2231,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let blocked = db.recovery_lock().is_err();
+        let engine_blocked = Db::transfer_engine_lock_at(&root).is_err();
         let killed = child.kill().is_ok();
         let status = child.wait().unwrap();
-        assert!(ready && blocked && killed && !status.success());
+        assert!(ready && blocked && engine_blocked && killed && !status.success());
         assert!(db.recovery_lock().is_ok());
+        assert!(Db::transfer_engine_lock_at(&root).is_ok());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
