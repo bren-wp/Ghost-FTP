@@ -782,7 +782,8 @@ mod tests {
 
     #[tokio::test]
     async fn cache_reconciliation_preserves_valid_entries_and_removes_crash_artifacts() {
-        let root = std::env::temp_dir().join(format!("ghostftp-reconcile-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-reconcile-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let cache = root.join("cache");
         let mgr = PreviewManager::new(cache.clone());

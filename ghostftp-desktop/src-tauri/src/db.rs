@@ -1405,7 +1405,10 @@ impl Db {
         let rows = stmt
             .query_map([i64::from(limit) + 1], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        anyhow::ensure!(rows.len() <= limit as usize, "thumbnail inventory limit exceeded");
+        anyhow::ensure!(
+            rows.len() <= limit as usize,
+            "thumbnail inventory limit exceeded"
+        );
         Ok(rows)
     }
 
