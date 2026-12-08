@@ -351,7 +351,11 @@ impl ProfileStore {
 
     /// Modify only organization fields on the latest native snapshot. Never
     /// replace connection identity or invoke credential-vault operations.
-    pub async fn update_organization(&self, id: &str, change: SiteOrganizationChange) -> Result<()> {
+    pub async fn update_organization(
+        &self,
+        id: &str,
+        change: SiteOrganizationChange,
+    ) -> Result<()> {
         let mut current = self.inner.lock().await;
         let mut next = current.clone();
         let profile = next
@@ -404,7 +408,11 @@ impl ProfileStore {
                 .iter_mut()
                 .find(|profile| profile.id == change.id)
                 .context("Saved site no longer exists")?;
-            profile.group = change.group.as_deref().map(organization_label).transpose()?;
+            profile.group = change
+                .group
+                .as_deref()
+                .map(organization_label)
+                .transpose()?;
         }
         self.write(&next)?;
         *current = next;
@@ -1008,13 +1016,19 @@ mod recovery_tests {
         let backup = dir.join("profiles.json.bak");
         std::fs::remove_file(&backup).unwrap();
         std::fs::create_dir(&backup).unwrap();
-        assert!(store.reorder_with_group(&ids, Some(change())).await.is_err());
+        assert!(store
+            .reorder_with_group(&ids, Some(change()))
+            .await
+            .is_err());
         assert_eq!(std::fs::read(dir.join("profiles.json")).unwrap(), before);
         let unchanged = store.get("a").await.unwrap().unwrap();
         assert_eq!(unchanged.group.as_deref(), Some("Old"));
         assert_eq!(unchanged.sort_order, None);
         std::fs::remove_dir(&backup).unwrap();
-        store.reorder_with_group(&ids, Some(change())).await.unwrap();
+        store
+            .reorder_with_group(&ids, Some(change()))
+            .await
+            .unwrap();
         drop(store);
         let reopened = ProfileStore::from_dir(&dir).unwrap();
         let a = reopened.get("a").await.unwrap().unwrap();
