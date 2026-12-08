@@ -1149,13 +1149,16 @@ impl Db {
     /// versioned JSON owned by TransferManager.
     pub fn transfer_ledger_upsert(&self, id: &str, payload: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO transfer_ledger (id, payload, updated_ms) VALUES (?1, ?2, ?3)
+        let written = conn.execute(
+            "INSERT INTO transfer_ledger (id, payload, updated_ms)
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS
+                 (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)
              ON CONFLICT(id) DO UPDATE SET
                  payload = excluded.payload,
                  updated_ms = excluded.updated_ms",
             rusqlite::params![id, payload, now_ms()],
         )?;
+        anyhow::ensure!(written == 1, "Unresolved terminal journal evidence");
         Ok(())
     }
 
@@ -1164,6 +1167,12 @@ impl Db {
     pub(crate) fn terminal_journal_begin(&self, id: &str, payload: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_ledger WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "Original transfer ledger row is unavailable");
         tx.execute(
             "INSERT INTO transfer_terminal_journal (id, payload, created_ms)
              VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
@@ -1184,6 +1193,12 @@ impl Db {
     pub(crate) fn terminal_journal_commit(&self, id: &str, payload: &str) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_ledger WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "Original transfer ledger row is unavailable");
         anyhow::ensure!(
             tx.execute(
                 "DELETE FROM transfer_terminal_journal WHERE id = ?1 AND payload = ?2",
@@ -1254,12 +1269,16 @@ impl Db {
     }
 
     pub fn transfer_ledger_delete(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM transfer_ledger WHERE id = ?1
-             AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
             [id],
+            |row| row.get(0),
         )?;
+        anyhow::ensure!(!pending, "Unresolved terminal journal evidence");
+        tx.execute("DELETE FROM transfer_ledger WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1280,10 +1299,10 @@ impl Db {
         drop(stmt);
         for id in stale {
             conn.execute(
-            "DELETE FROM transfer_ledger WHERE id = ?1
-             AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
-            [id],
-        )?;
+                "DELETE FROM transfer_ledger WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM transfer_terminal_journal WHERE id = ?1)",
+                [id],
+            )?;
         }
         Ok(())
     }
@@ -2587,6 +2606,33 @@ mod tests {
                 .unwrap();
             assert_eq!(version, unsupported);
         }
+    }
+
+    #[test]
+    fn terminal_journal_rejects_conflicts_and_commits_atomically() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.terminal_journal_begin("missing", "terminal").is_err());
+        db.transfer_ledger_upsert("a", "active").unwrap();
+        db.transfer_ledger_upsert("b", "unrelated").unwrap();
+        db.terminal_journal_begin("a", "terminal").unwrap();
+        db.terminal_journal_begin("a", "terminal").unwrap();
+        assert!(db.terminal_journal_begin("a", "conflict").is_err());
+        assert!(db.terminal_journal_commit("a", "conflict").is_err());
+        assert!(db.transfer_ledger_upsert("a", "stale").is_err());
+        assert!(db.transfer_ledger_delete("a").is_err());
+        db.transfer_ledger_prune(0).unwrap();
+        let before = db.transfer_ledger_list().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, "active");
+        db.set_test_transfer_ledger_write_failure(true).unwrap();
+        assert!(db.terminal_journal_commit("a", "terminal").is_err());
+        assert_eq!(db.transfer_ledger_list().unwrap(), before);
+        assert_eq!(db.terminal_journal_ids().unwrap(), vec!["a".to_string()]);
+        db.set_test_transfer_ledger_write_failure(false).unwrap();
+        db.terminal_journal_commit("a", "terminal").unwrap();
+        assert!(!db.terminal_journal_contains("a").unwrap());
+        assert_eq!(db.transfer_ledger_list().unwrap()[0].1, "terminal");
+        assert!(db.terminal_journal_commit("a", "terminal").is_err());
     }
 
     #[test]
