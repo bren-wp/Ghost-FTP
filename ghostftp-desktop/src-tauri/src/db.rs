@@ -162,6 +162,14 @@ const MIGRATIONS: &[&str] = &[
         payload    TEXT NOT NULL,
         created_ms INTEGER NOT NULL
     ) WITHOUT ROWID;",
+    // v12 — independent, content-verified two-sided sync checkpoints.
+    // The existing one-way sync_state rows remain intact.
+    "CREATE TABLE sync_three_way_baseline (
+        scope       TEXT PRIMARY KEY,
+        revision    TEXT NOT NULL,
+        payload     TEXT NOT NULL,
+        updated_ms  INTEGER NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// A persisted per-file sync record — what the source looked like the last time
@@ -714,6 +722,72 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])?;
         Ok(())
+    }
+
+    /// Read a content-verified checkpoint without treating a corrupt row as absent.
+    pub fn load_three_way_baseline(
+        &self,
+        scope: &str,
+    ) -> Result<Option<crate::sync::three_way::Checkpoint>> {
+        use crate::sync::three_way::{validate_scope, Checkpoint, Snapshot, MAX_BASELINE_BYTES};
+        use rusqlite::OptionalExtension;
+        validate_scope(scope)?;
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT revision, payload FROM sync_three_way_baseline WHERE scope = ?1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(revision, payload)| {
+            anyhow::ensure!(
+                payload.len() <= MAX_BASELINE_BYTES,
+                "three-way baseline exceeds size limit"
+            );
+            let (local, remote): (Snapshot, Snapshot) = serde_json::from_str(&payload)
+                .context("corrupt three-way baseline; refusing to discard history")?;
+            Checkpoint::new(revision, local, remote)
+        })
+        .transpose()
+    }
+
+    /// Store both sides in one SQLite statement. Only a verified equal pair
+    /// can become a checkpoint. Compare-and-swap prevents a stale dry-run
+    /// from replacing a newer checkpoint.
+    pub fn commit_three_way_baseline(
+        &self,
+        scope: &str,
+        expected_revision: Option<&str>,
+        local: crate::sync::three_way::Snapshot,
+        remote: crate::sync::three_way::Snapshot,
+    ) -> Result<crate::sync::three_way::Checkpoint> {
+        use crate::sync::three_way::{validate_scope, Checkpoint, MAX_BASELINE_BYTES};
+        validate_scope(scope)?;
+        let checkpoint = Checkpoint::new(uuid::Uuid::new_v4().to_string(), local, remote)?;
+        let payload = serde_json::to_string(&(&checkpoint.local, &checkpoint.remote))?;
+        anyhow::ensure!(
+            payload.len() <= MAX_BASELINE_BYTES,
+            "three-way baseline exceeds size limit"
+        );
+        let conn = self.conn.lock().unwrap();
+        let changed = match expected_revision {
+            Some(expected) => conn.execute(
+                "UPDATE sync_three_way_baseline SET revision = ?2, payload = ?3, updated_ms = ?4
+                 WHERE scope = ?1 AND revision = ?5",
+                rusqlite::params![scope, checkpoint.revision, payload, now_ms(), expected],
+            )?,
+            None => conn.execute(
+                "INSERT INTO sync_three_way_baseline (scope, revision, payload, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope) DO NOTHING",
+                rusqlite::params![scope, checkpoint.revision, payload, now_ms()],
+            )?,
+        };
+        anyhow::ensure!(
+            changed == 1,
+            "three-way baseline changed; create a new preview"
+        );
+        Ok(checkpoint)
     }
 
     // ---- Command snippets (Plan 11 Phase 4) ----

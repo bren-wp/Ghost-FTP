@@ -1,3 +1,5 @@
+pub mod three_way;
+
 use crate::remotefs::{FileKind, RemoteFs};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

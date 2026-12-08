@@ -1,0 +1,360 @@
+//! Read-only, content-based three-way comparison and durable checkpoints.
+//! No transfer or deletion is authorized by this module. The existing
+//! one-way execution engine remains separate until conditional writes and
+//! conflict resolution can be verified for every supported adapter.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::remotefs::RemoteFs;
+use crate::session::Session;
+
+pub const MAX_BASELINE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 200_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Node {
+    Directory,
+    File { size: u64, sha256: String },
+}
+
+pub type Snapshot = BTreeMap<String, Node>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Checkpoint {
+    pub revision: String,
+    pub local: Snapshot,
+    pub remote: Snapshot,
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn validate_scope(scope: &str) -> Result<()> {
+    anyhow::ensure!(valid_digest(scope), "invalid three-way baseline scope");
+    Ok(())
+}
+
+pub fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
+    anyhow::ensure!(snapshot.len() <= MAX_ENTRIES, "three-way inventory too large");
+    let mut path_bytes = 0usize;
+    for (path, node) in snapshot {
+        path_bytes = path_bytes.saturating_add(path.len());
+        anyhow::ensure!(
+            path_bytes <= MAX_BASELINE_BYTES
+                && !path.contains('\\')
+                && !path.chars().any(char::is_control)
+                && path
+                    .split('/')
+                    .all(|part| !part.is_empty() && !matches!(part, "." | "..")),
+            "invalid three-way inventory path"
+        );
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            anyhow::ensure!(
+                snapshot.get(parent) == Some(&Node::Directory),
+                "three-way inventory lacks a parent directory"
+            );
+        }
+        if let Node::File { sha256, .. } = node {
+            anyhow::ensure!(valid_digest(sha256), "invalid SHA-256 evidence");
+        }
+    }
+    Ok(())
+}
+
+impl Checkpoint {
+    pub fn new(revision: String, local: Snapshot, remote: Snapshot) -> Result<Self> {
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(&revision).is_ok(),
+            "invalid three-way checkpoint revision"
+        );
+        validate_snapshot(&local)?;
+        validate_snapshot(&remote)?;
+        anyhow::ensure!(
+            local == remote,
+            "divergent inventories cannot become a common checkpoint"
+        );
+        Ok(Self {
+            revision,
+            local,
+            remote,
+        })
+    }
+}
+
+/// A candidate copy is not an executable authorization. Deletions and
+/// incompatible path types always require explicit review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Decision {
+    CopyLocalToRemote,
+    CopyRemoteToLocal,
+    ReviewDeletion,
+    Conflict,
+}
+
+pub fn compare(
+    baseline: Option<&Checkpoint>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<BTreeMap<String, Decision>> {
+    validate_snapshot(local)?;
+    validate_snapshot(remote)?;
+    if let Some(base) = baseline {
+        validate_snapshot(&base.local)?;
+        validate_snapshot(&base.remote)?;
+        anyhow::ensure!(base.local == base.remote, "invalid common checkpoint");
+    }
+    let mut paths: BTreeSet<&String> = local.keys().chain(remote.keys()).collect();
+    if let Some(base) = baseline {
+        paths.extend(base.local.keys());
+    }
+    let mut decisions = BTreeMap::new();
+    for path in paths {
+        let l = local.get(path);
+        let r = remote.get(path);
+        if l == r {
+            continue;
+        }
+        let prior = baseline.and_then(|base| base.local.get(path));
+        let decision = match (prior, l, r) {
+            (_, Some(Node::Directory), Some(Node::File { .. }))
+            | (_, Some(Node::File { .. }), Some(Node::Directory)) => Decision::Conflict,
+            (None, Some(_), None) => Decision::CopyLocalToRemote,
+            (None, None, Some(_)) => Decision::CopyRemoteToLocal,
+            (Some(old), None, Some(current)) | (Some(old), Some(current), None) => {
+                if old == current {
+                    Decision::ReviewDeletion
+                } else {
+                    Decision::Conflict
+                }
+            }
+            (Some(old), Some(left), Some(right)) if old == right => {
+                if std::mem::discriminant(old) == std::mem::discriminant(left) {
+                    Decision::CopyLocalToRemote
+                } else {
+                    Decision::Conflict
+                }
+            }
+            (Some(old), Some(left), Some(right)) if old == left => {
+                if std::mem::discriminant(old) == std::mem::discriminant(right) {
+                    Decision::CopyRemoteToLocal
+                } else {
+                    Decision::Conflict
+                }
+            }
+            _ => Decision::Conflict,
+        };
+        decisions.insert(path.clone(), decision);
+    }
+    // A conflicting directory or a proposed directory removal must block
+    // descendant operations, even when those individual paths look copyable.
+    let blocked: BTreeSet<String> = decisions
+        .iter()
+        .filter(|(_, decision)| {
+            matches!(decision, Decision::Conflict | Decision::ReviewDeletion)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    for (path, decision) in &mut decisions {
+        let mut ancestor = path.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if blocked.contains(parent) {
+                *decision = Decision::Conflict;
+                break;
+            }
+            ancestor = parent;
+        }
+    }
+    Ok(decisions)
+}
+
+/// Hash every file using the existing streaming native backend. A failed
+/// read, unsupported backend, or metadata change invalidates the entire
+/// snapshot; never substitute size/mtime for missing content evidence.
+pub async fn capture(
+    fs: &dyn RemoteFs,
+    root: &str,
+    session: Option<&Session>,
+) -> Result<Snapshot> {
+    let before = crate::scan::walk_tree_strict(fs, root).await?;
+    let mut snapshot = Snapshot::new();
+    for path in &before.directories {
+        snapshot.insert(path.clone(), Node::Directory);
+    }
+    for (path, entry) in &before.files {
+        let sha256 = crate::diff::hash_path(session, &entry.absolute)
+            .await
+            .with_context(|| format!("three-way content verification failed for {path}"))?;
+        snapshot.insert(
+            path.clone(),
+            Node::File {
+                size: entry.size,
+                sha256,
+            },
+        );
+    }
+    let after = crate::scan::walk_tree_strict(fs, root).await?;
+    anyhow::ensure!(
+        before.directories == after.directories
+            && before.files.len() == after.files.len()
+            && before.files.iter().all(|(path, a)| {
+                after.files.get(path).is_some_and(|b| {
+                    a.absolute == b.absolute
+                        && a.size == b.size
+                        && a.modified == b.modified
+                        && a.etag == b.etag
+                })
+            }),
+        "three-way inventory changed during content verification"
+    );
+    validate_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+/// Scope checkpoints to an exact caller-verified connection identity and
+/// roots. The caller must invalidate identity on account or endpoint changes.
+pub fn scope(identity: &str, local_root: &str, remote_root: &str) -> Result<String> {
+    anyhow::ensure!(
+        !identity.is_empty() && !local_root.is_empty() && !remote_root.is_empty(),
+        "three-way baseline requires identity and both roots"
+    );
+    let encoded = serde_json::to_vec(&(identity, local_root, remote_root))?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::remotefs::local::LocalFs;
+
+    fn file(bytes: &[u8]) -> Node {
+        Node::File {
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }
+    }
+
+    fn single(bytes: &[u8]) -> Snapshot {
+        BTreeMap::from([("data.txt".into(), file(bytes))])
+    }
+
+    #[test]
+    fn three_way_refuses_ambiguous_changes_and_deletes() {
+        let old = single(b"old");
+        let base = Checkpoint::new(
+            uuid::Uuid::new_v4().to_string(),
+            old.clone(),
+            old.clone(),
+        )
+        .unwrap();
+        let left = single(b"new");
+        let right = single(b"abc");
+        let empty = Snapshot::new();
+        for (local, remote, expected) in [
+            (&left, &old, Decision::CopyLocalToRemote),
+            (&old, &right, Decision::CopyRemoteToLocal),
+            (&left, &right, Decision::Conflict),
+            (&empty, &old, Decision::ReviewDeletion),
+            (&empty, &right, Decision::Conflict),
+            (&left, &empty, Decision::Conflict),
+        ] {
+            assert_eq!(
+                compare(Some(&base), local, remote).unwrap()["data.txt"],
+                expected
+            );
+        }
+        assert!(compare(Some(&base), &left, &left).unwrap().is_empty());
+        assert_eq!(
+            compare(None, &left, &right).unwrap()["data.txt"],
+            Decision::Conflict
+        );
+    }
+
+    #[test]
+    fn parent_conflict_blocks_descendants() {
+        let local = BTreeMap::from([("dir".into(), file(b"user"))]);
+        let remote = BTreeMap::from([
+            ("dir".into(), Node::Directory),
+            ("dir/child".into(), file(b"remote")),
+        ]);
+        let plan = compare(None, &local, &remote).unwrap();
+        assert_eq!(plan["dir"], Decision::Conflict);
+        assert_eq!(plan["dir/child"], Decision::Conflict);
+    }
+
+    #[tokio::test]
+    async fn native_capture_and_sqlite_checkpoint_survive_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-three-way-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(local.join("data.txt"), b"old").unwrap();
+        std::fs::write(remote.join("data.txt"), b"old").unwrap();
+        let local_root = local.to_str().unwrap();
+        let remote_root = remote.to_str().unwrap();
+        let scope = scope("test-identity", local_root, remote_root).unwrap();
+        let first = capture(&LocalFs, local_root, None).await.unwrap();
+        let second = capture(&LocalFs, remote_root, None).await.unwrap();
+        let database = root.join("ghostftp.db");
+        let revision = {
+            let db = Db::open(&database).unwrap();
+            db.upsert_sync_state("old-pair", "existing.txt", 3, 1, None, 1)
+                .unwrap();
+            db.commit_three_way_baseline(&scope, None, first.clone(), second.clone())
+                .unwrap()
+                .revision
+        };
+        {
+            let db = Db::open(&database).unwrap();
+            let base = db.load_three_way_baseline(&scope).unwrap().unwrap();
+            assert_eq!(base.revision, revision);
+            assert!(db
+                .commit_three_way_baseline(&scope, None, first.clone(), second.clone())
+                .is_err());
+            assert!(db
+                .commit_three_way_baseline(
+                    &scope,
+                    Some(&revision),
+                    first.clone(),
+                    single(b"new"),
+                )
+                .is_err());
+            std::fs::write(local.join("data.txt"), b"new").unwrap();
+            std::fs::write(remote.join("data.txt"), b"abc").unwrap();
+            let l = capture(&LocalFs, local_root, None).await.unwrap();
+            let r = capture(&LocalFs, remote_root, None).await.unwrap();
+            assert_eq!(
+                compare(Some(&base), &l, &r).unwrap()["data.txt"],
+                Decision::Conflict
+            );
+            assert_eq!(
+                db.load_three_way_baseline(&scope).unwrap().unwrap(),
+                base
+            );
+            assert_eq!(db.load_sync_state("old-pair").unwrap().len(), 1);
+            let fresh = db
+                .commit_three_way_baseline(&scope, Some(&revision), l.clone(), l)
+                .unwrap();
+            assert_ne!(fresh.revision, revision);
+            assert!(db
+                .commit_three_way_baseline(&scope, Some(&revision), first, second)
+                .is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
