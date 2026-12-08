@@ -34,3 +34,7 @@ cargo test -p ghostftp --test protocol_e2e --locked opt_in_real_over_four_gib_pa
 - Confirm signed-distribution provenance, package install/uninstall and accessibility on target operating systems. Ordinary CI artifacts are not a substitute for this physical acceptance.
 
 The Preview release remains gated on independently passing required CI checks, especially the npm development-dependency security policy tracked at [#299](https://github.com/bren-wp/Ghost-FTP/issues/299).
+
+## v1.0.1 candidate — extended real-socket matrix
+
+The default real-protocol matrix now requests 1/4/8/16/32 independent sessions for FTP, explicit FTPS and SFTP on Linux, and FTP on Windows. Each worker uploads and downloads 1 MiB + 17 bytes using the existing streaming SHA-256 comparison, and the 16 MiB + 17-byte single-worker case remains. Test-only passive port pools and localhost SSH admission limits accommodate the larger matrix; production protocol configuration is unchanged. This tests 61 roundtrips per protocol per matrix (plus the 16 MiB case), not the desktop transfer manager at 32 concurrent jobs. Exact-head results pending. The physical >4 GiB test remains opt-in.

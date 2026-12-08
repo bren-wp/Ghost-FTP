@@ -100,6 +100,8 @@ jobs:
           KbdInteractiveAuthentication no
           PubkeyAuthentication yes
           UsePAM no
+          # Disposable loopback fixture: admit all 32 simultaneous handshakes.
+          MaxStartups 64:30:128
           PermitRootLogin no
           AllowUsers ghostftp_e2e
           Subsystem sftp internal-sftp
@@ -177,7 +179,8 @@ jobs:
                   return path
 
           handler = FTPHandler if mode == "ftp" else DosListHandler
-          handler.passive_ports = range(30000, 30010)
+          # Isolated fixture ports for 32 simultaneous data channels and TIME_WAIT.
+          handler.passive_ports = range(30000, 30200)
           port = {"ftp": 2121, "dos-list": 2123, "dos-invalid": 2124, "dos-no-a": 2125}[mode]
 
           handler.authorizer = authorizer
@@ -236,7 +239,7 @@ jobs:
           write_enable=YES
           local_root=/home/$USERNAME
           pam_service_name=vsftpd
-          # Eight independent workers continuously open and close protected
+          # Up to 32 independent workers continuously open and close protected
           # data sockets. Ten passive ports are insufficient once old sockets
           # linger in CLOSE_WAIT/TIME_WAIT and can trigger cross-session port
           # reuse under load. Allocate a dedicated, non-overlapping test range.
@@ -375,7 +378,7 @@ jobs:
           echo "Full real FTP/FTPS/SFTP security and protocol E2E suite"
           cargo test -p ghostftp --test protocol_e2e --locked -- --test-threads=1 --nocapture
 
-          # Repeat the independently isolated 1/4/8-worker FULL SHA-256 matrix
+          # Repeat the independently isolated 1/4/8/16/32-worker FULL SHA-256 matrix
           # twice more (three total). This case is idempotent and uses unique
           # remote paths on each run, unlike the stateful host-key mutation.
           # A data-channel TLS failure at any worker still fails the release.
@@ -438,7 +441,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force ghostftp-desktop/dist | Out-Null
           Set-Content ghostftp-desktop/dist/index.html '<!doctype html><html><body></body></html>'
-      - name: Real FTP transfer safety and 1/4/8 parallel SHA-256 integrity on Windows
+      - name: Real FTP transfer safety and 1/4/8/16/32 parallel SHA-256 integrity on Windows
         working-directory: ghostftp-desktop/src-tauri
         shell: pwsh
         run: |
@@ -475,7 +478,7 @@ jobs:
               Write-Output "Windows network transfer E2E attempt $attempt/2"
               cargo test -p ghostftp --test protocol_e2e --locked real_windows_ftp_roundtrip -- --exact --nocapture
               if ($LASTEXITCODE -ne 0) { throw "Windows FTP E2E failed in attempt $attempt" }
-              Write-Output "Windows 1/4/8 simultaneous FTP data-channel SHA-256 roundtrip attempt $attempt/2"
+              Write-Output "Windows 1/4/8/16/32 simultaneous FTP data-channel SHA-256 roundtrip attempt $attempt/2"
               cargo test -p ghostftp --test protocol_e2e --locked real_windows_concurrent_ftp_roundtrips -- --exact --nocapture
               if ($LASTEXITCODE -ne 0) { throw "Windows FTP parallel integrity E2E failed in attempt $attempt" }
             }

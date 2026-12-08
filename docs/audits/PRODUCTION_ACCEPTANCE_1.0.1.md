@@ -109,3 +109,6 @@ The follow-up database guard makes ordinary ledger upserts refuse a journaled ID
 
 ### Transfer startup fail-closed admission
 Inspect all persisted ledger rows before normalizing or pruning. Unreadable/unsupported rows, a failed ledger read or failed normalization/collection stop new transfer and scheduler admission, retry attachment and update maintenance for this manager lifetime. Preserve invalid records, never interpret missing history as an empty healthy queue. Regression extends unreadable/future schema coverage and injects failed startup normalization, verifies original SQLite rows and blocked admission, then a healthy reopen. This is a conservative availability tradeoff, not authenticated terminal replay or an independent OS service.
+
+### Real protocol stress extension
+Extended existing authenticated loopback network roundtrips from 1/4/8 to 1/4/8/16/32 independent workers, with full SHA-256 and length checks on Linux FTP/FTPS/SFTP and Windows FTP. Increased only disposable fixture capacity; no security policy bypass. Real full-queue 32-job test, actual 10,000-file transfer, >4 GiB opt-in, physical disk/network interruption and native service remain unverified.
