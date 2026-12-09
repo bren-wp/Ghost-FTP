@@ -2399,9 +2399,22 @@ pub async fn sync_execute(
         .map_err(err)
 }
 
-/// Queue a sync plan's copies through the transfer engine (overwriting the
-/// destination — the user confirmed the plan). Mirror deletes require every
-/// queued copy to finish successfully before any destructive operation.
+/// A missing destination was never approved for replacement. Preserve a file
+/// that appears after the preview instead of silently turning a create into
+/// an overwrite. Existing one-way replacement semantics remain unchanged.
+fn sync_copy_policy(reason: sync::SyncReason) -> crate::transfer::OverwritePolicy {
+    match reason {
+        sync::SyncReason::Missing => crate::transfer::OverwritePolicy::Skip,
+        sync::SyncReason::Newer | sync::SyncReason::SizeChanged | sync::SyncReason::Edited => {
+            crate::transfer::OverwritePolicy::Overwrite
+        }
+    }
+}
+
+/// Queue a sync plan's copies through the transfer engine. Mirror deletes
+/// require every queued copy to finish successfully before any destructive
+/// operation. The no-replacement policy preserves local destinations; remote
+/// backends without atomic conditional promotion still have a race window.
 /// Shared by the `sync_execute` Tauri command and the Agent Bridge's
 /// `ghostftp_sync`, so both paths behave identically.
 pub(crate) async fn execute_sync_plan(
@@ -2419,9 +2432,9 @@ pub(crate) async fn execute_sync_plan(
     let remote_fs = fs_for_session(&session);
 
     let mut ids = Vec::new();
-    let policy = crate::transfer::OverwritePolicy::Overwrite;
 
     for copy in plan.copies {
+        let policy = sync_copy_policy(copy.reason);
         let dest_parent = parent_of(&copy.destination_path);
         let id = match plan.direction {
             SyncDirection::LocalToRemote => {
@@ -2994,6 +3007,24 @@ pub async fn bridge_register_mcp(url: String, token: String) -> Result<String, S
     Err(format!(
         "Couldn't register the MCP server automatically. Make sure Claude Code is installed and on your PATH. {last_err}"
     ))
+}
+
+#[cfg(test)]
+mod sync_copy_policy_tests {
+    use super::sync_copy_policy;
+    use crate::{sync::SyncReason, transfer::OverwritePolicy};
+
+    #[test]
+    fn missing_destination_never_authorizes_replacement() {
+        assert_eq!(sync_copy_policy(SyncReason::Missing), OverwritePolicy::Skip);
+    }
+
+    #[test]
+    fn reviewed_existing_one_way_copies_keep_their_legacy_policy() {
+        for reason in [SyncReason::Newer, SyncReason::SizeChanged, SyncReason::Edited] {
+            assert_eq!(sync_copy_policy(reason), OverwritePolicy::Overwrite);
+        }
+    }
 }
 
 #[cfg(test)]
