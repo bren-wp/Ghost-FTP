@@ -12,18 +12,7 @@ case "$MODE" in push|schedule|successful-release|release-edited|manual) ;; *) ex
 # Explicitly known historical editions may have disappeared from public inventory.
 # Only paired HTTP 404 responses are quarantined. No missing current/predecessor,
 # inconsistent remote state or transport/permission error can use this exception.
-is_not_found() {
-  local diagnostic='gh: Not Found (HTTP 404)' body
-  # gh api may emit its JSON response body on stdout immediately followed
-  # by the diagnostic on stderr (without a separating newline).
-  if [ "$1" = "$diagnostic" ]; then return 0; fi
-  [[ "$1" == *"$diagnostic" ]] || return 1
-  body="${1%"$diagnostic"}"
-  # Accept exactly one genuine 404 response object; never hide a conflicting
-  # status, authorization failure, malformed payload or unrelated output.
-  jq -es 'length == 1 and (.[0] | type == "object" and .message == "Not Found" and (.status == "404" or .status == 404))' \
-    <<< "$body" >/dev/null 2>&1
-}
+source .github/scripts/github-optional-object.sh
 
 historical_available() {
   local tag="$1" tag_result release_result tag_missing=false release_missing=false
