@@ -4895,6 +4895,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio::io::AsyncReadExt;
 
@@ -4911,6 +4912,12 @@ impl TransferManager {
             .await
             .with_context(|| format!("stat {}", local_path.display()))?;
         let size = meta.len();
+        // Multipart completion on this adapter does not carry a create-only
+        // condition. Never fall back to an unconditional write for Skip/Rename.
+        anyhow::ensure!(
+            allow_replace || size <= 16 * 1024 * 1024,
+            "Conditional object upload exceeds the supported single-put size"
+        );
         let mut file = tokio::fs::File::open(local_path)
             .await
             .with_context(|| format!("open {}", local_path.display()))?;
@@ -4920,11 +4927,15 @@ impl TransferManager {
             let mut buf = Vec::with_capacity(size as usize);
             (&mut file).take(size + 1).read_to_end(&mut buf).await?;
             require_exact_upload_length(size, buf.len() as u64)?;
-            session
-                .store
-                .put(&p, bytes::Bytes::from(buf).into())
-                .await
-                .with_context(|| format!("s3 put {key}"))?;
+            self.checkpoint(id, 0).await?;
+            put_object_with_policy(
+                session.store.as_ref(),
+                &p,
+                bytes::Bytes::from(buf),
+                allow_replace,
+            )
+            .await
+            .with_context(|| format!("object put {key}"))?;
             self.update(id, |t| t.transferred = size).await;
             if let Some(t) = self.get(id).await {
                 let _ = app.emit("transfer://progress", &t);
@@ -5952,6 +5963,32 @@ async fn webdav_head(session: &Arc<WebdavSession>, path: &str) -> Result<(u64, b
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((size, true))
+}
+
+/// The destination existence probe is advisory; enforce the actual condition
+/// at the object-store service. Unsupported conditional puts fail closed.
+async fn put_object_with_policy(
+    store: &dyn object_store::ObjectStore,
+    path: &object_store::path::Path,
+    bytes: bytes::Bytes,
+    allow_replace: bool,
+) -> Result<()> {
+    let mode = if allow_replace {
+        object_store::PutMode::Overwrite
+    } else {
+        object_store::PutMode::Create
+    };
+    store
+        .put_opts(
+            path,
+            bytes.into(),
+            object_store::PutOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 async fn object_exists_fail_closed(
@@ -7001,7 +7038,7 @@ async fn dispatch_upload(
                 .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
         Session::Object(obj) => {
-            mgr.run_object_upload(id, obj.clone(), local, final_remote, app)
+            mgr.run_object_upload(id, obj.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Webdav(dav) => {

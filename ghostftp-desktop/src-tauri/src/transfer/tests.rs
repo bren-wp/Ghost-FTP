@@ -19,6 +19,43 @@ async fn reviewed_download_rejects_same_length_wrong_content_before_promotion() 
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+#[tokio::test]
+async fn conditional_object_upload_preserves_a_concurrent_destination() {
+    use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+    let store = InMemory::new();
+    let path = Path::from("sync/report.txt");
+    assert!(matches!(
+        store.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    // Simulate a competing writer after the absence check.
+    store
+        .put(&path, bytes::Bytes::from_static(b"concurrent").into())
+        .await
+        .unwrap();
+    assert!(
+        put_object_with_policy(&store, &path, bytes::Bytes::from_static(b"reviewed"), false)
+            .await
+            .is_err()
+    );
+    let actual = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"concurrent");
+
+    let new_path = Path::from("sync/new.txt");
+    put_object_with_policy(&store, &new_path, bytes::Bytes::from_static(b"new"), false)
+        .await
+        .unwrap();
+    let actual = store.get(&new_path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"new");
+
+    put_object_with_policy(&store, &path, bytes::Bytes::from_static(b"explicit"), true)
+        .await
+        .unwrap();
+    let actual = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"explicit");
+}
+
 #[test]
 fn agent_delta_completion_checks_remote_size_and_reused_bytes() {
     assert!(verify_agent_delta_upload_completion(1000, 800, 800, 1000, 1000).is_ok());
