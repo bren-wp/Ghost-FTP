@@ -193,6 +193,15 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (intent_id, path),
         CHECK ((transfer_id IS NULL) = (confirmed_proof IS NULL))
     ) WITHOUT ROWID;",
+    // v15 — immutable completed-batch archives. Preserve the exact source
+    // records and authenticate them before removing active journal rows.
+    "CREATE TABLE sync_download_archive (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX sync_download_archive_scope_idx ON sync_download_archive(scope);",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -207,6 +216,9 @@ pub(crate) struct SyncDownloadIntent {
 }
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
+const MAX_SYNC_ACTIVE_ROWS: usize = 8192;
+const MAX_SYNC_ARCHIVE_ROWS: usize = 8192;
+const MAX_SYNC_ARCHIVE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Hash the complete ordered journal and baseline state, including revision
 /// and exact inventory payload. The digest lives outside SQLite, in the vault.
@@ -216,7 +228,7 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
-    digest.update(b"ghostftp-sync-journal-witness-v2");
+    digest.update(b"ghostftp-sync-journal-witness-v3");
     digest.update(scope.as_bytes());
     let baseline: Option<(String, String)> = conn
         .query_row(
@@ -259,7 +271,10 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
         let mut rows = stmt.query([scope])?;
         while let Some(row) = rows.next()? {
             count += 1;
-            anyhow::ensure!(count <= 8192, "Synchronization journal capacity reached");
+            anyhow::ensure!(
+                count <= MAX_SYNC_ACTIVE_ROWS,
+                "Synchronization journal capacity reached"
+            );
             let values: [Option<String>; 5] = [
                 row.get(0)?,
                 row.get(1)?,
@@ -276,7 +291,28 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
             digest.update(bytes);
         }
     }
-    Ok((has_baseline || count > 0).then(|| format!("{:x}", digest.finalize())))
+    let mut stmt = conn.prepare(
+        "SELECT id, payload, proof FROM sync_download_archive WHERE scope = ?1 ORDER BY id",
+    )?;
+    let mut rows = stmt.query([scope])?;
+    let mut archived = 0usize;
+    while let Some(row) = rows.next()? {
+        archived += 1;
+        let id: String = row.get(0)?;
+        let payload: String = row.get(1)?;
+        let proof: String = row.get(2)?;
+        anyhow::ensure!(
+            archived <= MAX_SYNC_ARCHIVE_ROWS
+                && uuid::Uuid::parse_str(&id).is_ok()
+                && payload.len() <= MAX_SYNC_ARCHIVE_BYTES
+                && proof.len() <= 4096,
+            "Invalid or oversized synchronization archive"
+        );
+        let bytes = serde_json::to_vec(&("archive", id, payload, proof))?;
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok((has_baseline || count > 0 || archived > 0).then(|| format!("{:x}", digest.finalize())))
 }
 
 fn sync_snapshot_digest(snapshot: &crate::sync::three_way::Snapshot) -> Result<String> {
@@ -1029,6 +1065,102 @@ impl Db {
         Ok(pending)
     }
 
+    /// Move only completed batches into authenticated, immutable archives.
+    /// Caller holds an immediate SQLite transaction and has verified the
+    /// independent witness. Archive publication and active-row removal are
+    /// one SQL transaction; no filesystem or remote deletion is performed.
+    fn archive_completed_sync_downloads(&self, conn: &Connection, scope: &str) -> Result<()> {
+        let archived: usize = conn.query_row(
+            "SELECT count(*) FROM sync_download_archive WHERE scope = ?1",
+            [scope],
+            |row| row.get(0),
+        )?;
+        let limit = MAX_SYNC_ARCHIVE_ROWS.saturating_sub(archived).min(64);
+        if limit == 0 {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, payload, proof, completion_revision, completion_proof, created_ms
+             FROM sync_download_journal WHERE scope = ?1 AND completion_revision IS NOT NULL
+             ORDER BY created_ms, id LIMIT ?2",
+        )?;
+        let batches = stmt
+            .query_map(rusqlite::params![scope, limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for batch in batches {
+            let mut stmt = conn.prepare(
+                "SELECT path, prepared_proof, transfer_id, confirmed_proof
+                 FROM sync_download_file WHERE intent_id = ?1 ORDER BY path",
+            )?;
+            let files = stmt
+                .query_map([&batch.0], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            anyhow::ensure!(
+                !files.is_empty()
+                    && files.len() <= 32
+                    && files.iter().all(|file| file.2.is_some() && file.3.is_some()),
+                "Completed synchronization batch lacks file evidence"
+            );
+            let payload = serde_json::to_string(&(
+                "ghostftp-sync-download-archive-v1",
+                self.recovery_scope()?,
+                scope,
+                &batch,
+                &files,
+            ))?;
+            anyhow::ensure!(
+                payload.len() <= MAX_SYNC_ARCHIVE_BYTES,
+                "Synchronization archive exceeds size limit"
+            );
+            let proof = crate::transfer::seal_sync_journal(payload.as_bytes())?;
+            conn.execute(
+                "INSERT INTO sync_download_archive (id, scope, payload, proof)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![batch.0, scope, payload, proof],
+            )?;
+            let stored: (String, String) = conn.query_row(
+                "SELECT payload, proof FROM sync_download_archive WHERE id = ?1",
+                [&batch.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                stored.0 == payload && stored.1 == proof,
+                "Synchronization archive readback mismatch"
+            );
+            crate::transfer::verify_sync_journal(stored.0.as_bytes(), &stored.1)?;
+            let removed_files = conn.execute(
+                "DELETE FROM sync_download_file WHERE intent_id = ?1",
+                [&batch.0],
+            )?;
+            anyhow::ensure!(removed_files == files.len(), "Archive file count mismatch");
+            let removed = conn.execute(
+                "DELETE FROM sync_download_journal WHERE id = ?1 AND scope = ?2
+                 AND completion_revision IS NOT NULL",
+                rusqlite::params![batch.0, scope],
+            )?;
+            anyhow::ensure!(removed == 1, "Archive batch changed");
+        }
+        Ok(())
+    }
+
     /// Persist authenticated intent before any reviewed transfer is queued.
     /// No recovery admission is issued; interrupted runs need fresh review.
     pub(crate) fn begin_sync_download(
@@ -1091,6 +1223,26 @@ impl Db {
         anyhow::ensure!(
             current == reviewed.baseline_revision,
             "Synchronization baseline changed; compare again"
+        );
+        self.archive_completed_sync_downloads(&tx, scope)?;
+        // Reserve room for the entire batch before starting any transfer.
+        // Count every pending batch's remaining capacity as well.
+        let (active, pending): (usize, usize) = tx.query_row(
+            "SELECT
+                 (SELECT count(*) FROM sync_download_journal WHERE scope = ?1)
+                 + (SELECT count(*) FROM sync_download_file f
+                    JOIN sync_download_journal j ON j.id = f.intent_id WHERE j.scope = ?1),
+                 (SELECT count(*) FROM sync_download_journal
+                    WHERE scope = ?1 AND completion_revision IS NULL)",
+            [scope],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(
+            active
+                .saturating_add(pending.saturating_mul(32))
+                .saturating_add(paths.len() + 1)
+                <= MAX_SYNC_ACTIVE_ROWS,
+            "Synchronization journal capacity reached before transfer"
         );
         tx.execute(
             "INSERT INTO sync_download_journal (id, scope, payload, proof, created_ms)
@@ -3313,6 +3465,28 @@ mod tests {
             "stale baseline must roll back completion"
         );
         assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 1);
+        // Archival must leave pending evidence untouched and retain the exact
+        // completed intent, receipt and file proofs in the witnessed archive.
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            db.verify_sync_witness(&tx, &scope).unwrap();
+            db.archive_completed_sync_downloads(&tx, &scope).unwrap();
+            let archived: String = tx
+                .query_row(
+                    "SELECT payload FROM sync_download_archive WHERE id = ?1",
+                    [&intent.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(archived.contains("data.txt"));
+            assert!(archived.contains(&checkpoint.revision));
+            db.publish_sync_witness(&tx, &scope).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 1);
         let next_scope = "b".repeat(64);
         let reviewed = preview(&next_scope, "session", None, &local, &remote).unwrap();
         let tampered = db
@@ -3339,7 +3513,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "UPDATE sync_download_journal SET completion_proof = 'tampered' WHERE id = ?1",
+                "UPDATE sync_download_archive SET proof = 'tampered' WHERE id = ?1",
                 [&intent.id],
             )
             .unwrap();
@@ -3355,6 +3529,11 @@ mod tests {
             .lock()
             .unwrap()
             .execute("DELETE FROM sync_download_journal", [])
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM sync_download_archive", [])
             .unwrap();
         assert!(db.verify_sync_download_journal(&scope).is_err());
         drop(db);
