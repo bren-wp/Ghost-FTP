@@ -38,7 +38,11 @@ def main():
     port = int(os.environ.get("GHOSTFTP_E2E_FTP_PORT", "2121"))
     if not 1024 <= port <= 65535:
         raise ValueError("Invalid unprivileged FTP test port")
-    server = FTPServer(("127.0.0.1", port), LoopbackFTPHandler)
+    # The matrix opens 32 independent control connections in a burst, with
+    # additional passive data sockets. Give the Windows listen queue ample
+    # headroom without changing the client or reducing tested concurrency.
+    server = FTPServer(("127.0.0.1", port), LoopbackFTPHandler, backlog=256)
+    print(f"Windows FTP fixture listening on 127.0.0.1:{port} (backlog=256)", flush=True)
     server.serve_forever(timeout=0.25, blocking=True)
 
 
