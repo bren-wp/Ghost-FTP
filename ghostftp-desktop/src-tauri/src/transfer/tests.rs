@@ -145,11 +145,9 @@ async fn reviewed_object_payload_is_immutable_and_preserves_concurrent_destinati
         .put(&occupied, bytes::Bytes::from_static(b"concurrent").into())
         .await
         .unwrap();
-    assert!(
-        put_object_with_policy(&store, &occupied, bytes, false)
-            .await
-            .is_err()
-    );
+    assert!(put_object_with_policy(&store, &occupied, bytes, false)
+        .await
+        .is_err());
     assert_eq!(
         store
             .get(&occupied)
