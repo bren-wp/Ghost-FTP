@@ -27,13 +27,18 @@ fn webdav_nonreplacement_put_carries_server_precondition() {
         .build()
         .unwrap();
     assert_eq!(
-        create.headers().get(reqwest::header::IF_NONE_MATCH).unwrap(),
+        create
+            .headers()
+            .get(reqwest::header::IF_NONE_MATCH)
+            .unwrap(),
         "*"
     );
     let overwrite = webdav_upload_precondition(client.put(url), true)
         .build()
         .unwrap();
-    assert!(!overwrite.headers().contains_key(reqwest::header::IF_NONE_MATCH));
+    assert!(!overwrite
+        .headers()
+        .contains_key(reqwest::header::IF_NONE_MATCH));
 }
 
 #[test]
