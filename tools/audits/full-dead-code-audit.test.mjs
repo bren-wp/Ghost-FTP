@@ -98,3 +98,34 @@ test("obsolete mock server automation remains prohibited", () => {
   const old = walk(scriptsDir).filter(p => /\.(?:mjs|js)$/.test(p) && /npm[^\n]*dev:mock/.test(fs.readFileSync(p, "utf8")));
   assert.deepEqual(old, []);
 });
+
+test("PHP and native source references protect operational scripts from false positives", () => temporary((root, put) => {
+  put("tools/helper.sh", "#!/bin/sh\nexit 0\n");
+  put("tools/native-only.py", "print(1)");
+  put("update.ghostftp.com/catalog.php", "<?php /* tools/helper.sh */");
+  put("tools/native.c", "/* tools/native-only.py */");
+  const report = audit(root);
+  assert.equal(report.counts.php, 1);
+  assert.deepEqual(report.candidateFiles.operationalScripts, []);
+}));
+
+test("stacked Rust test attributes remain harness entrypoints", () => {
+  const source = [
+    "#[test]", "#[ignore = \"native vault fixture\"]", "fn nativeAnchor() {}",
+    "fn unusedProduction() {}", "#[tokio::test(flavor = \"multi_thread\")]",
+    "#[ignore]", "async fn asyncFixture() {}", "fn anotherProduction() {}",
+  ].join("\n");
+  assert.deepEqual(privateSymbolCandidates([["src/lib.rs", source]], "rust").map(x => x.name),
+    ["unusedProduction", "anotherProduction"]);
+});
+
+test("only Python tests covered by explicit CI discovery are classified as entrypoints", () => temporary((root, put) => {
+  put(".github/workflows/quality.yml", "steps:\n  - run: python3 -m unittest discover -s tools/recovery-vm -p 'test_*.py'\n");
+  put("tools/recovery-vm/test_safety.py", "import unittest");
+  put("tools/recovery-vm/helper.py", "print(1)");
+  put("tools/other/test_orphan.py", "import unittest");
+  const report = audit(root);
+  assert.deepEqual(report.discoveredTestEntrypoints, ["tools/recovery-vm/test_safety.py"]);
+  assert.deepEqual(report.candidateFiles.operationalScripts,
+    ["tools/other/test_orphan.py", "tools/recovery-vm/helper.py"]);
+}));

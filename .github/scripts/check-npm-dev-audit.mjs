@@ -27,6 +27,16 @@ execFileSync(process.execPath, [
 ], { stdio: "inherit", timeout: 15000 });
 
 const result = evaluateNpmDevAudit(audit, lock);
+// Report every remaining advisory, including moderate/low ones that do not
+// block the existing severity policy. Do not equate that policy with zero findings.
+const findings = Object.entries(audit.vulnerabilities).map(([name, finding]) => ({
+  package: name, severity: finding.severity,
+  advisoryIds: (Array.isArray(finding.via) ? finding.via : [])
+    .filter(via => via && typeof via === "object")
+    .map(via => typeof via.source === "number" ? via.source : null)
+    .filter(id => id !== null),
+}));
+console.log("npm audit remaining findings: " + JSON.stringify(findings));
 if (result.affected.length === 0) {
   console.log("npm dev audit policy OK: no high/critical development vulnerabilities.");
 } else {

@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           node --test .github/scripts/check-release-channel.test.mjs .github/scripts/check-release-governance.test.mjs .github/scripts/check-release-index.test.mjs .github/scripts/check-client-only-contract.test.mjs .github/scripts/validate-release-assets.test.mjs .github/scripts/check-release-package-formats.test.mjs
-          node --test .github/scripts/check-preview-metadata-runtime.test.mjs
+          node --test .github/scripts/check-preview-metadata-runtime.test.mjs .github/scripts/github-optional-object.test.mjs
           node .github/scripts/check-release-channel.mjs
 
       - name: Version consistency and progression
@@ -72,8 +72,10 @@ jobs:
               # allow rewriting a published/immutable version or skipping lineage.
               test "$PREVIOUS_SOURCE_VERSION" = "$PREVIOUS_PUBLISHED_VERSION"
               test "$PREVIOUS_PUBLISHED_VERSION" != "$CURRENT_VERSION"
-              if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$CURRENT_VERSION" >/dev/null 2>&1 ||
-                 gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$CURRENT_VERSION" >/dev/null 2>&1; then
+              source .github/scripts/github-optional-object.sh
+              EXISTING_TAG="$(github_optional_object "repos/$GITHUB_REPOSITORY/git/ref/tags/v$CURRENT_VERSION")"
+              EXISTING_RELEASE="$(github_optional_object "repos/$GITHUB_REPOSITORY/releases/tags/v$CURRENT_VERSION")"
+              if [ "$EXISTING_TAG" != null ] || [ "$EXISTING_RELEASE" != null ]; then
                 echo "::error::Refusing another PR for an already tagged/published version."
                 exit 1
               fi
@@ -166,16 +168,14 @@ jobs:
           set -euo pipefail
           VERSION="$(node -p 'require("./version.json").version')"
           PREVIOUS="$(node -p 'require("./version.json").previousPublishedVersion')"
-          # gh may print a 404 JSON response even when no tag exists.
-          # Parse the full body, accepting only a genuine 404 as "not tagged".
-          TAG_RESPONSE="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" 2>/dev/null || true)"
-          TAG_SHA="$(printf '%s' "$TAG_RESPONSE" | jq -r '
+          source .github/scripts/github-optional-object.sh
+          TAG_RESPONSE="$(github_optional_object "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION")"
+          TAG_SHA="$(jq -r --arg ref "refs/tags/v$VERSION" '
             if . == null then ""
-            elif ((.status | tostring) == "404") or .message == "Not Found" then ""
-            elif (.object.sha | type) == "string" then .object.sha
+            elif .ref == $ref and (.object.sha | type) == "string" and (.object.sha | test("^[a-f0-9]{40}$")) then .object.sha
             else error("Cannot verify remote tag reference")
             end
-          ')"
+          ' <<< "$TAG_RESPONSE")"
           if [ -n "$TAG_SHA" ] && [ "$TAG_SHA" != "$SOURCE_SHA" ]; then
             echo "::error::Immutable tag v$VERSION already points at $TAG_SHA; this source is $SOURCE_SHA. Advance version.json without changing the existing tag."
             exit 1

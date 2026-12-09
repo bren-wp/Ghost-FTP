@@ -12,7 +12,6 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const ignoredDirs = new Set([".git", "node_modules", ".gradle", ".build", "build", "target", "dist", ".idea", "coverage"]);
 const posix = (value) => value.replaceAll("\\", "/");
-const fromRoot = (file) => posix(path.relative(root, file));
 
 export function walk(directory) {
   if (!fs.existsSync(directory)) return [];
@@ -98,6 +97,19 @@ export function rustTestModuleRanges(source) {
  * a proof of unreachability: reflection, callbacks, build tags, macros and
  * selectors are deliberate blind spots. Preserve platform entrypoints.
  */
+function hasRustTestAttribute(source, offset) {
+  // Walk backwards through the adjacent attribute stack. Stop at any
+  // production statement, so an earlier test cannot hide a later function.
+  const lines = source.slice(0, offset).trimEnd().split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    if (!/^#\[[^\]\n]*\]$/.test(line)) break;
+    if (/^#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test(?:\s*\([^\]\n]*\))?)\s*\]$/.test(line)) return true;
+  }
+  return false;
+}
+
 export function privateSymbolCandidates(entries, language, external = []) {
   const patterns = {
 
@@ -109,25 +121,32 @@ export function privateSymbolCandidates(entries, language, external = []) {
   };
   const pattern = patterns[language];
   if (!pattern) throw new Error("Unknown symbol audit language: " + language);
-  const referents = [...entries, ...external].map(([, code]) => code).join("\n");
+  // Count whole identifiers in a single pass rather than rescanning the
+  // combined repository source for every private function.
+  const names = new Set(entries.flatMap(([, code]) =>
+    [...code.matchAll(pattern)].map(m => m[1] || m[2])));
+  const occurrences = new Map();
+  for (const [, code] of [...entries, ...external]) {
+    for (const match of code.matchAll(/\b\w+\b/g)) {
+      const name = match[0];
+      if (names.has(name)) occurrences.set(name, Math.min(2, (occurrences.get(name) || 0) + 1));
+    }
+  }
   const testRanges = language === "rust"
     ? new Map(entries.map(([file, source]) => [file, rustTestModuleRanges(source)]))
     : new Map();
   const reserved = new Set(["init", "main", "body"]);
   return entries.flatMap(([file, source]) => [...source.matchAll(pattern)]
     .filter((m) => !reserved.has(m[1] || m[2]))
-    // Exclude only Rust functions INSIDE a cfg(test) module or with an
-    // immediately adjacent test attribute. Do not suppress later production
-    // functions in the same Rust source file.
+    // Inspect the entire contiguous attribute stack, including #[ignore]
+    // between #[test] and fn. Never classify harness entrypoints as dead.
     .filter((m) => language !== "rust" ||
       (!(testRanges.get(file) || []).some(([start, end]) =>
         m.index >= start && m.index < end) &&
-       !/#\[\s*(?:cfg\(test\)|(?:tokio::)?test)\s*\]\s*$/.test(
-         source.slice(Math.max(0, m.index - 160), m.index))))
+       !hasRustTestAttribute(source, m.index)))
     .filter((m) => {
       const name = m[1] || m[2];
-      const occurrences = referents.match(new RegExp("\\b" + name + "\\b", "g")) || [];
-      return occurrences.length === 1;
+      return occurrences.get(name) === 1;
     }).map((m) => ({
       file,
       name: m[1] || m[2],
@@ -160,12 +179,24 @@ export function audit(directory = root) {
   const scripts = files.filter((p) => /\.(?:sh|mjs|py)$/.test(p) &&
     [".github/scripts/", "ghostftp-desktop/scripts/", "updates/scripts/", "tools/"]
       .some((prefix) => p.startsWith(inside(prefix))));
-  const refs = files.filter((p) => /\.(?:md|mjs|js|json|yaml|yml|sh|py|kts|rs|kt|ts|tsx)$/.test(p))
+  const refs = files.filter((p) => /\.(?:md|mjs|js|json|yaml|yml|sh|py|kts|rs|kt|ts|tsx|php|html|css|go|c|h|toml)$/.test(p))
     .map((p) => [posix(path.relative(directory, p)), fs.readFileSync(p, "utf8")]);
+  // unittest discover loads test_*.py by convention, not filename
+  // references. Recognize actual CI discovery commands for each directory.
+  const discoveredTestDirs = new Set(refs
+    .filter(([file]) => /^\.github\/workflows\/.*\.ya?ml$/.test(file))
+    .flatMap(([, text]) => [...text.matchAll(
+      /^\s*(?:(?:-\s*)?run:\s*)?python3?\s+-m\s+unittest\s+discover\s+-s\s+([A-Za-z0-9_./-]+)\s+-p\s+['"]test_\*\.py['"]\s*$/gm
+    )].map(match => match[1].replace(/^\.\//, "").replace(/\/$/, ""))));
+  const discoveredTests = scripts.map(file => posix(path.relative(directory, file)))
+    .filter(file => /^test_.*\.py$/.test(path.posix.basename(file)) &&
+      discoveredTestDirs.has(path.posix.dirname(file))).sort();
+  const discovered = new Set(discoveredTests);
   const possibleUnreferencedScripts = scripts.filter((file) => {
     const relative = posix(path.relative(directory, file));
     const name = path.basename(file);
-    return !refs.some(([other, text]) => other !== relative && (text.includes(relative) || text.includes(name)));
+    return !discovered.has(relative) &&
+      !refs.some(([other, text]) => other !== relative && (text.includes(relative) || text.includes(name)));
   }).map((p) => posix(path.relative(directory, p))).sort();
   const blockers = [];
   for (const name of ["ghostftp-installer", "ghostftp-runtime"]) {
@@ -181,10 +212,12 @@ export function audit(directory = root) {
       rust: rust.length,
       go: go.length,
       operationalScripts: scripts.length,
+      php: files.filter((p) => p.endsWith(".php")).length,
     },
     candidateFiles: {
       operationalScripts: possibleUnreferencedScripts,
     },
+    discoveredTestEntrypoints: discoveredTests,
     advisoryPrivateSymbols: {
       desktopRust: privateSymbolCandidates(rustSources, "rust", rustTests),
       desktopTypeScript: privateSymbolCandidates(tsSources, "typescript", tsTests),
@@ -211,6 +244,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log("Unreferenced nonpublic function candidates by platform: " +
       Object.entries(result.advisoryPrivateSymbols).map(([name, items]) =>
         name + "=" + items.length).join(", "));
+    for (const file of result.candidateFiles.operationalScripts) console.log("Review script: " + file);
+    for (const candidates of Object.values(result.advisoryPrivateSymbols)) {
+      for (const item of candidates) console.log("Review symbol: " + item.file + ":" + item.line + " " + item.name);
+    }
     if (result.entrypointBlockers.length) console.error(result.entrypointBlockers.join("\n"));
   }
   if (result.entrypointBlockers.length) process.exitCode = 1;

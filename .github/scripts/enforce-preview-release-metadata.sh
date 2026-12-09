@@ -12,9 +12,7 @@ case "$MODE" in push|schedule|successful-release|release-edited|manual) ;; *) ex
 # Explicitly known historical editions may have disappeared from public inventory.
 # Only paired HTTP 404 responses are quarantined. No missing current/predecessor,
 # inconsistent remote state or transport/permission error can use this exception.
-is_not_found() {
-  grep -Fxq 'gh: Not Found (HTTP 404)' <<< "$1"
-}
+source .github/scripts/github-optional-object.sh
 
 historical_available() {
   local tag="$1" tag_result release_result tag_missing=false release_missing=false

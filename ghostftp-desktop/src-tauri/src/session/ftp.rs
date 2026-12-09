@@ -616,7 +616,7 @@ fn connect_control_addresses(addrs: &[SocketAddr], budget: Duration) -> Result<T
         if attempt.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(addr, attempt) {
+        match connect_control_with_refusal_retry(addr, attempt, TcpStream::connect_timeout) {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = Some(error),
         }
@@ -625,6 +625,39 @@ fn connect_control_addresses(addrs: &[SocketAddr], budget: Duration) -> Result<T
         Some(error) => Err(error).context("all FTP control endpoints failed"),
         None => Err(anyhow!("FTP control connect time budget exhausted")),
     }
+}
+
+/// A listening server can briefly refuse a new TCP connection under load.
+/// Retry only that pre-authentication failure, within the original per-address
+/// budget. Never retry FTP commands, credentials, TLS, or file operations.
+fn connect_control_with_refusal_retry<T>(
+    addr: &SocketAddr,
+    budget: Duration,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + budget;
+    let mut last_refusal = None;
+    for retry in 0..=3 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match connect(addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused && retry < 3 => {
+                let delay = Duration::from_millis(100 * (1 << retry));
+                last_refusal = Some(error);
+                if deadline.saturating_duration_since(Instant::now()) <= delay {
+                    break;
+                }
+                std::thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_refusal.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "FTP connect budget exhausted")
+    }))
 }
 
 /// Build passive FTP/FTPS data sockets with the same bounded network waits as
@@ -864,7 +897,7 @@ mod ftp_path_validation_regressions {
 
 #[cfg(test)]
 mod control_connect_budget_tests {
-    use super::connect_control_addresses;
+    use super::{connect_control_addresses, connect_control_with_refusal_retry};
     use std::net::{SocketAddr, TcpListener};
     use std::time::Duration;
 
@@ -879,6 +912,46 @@ mod control_connect_budget_tests {
         let socket = connect_control_addresses(&[refused, reachable], Duration::from_secs(6))
             .expect("second address should be tried");
         assert_eq!(socket.peer_addr().expect("peer"), reachable);
+    }
+
+    #[test]
+    fn transient_refusal_is_retried_before_authentication() {
+        let addr = "127.0.0.1:2121".parse().unwrap();
+        let mut calls = 0;
+        let result = connect_control_with_refusal_retry(&addr, Duration::from_secs(2), |_, _| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn persistent_refusal_is_bounded_and_other_errors_are_not_retried() {
+        let addr = "127.0.0.1:2121".parse().unwrap();
+        for (kind, expected_calls) in [
+            (std::io::ErrorKind::ConnectionRefused, 4),
+            (std::io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut calls = 0;
+            let result =
+                connect_control_with_refusal_retry(&addr, Duration::from_secs(3), |_, _| {
+                    calls += 1;
+                    Err::<(), _>(kind.into())
+                });
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, expected_calls);
+        }
+        let result = connect_control_with_refusal_retry(&addr, Duration::ZERO, |_, _| {
+            panic!("zero budget must not connect");
+            #[allow(unreachable_code)]
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
