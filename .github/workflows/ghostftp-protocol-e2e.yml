@@ -534,6 +534,22 @@ jobs:
               cargo test -p ghostftp --test protocol_e2e --locked real_windows_concurrent_ftp_roundtrips -- --exact --nocapture
               if ($LASTEXITCODE -ne 0) { throw "Windows FTP parallel integrity E2E failed in attempt $attempt" }
             }
+          } catch {
+            # Preserve the original failing exit status. Diagnose listener
+            # death, accept errors and socket exhaustion before cleanup.
+            $server.Refresh()
+            Write-Output "Windows FTP fixture exited: $($server.HasExited)"
+            if ($server.HasExited) { Write-Output "Fixture exit code: $($server.ExitCode)" }
+            foreach ($log in @($stdout, $stderr)) {
+              if (Test-Path -LiteralPath $log) {
+                Write-Output "::group::FTP fixture $(Split-Path -Leaf $log)"
+                Get-Content -LiteralPath $log -Tail 200 -ErrorAction Continue
+                Write-Output "::endgroup::"
+              }
+            }
+            Get-NetTCPConnection -LocalPort 2121 -ErrorAction SilentlyContinue |
+              Format-Table LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess -AutoSize
+            throw
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             Remove-Item Env:GHOSTFTP_E2E_PASSWORD -ErrorAction SilentlyContinue
