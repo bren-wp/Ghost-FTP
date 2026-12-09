@@ -2772,8 +2772,11 @@ impl TransferManager {
                         id_for_task,
                         session,
                         remote_path,
-                        final_path,
-                        allow_replace,
+                        DownloadTarget {
+                            final_path,
+                            allow_replace,
+                            reviewed: None,
+                        },
                         app_for_task,
                     ),
                 )
@@ -2963,6 +2966,50 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
+        self.start_download_inner(session, remote_path, local_dir, policy, app, None)
+            .await
+    }
+
+    pub(crate) async fn start_reviewed_download(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        root: ReviewedDownloadRoot,
+        expected_sha256: String,
+        app: AppHandle,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            matches!(&*session, Session::Ssh(_) | Session::Ftp(_)),
+            "Reviewed download requires FTP, FTPS or SFTP"
+        );
+        let local_dir = root
+            .path
+            .to_str()
+            .context("Reviewed download root is not valid UTF-8")?
+            .to_string();
+        self.start_download_inner(
+            session,
+            remote_path,
+            local_dir,
+            OverwritePolicy::Skip,
+            app,
+            Some(ReviewedDownload {
+                parent_guard: root.guard,
+                expected_sha256,
+            }),
+        )
+        .await
+    }
+
+    async fn start_download_inner(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        local_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        reviewed: Option<ReviewedDownload>,
+    ) -> Result<String> {
         let _admission = self.transfer_admission()?;
         let file_name = basename(&remote_path);
         anyhow::ensure!(
@@ -2970,9 +3017,13 @@ impl TransferManager {
             "download path contains an unsafe local filename"
         );
         let local_root = PathBuf::from(&local_dir);
-        tokio::fs::create_dir_all(&local_root)
-            .await
-            .with_context(|| format!("create download directory {}", local_root.display()))?;
+        if let Some(reviewed) = &reviewed {
+            reviewed.parent_guard.verify()?;
+        } else {
+            tokio::fs::create_dir_all(&local_root)
+                .await
+                .with_context(|| format!("create download directory {}", local_root.display()))?;
+        }
         let size = remote_size(&session, &remote_path).await.unwrap_or(0);
 
         let initial = local_root.join(file_name);
@@ -3054,8 +3105,11 @@ impl TransferManager {
                 id_for_task,
                 session,
                 remote_path,
-                final_path,
-                policy == OverwritePolicy::Overwrite,
+                DownloadTarget {
+                    final_path,
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                    reviewed,
+                },
                 app,
             ),
         )
@@ -6404,10 +6458,14 @@ async fn run_download_task(
     id: String,
     session: Arc<Session>,
     remote_path: String,
-    final_path: PathBuf,
-    allow_replace: bool,
+    target: DownloadTarget,
     app: AppHandle,
 ) {
+    let DownloadTarget {
+        final_path,
+        allow_replace,
+        reviewed,
+    } = target;
     let Some(initial_permit) = mgr.admit(&id).await else {
         return;
     };
@@ -6420,7 +6478,11 @@ async fn run_download_task(
     // other backend writes a whole-file stream, so route it through a sibling
     // staging file and promote only after the complete backend operation succeeds.
     let staged_download = !matches!(&*session, Session::Agent(_));
-    let parent_guard = match DownloadParentGuard::with_db(&final_path, mgr.db.clone()) {
+    let guard = match &reviewed {
+        Some(reviewed) => Ok(reviewed.parent_guard.clone()),
+        None => DownloadParentGuard::with_db(&final_path, mgr.db.clone()),
+    };
+    let parent_guard = match guard {
         Ok(guard) => guard,
         Err(error) => {
             finalize(&mgr, &id, &app, Err(error)).await;
@@ -6533,6 +6595,12 @@ async fn run_download_task(
                 let checked = match mgr.get(&id).await {
                     Some(record) => verify_download_writer(&writer, record.transferred).await,
                     None => Err(anyhow::anyhow!("completed download record disappeared")),
+                };
+                let checked = match (checked, &reviewed) {
+                    (Ok(()), Some(reviewed)) => {
+                        verify_reviewed_download(&writer, &reviewed.expected_sha256).await
+                    }
+                    (result, _) => result,
                 };
                 match checked {
                     Ok(()) => {
@@ -6679,6 +6747,57 @@ async fn run_upload_task(
 /// Verify the bytes on the original writer, without reopening its pathname.
 /// The parent guard checks the live writer's identity against the destination
 /// directory entry immediately before promotion.
+/// Keep the same directory handle from comparison through queued promotion.
+#[derive(Clone)]
+pub(crate) struct ReviewedDownloadRoot {
+    path: PathBuf,
+    guard: DownloadParentGuard,
+}
+
+impl ReviewedDownloadRoot {
+    pub(crate) fn new(path: PathBuf, db: Arc<crate::db::Db>) -> Result<Self> {
+        let guard = DownloadParentGuard::with_db(&path.join(".ghostftp-root-check"), Some(db))?;
+        Ok(Self { path, guard })
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.guard.verify()
+    }
+}
+
+struct ReviewedDownload {
+    parent_guard: DownloadParentGuard,
+    expected_sha256: String,
+}
+
+struct DownloadTarget {
+    final_path: PathBuf,
+    allow_replace: bool,
+    reviewed: Option<ReviewedDownload>,
+}
+
+/// Hash the original staging handle, not a path that could have been replaced.
+async fn verify_reviewed_download(file: &tokio::fs::File, expected: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let mut reader = file.try_clone().await?;
+    reader.seek(SeekFrom::Start(0)).await?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    anyhow::ensure!(
+        format!("{:x}", digest.finalize()) == expected,
+        "Downloaded content changed since the reviewed comparison"
+    );
+    Ok(())
+}
+
 async fn verify_download_writer(file: &tokio::fs::File, transferred: u64) -> Result<()> {
     let metadata = file.metadata().await?;
     anyhow::ensure!(

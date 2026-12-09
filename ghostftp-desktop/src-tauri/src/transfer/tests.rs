@@ -2,6 +2,23 @@
 use super::download_staging::DownloadStagingOpenFailure;
 use super::*;
 
+#[tokio::test]
+async fn reviewed_download_rejects_same_length_wrong_content_before_promotion() {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("ghostftp-reviewed-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&root).await.unwrap();
+    let stage = root.join("stage");
+    tokio::fs::write(&stage, b"new").await.unwrap();
+    let file = tokio::fs::File::open(&stage).await.unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"new"));
+    assert!(verify_reviewed_download(&file, &expected).await.is_ok());
+    tokio::fs::write(&stage, b"bad").await.unwrap();
+    assert!(verify_reviewed_download(&file, &expected).await.is_err());
+    drop(file);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
 #[test]
 fn agent_delta_completion_checks_remote_size_and_reused_bytes() {
     assert!(verify_agent_delta_upload_completion(1000, 800, 800, 1000, 1000).is_ok());

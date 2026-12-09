@@ -2396,13 +2396,13 @@ pub async fn sync_three_way_download_missing(
         .await
         .ok_or_else(|| "Connection is no longer active".to_string())?;
     let canonical = std::fs::canonicalize(&local_path).map_err(err)?;
-    let local_root = canonical
-        .to_str()
-        .ok_or_else(|| "Local folder path is not valid UTF-8".to_string())?;
+    let root = crate::transfer::ReviewedDownloadRoot::new(canonical.clone(), state.db.clone())
+        .map_err(err)?;
     let (scope, local, remote) =
         three_way_capture(&session_id, &local_path, &remote_path, &state)
             .await
             .map_err(err)?;
+    root.verify().map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
     let reviewed = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
         .map_err(err)?;
@@ -2422,14 +2422,18 @@ pub async fn sync_three_way_download_missing(
         {
             return Err("Connection or local folder changed; compare again".into());
         }
+        let Some(sync::three_way::Node::File { sha256, .. }) = remote.get(&path) else {
+            return Err("Reviewed source is not a regular file".into());
+        };
+        root.verify().map_err(err)?;
         let source = format!("{}/{}", remote_path.trim_end_matches('/'), path);
         let id = state
             .transfers
-            .start_download(
+            .start_reviewed_download(
                 session.clone(),
                 source,
-                local_root.to_string(),
-                OverwritePolicy::Skip,
+                root.clone(),
+                sha256.clone(),
                 app.clone(),
             )
             .await
@@ -2450,6 +2454,7 @@ pub async fn sync_three_way_download_missing(
     if current_scope != scope || !Arc::ptr_eq(&session, &live) {
         return Err("Connection or folder changed; compare again".into());
     }
+    root.verify().map_err(err)?;
     sync::three_way::verify_download_result(&remote, &observed_local, &observed_remote)
         .map_err(err)?;
     let saved = state

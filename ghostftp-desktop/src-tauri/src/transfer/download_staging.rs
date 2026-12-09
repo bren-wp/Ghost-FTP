@@ -352,6 +352,7 @@ fn sync_recovery_directory(parent: &std::fs::File) -> Result<()> {
 
 /// Hold the initially resolved directory for the lifetime of a download.
 /// Existing path-based backend I/O still needs identity checks at boundaries.
+#[derive(Clone)]
 pub(super) struct DownloadParentGuard {
     path: PathBuf,
     handle: std::sync::Arc<std::fs::File>,
