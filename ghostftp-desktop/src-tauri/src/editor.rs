@@ -205,7 +205,8 @@ impl EditManager {
             let Session::Object(obj) = &*session else {
                 anyhow::bail!("Editor connection changed");
             };
-            let (bytes, revision) = read_object_editor_revision(obj.store.as_ref(), &remote_path).await?;
+            let (bytes, revision) =
+                read_object_editor_revision(obj.store.as_ref(), &remote_path).await?;
             let mut file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -804,7 +805,10 @@ async fn read_object_editor_revision(
         e_tag: result.meta.e_tag.clone(),
         version: result.meta.version.clone(),
     };
-    anyhow::ensure!(revision.e_tag.is_some(), "Remote editor revision unavailable");
+    anyhow::ensure!(
+        revision.e_tag.is_some(),
+        "Remote editor revision unavailable"
+    );
     let bytes = result.bytes().await?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_EDITOR_FINGERPRINT_BYTES,
@@ -822,16 +826,23 @@ async fn save_object_editor_revision(
 ) -> Result<(u64, object_store::UpdateVersion)> {
     use tokio::io::AsyncReadExt;
 
-    let expected = fingerprint.digest.context("Edited file exceeds the conditional save limit")?;
+    let expected = fingerprint
+        .digest
+        .context("Edited file exceeds the conditional save limit")?;
     let file = tokio::fs::File::open(local_path).await?;
     let mut buffer = Vec::new();
-    file.take(MAX_EDITOR_FINGERPRINT_BYTES + 1).read_to_end(&mut buffer).await?;
+    file.take(MAX_EDITOR_FINGERPRINT_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .await?;
     let digest: [u8; 32] = Sha256::digest(&buffer).into();
     anyhow::ensure!(
         buffer.len() as u64 == fingerprint.size && digest == expected,
         "Local editor content changed during save"
     );
-    anyhow::ensure!(revision.e_tag.is_some(), "Remote editor revision unavailable");
+    anyhow::ensure!(
+        revision.e_tag.is_some(),
+        "Remote editor revision unavailable"
+    );
     let path = object_store::path::Path::from(remote_path.trim_start_matches('/'));
     let result = store
         .put_opts(
@@ -1125,20 +1136,56 @@ mod builtin_editor_integrity_tests {
 
         let store = InMemory::new();
         let path = Path::from("index.txt");
-        store.put(&path, bytes::Bytes::from_static(b"original").into()).await.unwrap();
-        let (_, revision) = read_object_editor_revision(&store, "index.txt").await.unwrap();
+        store
+            .put(&path, bytes::Bytes::from_static(b"original").into())
+            .await
+            .unwrap();
+        let (_, revision) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
         let dir = std::env::temp_dir().join(format!("ghostftp-editor-recovery-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let local = dir.join("index.txt");
         std::fs::write(&local, b"my draft").unwrap();
         let fingerprint = editor_fingerprint(&local).unwrap();
-        store.put(&path, bytes::Bytes::from_static(b"other writer").into()).await.unwrap();
-        assert!(save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &revision).await.is_err());
+        store
+            .put(&path, bytes::Bytes::from_static(b"other writer").into())
+            .await
+            .unwrap();
+        assert!(
+            save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &revision)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&local).unwrap(), b"my draft");
-        assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"other writer");
-        let (_, current) = read_object_editor_revision(&store, "index.txt").await.unwrap();
-        save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &current).await.unwrap();
-        assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap().as_ref(), b"my draft");
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"other writer"
+        );
+        let (_, current) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"my draft"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
