@@ -57,11 +57,24 @@ export function BuiltinCodeEditor(){
     }
   },[pending,active?.lastSavedAt,active]);
 
+  useEffect(()=>{
+    if(pending&&active?.lastError){
+      setSaved(pending.content); // local write succeeded; remote save did not
+      setPending(null);
+      saveInFlight.current=false;
+    }
+  },[pending,active?.lastError]);
+
   const close=useCallback(()=>{
     if(!id||writing||(saveInFlight.current&&!pending))return;
-    if((dirty||pending)&&!window.confirm("Some changes are unsaved or still uploading. Discard this editing session?"))return;
-    void stop(id);
-  },[id,dirty,pending,writing,stop]);
+    if((dirty||pending)&&!window.confirm("Close this editor? The latest text will be retained in the local recovery copy."))return;
+    if(!dirty){void stop(id);return;}
+    saveInFlight.current=true;
+    setWriting(true);
+    void ipc.editorWriteText(id,content).then(()=>stop(id))
+      .catch(err=>setError(messageOf(err)))
+      .finally(()=>{saveInFlight.current=false;setWriting(false);});
+  },[id,dirty,pending,writing,stop,content]);
   useDialog(panel,{onClose:close});
 
   const save=useCallback(async()=>{
@@ -72,9 +85,14 @@ export function BuiltinCodeEditor(){
     try{
       const at=Date.now();
       await ipc.editorWriteText(id,content);
-      setPending({content,at}); // not a confirmed remote save!
+      if(active?.conditionalRemoteSave&&!active.lastError){
+        setPending({content,at}); // not a confirmed remote save!
+      }else{
+        setSaved(content); // only local recovery copy is saved
+        saveInFlight.current=false;
+      }
     }catch(err){saveInFlight.current=false;setError(messageOf(err));}finally{setWriting(false);}
-  },[id,pending,writing,loading,loaded,dirty,content]);
+  },[id,pending,writing,loading,loaded,dirty,content,active]);
 
   const find=useCallback((reverse:boolean)=>{
     const el=area.current;if(!el||!query)return;
@@ -166,7 +184,9 @@ export function BuiltinCodeEditor(){
           {replaceNotice&&<span role="status" className="text-[11px] text-[#8ed7ff]">{replaceNotice}</span>}
         </div>
         {error&&<div role="alert" className="bg-red-950/30 px-4 py-2 text-xs text-red-300">{error}</div>}
-        {active?.lastError&&<div role="alert" className="bg-amber-950/30 px-4 py-2 text-xs text-amber-200">Remote upload will retry: {active.lastError}</div>}
+        {active&&!active.conditionalRemoteSave&&<div role="status" className="bg-amber-950/30 px-4 py-2 text-xs text-amber-200">Local recovery only. This connection does not support verified conditional remote saves.</div>}
+        {active?.lastError&&<div role="alert" className="bg-amber-950/30 px-4 py-2 text-xs text-amber-200">Remote save stopped. Recovery copy retained: {active.lastError}</div>}
+        {active&&<div className="break-all px-4 py-1 text-[11px] text-[#9fb9d0]">Recovery copy: {active.localTempPath}</div>}
         <div className="relative min-h-0 flex-1 overflow-hidden bg-[#0a1728]">
           {loading?<div className="p-5 text-sm text-[#9bb9d5]">Loading text…</div>:<>
             <pre ref={backdrop} aria-hidden="true"
@@ -182,7 +202,7 @@ export function BuiltinCodeEditor(){
         </div>
         <div className="flex items-center justify-between gap-2 border-t border-[#274162] bg-[#102440] px-4 py-2 text-[11px] text-[#9fb9d0]">
           <span>{content.split("\n").length.toLocaleString()} lines · {new TextEncoder().encode(content).length.toLocaleString()} bytes {content.length>MAX_HIGHLIGHT?"· highlight disabled for large files":""}</span>
-          <span aria-live="polite">{loading?"Loading…":!loaded?"Not loaded":writing?"Writing local copy…":pending?"Awaiting remote upload…":dirty?"Unsaved local changes":"Saved"}</span>
+          <span aria-live="polite">{loading?"Loading…":!loaded?"Not loaded":writing?"Writing local copy…":pending?"Awaiting remote upload…":dirty?"Unsaved local changes":active?.lastError||!active?.conditionalRemoteSave?"Saved locally · remote not confirmed":"Saved"}</span>
         </div>
       </div>
     </div>,document.body

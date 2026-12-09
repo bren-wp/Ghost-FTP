@@ -658,6 +658,7 @@ export interface EditStartedEvent {
   sessionId: string;
   remotePath: string;
   localTempPath: string;
+  conditionalRemoteSave: boolean;
 }
 
 export interface EditSavedEvent {

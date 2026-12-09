@@ -21,6 +21,7 @@ export interface ActiveEdit {
   sessionId: SessionId;
   remotePath: string;
   localTempPath: string;
+  conditionalRemoteSave: boolean;
   /** Most recent save (unix ms). 0 means "not saved since opening". */
   lastSavedAt: number;
   /** Most recent saved size in bytes; null if never saved. */
@@ -117,7 +118,9 @@ export const useEditor = create<EditorState>((set, get) => ({
     }
     toast.info(
       "Opened for editing",
-      `${baseName(remotePath)} — saving in your editor uploads it back`
+      ev.conditionalRemoteSave
+        ? `${baseName(remotePath)} — conditional remote save enabled`
+        : `${baseName(remotePath)} — local recovery copy only: ${ev.localTempPath}`
     );
     set((s) => ({
       edits: {
@@ -127,6 +130,7 @@ export const useEditor = create<EditorState>((set, get) => ({
           sessionId: ev.sessionId,
           remotePath: ev.remotePath,
           localTempPath: ev.localTempPath,
+          conditionalRemoteSave: ev.conditionalRemoteSave,
           lastSavedAt: 0,
           lastBytes: null,
           lastError: null,
@@ -158,6 +162,7 @@ export const useEditor = create<EditorState>((set, get) => ({
             sessionId: ev.sessionId,
             remotePath: ev.remotePath,
             localTempPath: ev.localTempPath,
+          conditionalRemoteSave: ev.conditionalRemoteSave,
             lastSavedAt: 0,
             lastBytes: null,
             lastError: null,
@@ -174,6 +179,8 @@ export const useEditor = create<EditorState>((set, get) => ({
   stopEditing: async (editId) => {
     try {
       await ipc.stopEdit(editId);
+      const retained = get().edits[editId];
+      if (retained) toast.info("Recovery copy retained", retained.localTempPath);
       set((s) => {
         const next = { ...s.edits };
         delete next[editId];
