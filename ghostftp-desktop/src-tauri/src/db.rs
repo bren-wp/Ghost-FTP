@@ -872,7 +872,9 @@ impl Db {
             );
             crate::transfer::verify_sync_journal(payload.as_bytes(), &proof)?;
             let fields: serde_json::Value = serde_json::from_str(&payload)?;
-            let fields = fields.as_array().context("Invalid synchronization journal payload")?;
+            let fields = fields
+                .as_array()
+                .context("Invalid synchronization journal payload")?;
             anyhow::ensure!(
                 fields.len() == 8
                     && fields[0].as_str() == Some("ghostftp-sync-download-intent-v1")
@@ -2988,7 +2990,8 @@ mod tests {
         use crate::sync::three_way::{preview, Node, Snapshot};
         use sha2::{Digest, Sha256};
 
-        let root = std::env::temp_dir().join(format!("ghostftp-sync-journal-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-sync-journal-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let path = root.join("ghostftp.db");
         let scope = "a".repeat(64);
@@ -3003,44 +3006,84 @@ mod tests {
         let reviewed = preview(&scope, "session", None, &local, &remote).unwrap();
         let paths = vec!["data.txt".to_string()];
         let db = Db::open(&path).unwrap();
-        let intent = db.begin_sync_download(&scope, &reviewed, &remote, &paths).unwrap();
-        let stale = db.begin_sync_download(&scope, &reviewed, &remote, &paths).unwrap();
+        let intent = db
+            .begin_sync_download(&scope, &reviewed, &remote, &paths)
+            .unwrap();
+        let stale = db
+            .begin_sync_download(&scope, &reviewed, &remote, &paths)
+            .unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 2);
-        let unfinished: i64 = db.conn.lock().unwrap().query_row(
-            "SELECT count(*) FROM sync_download_journal WHERE completion_revision IS NULL",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        let unfinished: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sync_download_journal WHERE completion_revision IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(unfinished, 2);
         assert!(db.load_three_way_baseline(&scope).unwrap().is_none());
-        assert!(db.commit_sync_download(&intent, local.clone(), remote.clone()).is_err());
-        let checkpoint = db.commit_sync_download(&intent, remote.clone(), remote.clone()).unwrap();
-        assert!(db.commit_sync_download(&intent, remote.clone(), remote.clone()).is_err());
-        assert!(db.commit_sync_download(&stale, remote.clone(), remote.clone()).is_err());
-        let completion: Option<String> = db.conn.lock().unwrap().query_row(
-            "SELECT completion_revision FROM sync_download_journal WHERE id = ?1",
-            [&stale.id],
-            |row| row.get(0),
-        ).unwrap();
-        assert!(completion.is_none(), "stale baseline must roll back completion");
+        assert!(db
+            .commit_sync_download(&intent, local.clone(), remote.clone())
+            .is_err());
+        let checkpoint = db
+            .commit_sync_download(&intent, remote.clone(), remote.clone())
+            .unwrap();
+        assert!(db
+            .commit_sync_download(&intent, remote.clone(), remote.clone())
+            .is_err());
+        assert!(db
+            .commit_sync_download(&stale, remote.clone(), remote.clone())
+            .is_err());
+        let completion: Option<String> = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT completion_revision FROM sync_download_journal WHERE id = ?1",
+                [&stale.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            completion.is_none(),
+            "stale baseline must roll back completion"
+        );
         assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 1);
         let next_scope = "b".repeat(64);
         let reviewed = preview(&next_scope, "session", None, &local, &remote).unwrap();
-        let tampered = db.begin_sync_download(&next_scope, &reviewed, &remote, &paths).unwrap();
-        db.conn.lock().unwrap().execute(
-            "UPDATE sync_download_journal SET payload = 'tampered' WHERE id = ?1",
-            [&tampered.id],
-        ).unwrap();
+        let tampered = db
+            .begin_sync_download(&next_scope, &reviewed, &remote, &paths)
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sync_download_journal SET payload = 'tampered' WHERE id = ?1",
+                [&tampered.id],
+            )
+            .unwrap();
         assert!(db.verify_sync_download_journal(&next_scope).is_err());
-        assert!(db.commit_sync_download(&tampered, remote.clone(), remote).is_err());
+        assert!(db
+            .commit_sync_download(&tampered, remote.clone(), remote)
+            .is_err());
         assert!(db.load_three_way_baseline(&next_scope).unwrap().is_none());
-        assert_eq!(db.load_three_way_baseline(&scope).unwrap().unwrap(), checkpoint);
-        db.conn.lock().unwrap().execute(
-            "UPDATE sync_download_journal SET completion_proof = 'tampered' WHERE id = ?1",
-            [&intent.id],
-        ).unwrap();
+        assert_eq!(
+            db.load_three_way_baseline(&scope).unwrap().unwrap(),
+            checkpoint
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sync_download_journal SET completion_proof = 'tampered' WHERE id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
         assert!(db.verify_sync_download_journal(&scope).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
