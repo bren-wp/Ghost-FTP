@@ -400,6 +400,12 @@ function ThreeWaySummary({
       <div className="space-y-2 border-b border-border p-3">
         <p>{preview.baselineRevision ? "Compared with saved baseline." : "No common baseline saved."}</p>
         <p className="text-text-muted">Files are not changed until you choose an action.</p>
+        {preview.pendingJournalCount > 0 && (
+          <p role="status" className="text-text-muted">
+            {preview.pendingJournalCount} unfinished synchronization record(s) retained.
+            Review the current comparison before continuing; previous transfers are not replayed.
+          </p>
+        )}
         {preview.canDownloadMissing && (
           <button
             onClick={onDownload}

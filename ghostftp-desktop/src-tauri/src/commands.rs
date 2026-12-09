@@ -2355,7 +2355,11 @@ pub async fn sync_three_way_preview(
         .await
         .map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
-    sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote).map_err(err)
+    let mut preview =
+        sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
+            .map_err(err)?;
+    preview.pending_journal_count = state.db.verify_sync_download_journal(&scope).map_err(err)?;
+    Ok(preview)
 }
 
 #[tauri::command]
@@ -2371,6 +2375,7 @@ pub async fn sync_three_way_checkpoint(
         .await
         .map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
+    state.db.verify_sync_download_journal(&scope).map_err(err)?;
     let current = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
         .map_err(err)?;
     sync::three_way::verify_checkpoint_preview(&current, &fingerprint).map_err(err)?;

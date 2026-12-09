@@ -842,6 +842,68 @@ impl Db {
         Ok(())
     }
 
+    /// Authenticate retained records on a fresh comparison or after restart.
+    /// This is evidence only: it never reconstructs an executable intent or
+    /// permits cleanup. A missing row or rollback of the whole database still
+    /// requires an independent witness to detect.
+    pub(crate) fn verify_sync_download_journal(&self, scope: &str) -> Result<usize> {
+        use crate::sync::three_way::validate_scope;
+
+        validate_scope(scope)?;
+        let db_scope = self.recovery_scope()?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, payload, proof, completion_revision, completion_proof
+             FROM sync_download_journal WHERE scope = ?1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([scope])?;
+        let mut pending = 0usize;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            let proof: String = row.get(2)?;
+            let completion_revision: Option<String> = row.get(3)?;
+            let completion_proof: Option<String> = row.get(4)?;
+            anyhow::ensure!(
+                payload.len() <= crate::sync::three_way::MAX_BASELINE_BYTES
+                    && proof.len() <= 4096
+                    && uuid::Uuid::parse_str(&id).is_ok(),
+                "Invalid synchronization journal record"
+            );
+            crate::transfer::verify_sync_journal(payload.as_bytes(), &proof)?;
+            let fields: serde_json::Value = serde_json::from_str(&payload)?;
+            let fields = fields.as_array().context("Invalid synchronization journal payload")?;
+            anyhow::ensure!(
+                fields.len() == 8
+                    && fields[0].as_str() == Some("ghostftp-sync-download-intent-v1")
+                    && fields[1].as_str() == Some(db_scope.as_str())
+                    && fields[2].as_str() == Some(id.as_str())
+                    && fields[3].as_str() == Some(scope),
+                "Synchronization journal identity mismatch"
+            );
+            match (completion_revision, completion_proof) {
+                (Some(revision), Some(completion)) => {
+                    anyhow::ensure!(
+                        uuid::Uuid::parse_str(&revision).is_ok() && completion.len() <= 4096,
+                        "Invalid synchronization journal completion"
+                    );
+                    let receipt = serde_json::to_vec(&(
+                        "ghostftp-sync-download-completion-v1",
+                        &db_scope,
+                        &id,
+                        &payload,
+                        &proof,
+                        &revision,
+                    ))?;
+                    crate::transfer::verify_sync_journal(&receipt, &completion)?;
+                }
+                (None, None) => pending += 1,
+                _ => anyhow::bail!("Incomplete synchronization journal completion"),
+            }
+        }
+        Ok(pending)
+    }
+
     /// Persist authenticated intent before any reviewed transfer is queued.
     /// No recovery admission is issued; interrupted runs need fresh review.
     pub(crate) fn begin_sync_download(
@@ -856,6 +918,7 @@ impl Db {
 
         validate_scope(scope)?;
         validate_scope(&reviewed.fingerprint)?;
+        self.verify_sync_download_journal(scope)?;
         anyhow::ensure!(
             !paths.is_empty()
                 && paths.len() <= 32
@@ -2944,6 +3007,7 @@ mod tests {
         let stale = db.begin_sync_download(&scope, &reviewed, &remote, &paths).unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
+        assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 2);
         let unfinished: i64 = db.conn.lock().unwrap().query_row(
             "SELECT count(*) FROM sync_download_journal WHERE completion_revision IS NULL",
             [],
@@ -2961,6 +3025,7 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert!(completion.is_none(), "stale baseline must roll back completion");
+        assert_eq!(db.verify_sync_download_journal(&scope).unwrap(), 1);
         let next_scope = "b".repeat(64);
         let reviewed = preview(&next_scope, "session", None, &local, &remote).unwrap();
         let tampered = db.begin_sync_download(&next_scope, &reviewed, &remote, &paths).unwrap();
@@ -2968,9 +3033,15 @@ mod tests {
             "UPDATE sync_download_journal SET payload = 'tampered' WHERE id = ?1",
             [&tampered.id],
         ).unwrap();
+        assert!(db.verify_sync_download_journal(&next_scope).is_err());
         assert!(db.commit_sync_download(&tampered, remote.clone(), remote).is_err());
         assert!(db.load_three_way_baseline(&next_scope).unwrap().is_none());
         assert_eq!(db.load_three_way_baseline(&scope).unwrap().unwrap(), checkpoint);
+        db.conn.lock().unwrap().execute(
+            "UPDATE sync_download_journal SET completion_proof = 'tampered' WHERE id = ?1",
+            [&intent.id],
+        ).unwrap();
+        assert!(db.verify_sync_download_journal(&scope).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();

@@ -370,6 +370,7 @@ export interface ThreeWayPreview {
   fingerprint: string;
   decisions: Record<string, ThreeWayDecision>;
   canDownloadMissing: boolean;
+  pendingJournalCount: number;
 }
 
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----

@@ -238,6 +238,7 @@ pub struct Preview {
     pub fingerprint: String,
     pub decisions: BTreeMap<String, Decision>,
     pub can_download_missing: bool,
+    pub pending_journal_count: usize,
 }
 
 pub fn preview(
@@ -275,6 +276,7 @@ pub fn preview(
         fingerprint: format!("{:x}", digest.finalize()),
         decisions,
         can_download_missing,
+        pending_journal_count: 0,
     })
 }
 
