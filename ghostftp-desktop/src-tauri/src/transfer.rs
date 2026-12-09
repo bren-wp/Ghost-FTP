@@ -3062,7 +3062,10 @@ impl TransferManager {
             final_path: final_path.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         };
-        let descriptor = if skip {
+        // A reviewed sync transfer depends on a live pinned directory and
+        // content fingerprint. A generic retry cannot reconstruct that review.
+        // Persist its history, but require a new comparison after interruption.
+        let descriptor = if skip || reviewed.is_some() {
             descriptor
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
@@ -3076,15 +3079,17 @@ impl TransferManager {
             return Ok(id);
         }
 
-        self.retry.lock().await.insert(
-            id.clone(),
-            RetryInfo::Download {
-                session: Arc::clone(&session),
-                remote_path: remote_path.clone(),
-                final_path: final_path.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        if reviewed.is_none() {
+            self.retry.lock().await.insert(
+                id.clone(),
+                RetryInfo::Download {
+                    session: Arc::clone(&session),
+                    remote_path: remote_path.clone(),
+                    final_path: final_path.clone(),
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                },
+            );
+        }
         self.waiting.lock().await.push_back(id.clone());
         self.pauses
             .lock()
@@ -6782,17 +6787,19 @@ async fn verify_reviewed_download(file: &tokio::fs::File, expected: &str) -> Res
 
     let mut reader = file.try_clone().await?;
     reader.seek(SeekFrom::Start(0)).await?;
+    let length = reader.metadata().await?.len();
+    let mut remaining = length;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 128 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..count]).await?;
         digest.update(&buffer[..count]);
+        remaining -= count as u64;
     }
     anyhow::ensure!(
-        format!("{:x}", digest.finalize()) == expected,
+        reader.metadata().await?.len() == length
+            && format!("{:x}", digest.finalize()) == expected,
         "Downloaded content changed since the reviewed comparison"
     );
     Ok(())
