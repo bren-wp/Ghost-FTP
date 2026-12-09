@@ -312,9 +312,7 @@ pub(crate) fn restore_choices(
                 return None;
             }
             match (local.get(path), remote.get(path)) {
-                (None, Some(Node::File { .. })) => {
-                    Some((path.clone(), RestoreChoice::KeepRemote))
-                }
+                (None, Some(Node::File { .. })) => Some((path.clone(), RestoreChoice::KeepRemote)),
                 (Some(Node::File { size, .. }), None)
                     if object && *size <= MAX_REVIEWED_OBJECT_UPLOAD =>
                 {

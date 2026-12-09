@@ -2503,7 +2503,8 @@ pub async fn sync_three_way_download_missing(
     }
     let object = reviewed_object_account(&session).is_some();
     if let Some(selected) = resolutions {
-        let allowed = sync::three_way::restore_choices(&reviewed.decisions, &local, &remote, object);
+        let allowed =
+            sync::three_way::restore_choices(&reviewed.decisions, &local, &remote, object);
         reviewed.decisions =
             sync::three_way::resolve_restorations(&reviewed.decisions, &allowed, &selected)
                 .map_err(err)?;
