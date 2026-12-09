@@ -6798,8 +6798,7 @@ async fn verify_reviewed_download(file: &tokio::fs::File, expected: &str) -> Res
         remaining -= count as u64;
     }
     anyhow::ensure!(
-        reader.metadata().await?.len() == length
-            && format!("{:x}", digest.finalize()) == expected,
+        reader.metadata().await?.len() == length && format!("{:x}", digest.finalize()) == expected,
         "Downloaded content changed since the reviewed comparison"
     );
     Ok(())

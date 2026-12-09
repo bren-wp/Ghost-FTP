@@ -2398,14 +2398,14 @@ pub async fn sync_three_way_download_missing(
     let canonical = std::fs::canonicalize(&local_path).map_err(err)?;
     let root = crate::transfer::ReviewedDownloadRoot::new(canonical.clone(), state.db.clone())
         .map_err(err)?;
-    let (scope, local, remote) =
-        three_way_capture(&session_id, &local_path, &remote_path, &state)
-            .await
-            .map_err(err)?;
+    let (scope, local, remote) = three_way_capture(&session_id, &local_path, &remote_path, &state)
+        .await
+        .map_err(err)?;
     root.verify().map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
-    let reviewed = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
-        .map_err(err)?;
+    let reviewed =
+        sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
+            .map_err(err)?;
     if reviewed.fingerprint != fingerprint {
         return Err("Folder contents or baseline changed; compare again".into());
     }

@@ -2,6 +2,8 @@
 
 ## 1.0.2 — 9 December 2026 (development candidate)
 
+- Apply the exact CI rustfmt patch for guarded missing-file downloads; preserve reviewed SHA-256, session/root checks and fresh-review requirements. Native acceptance remains pending.
+
 - Use non-replacing transfer policy for synchronization copies reviewed as Missing; existing one-way replacement semantics remain unchanged.
 - Format the regression test and synchronize release metadata without altering the immutable v1.0.1 tag.
 - Native synchronization acceptance, conditional remote promotion and crash recovery remain pending.
