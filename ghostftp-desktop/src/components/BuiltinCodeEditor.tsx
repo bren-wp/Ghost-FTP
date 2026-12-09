@@ -193,7 +193,7 @@ export function BuiltinCodeEditor(){
               className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre p-4 font-mono text-[13px] leading-[22px] text-[#dbeafe]">
               {tokens.length ? tokens.map((token,i)=><span className={colors[token.kind]} key={i}>{token.text}</span>):content}{"\n"}
             </pre>
-            <textarea ref={area} value={content} wrap="off" spellCheck={false} disabled={!loaded}
+            <textarea ref={area} value={content} wrap="off" spellCheck={false} disabled={!loaded||writing}
               onChange={e=>{setContent(e.target.value);setReplaceNotice(null);}} onKeyDown={keydown} onScroll={scroll}
               aria-label="Code text editor"
               className="absolute inset-0 h-full w-full resize-none overflow-auto whitespace-pre bg-transparent p-4 font-mono text-[13px] leading-[22px] text-transparent caret-[#f6fbff] outline-none selection:bg-[#41698b]/70"

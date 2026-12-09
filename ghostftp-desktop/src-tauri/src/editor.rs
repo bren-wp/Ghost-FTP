@@ -4,13 +4,11 @@
 //!
 //! Lifecycle:
 //!   1. Frontend calls `start_edit(session_id, remote_path)`.
-//!   2. Backend downloads the file to `tempdir/ghostftp-edits/{uuid}/{basename}`.
+//!   2. Backend downloads into a persistent app-data recovery workspace.
 //!   3. Backend opens the tempfile with the OS default editor.
-//!   4. A `notify` watcher monitors the tempfile's parent dir. On every Modify
-//!      event we debounce 500 ms, then upload the tempfile back to
-//!      `remote_path` and emit `editor://saved`.
-//!   5. Frontend can call `stop_edit(edit_id)` to clean up; or the manager's
-//!      Drop tears down the watcher when the AppState goes away.
+//!   4. The watcher conditionally saves only supported remote revisions.
+//!      Other connections keep local copies; ambiguous saves stop the watcher.
+//!   5. Closing stops watching but deliberately retains the recovery workspace.
 
 use crate::session::Session;
 use anyhow::{Context, Result};
@@ -129,11 +127,12 @@ fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Resul
             "editor target changed file type"
         );
         std::fs::rename(&staged, path).context("commit edited copy")?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
+    // Never remove a pathname after failed exclusive creation or promotion:
+    // ownership could be ambiguous, and staging may contain unsaved text.
     result
 }
 
@@ -218,7 +217,10 @@ impl EditManager {
             download_to(&session, &remote_path, &local_path)
                 .await
                 .with_context(|| format!("downloading {remote_path}"))?;
-            std::fs::File::open(&local_path)?.sync_all()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&local_path)?
+                .sync_all()?;
             None
         };
         // Recovery metadata is descriptive only, never a remote-write grant.
@@ -383,11 +385,8 @@ impl EditManager {
             }
         });
 
-        // Spawn the editor — non-blocking; we keep watching regardless of
-        // whether the editor process exits. Uses the configured editor command
-        // when set, else the OS default app. If launch fails, explicitly drop
-        // the watcher and remove the downloaded temp copy; the edit was never
-        // registered in `sessions`, so stop() cannot clean it up later.
+        // A failed external editor launch still leaves a recoverable copy.
+        // Never remove data merely because a process launch failed.
         if !builtin {
             if let Err(error) = spawn_editor(&local_path, editor.as_deref()) {
                 drop(watcher);
@@ -809,12 +808,25 @@ async fn read_object_editor_revision(
         revision.e_tag.is_some(),
         "Remote editor revision unavailable"
     );
-    let bytes = result.bytes().await?;
+    use futures::StreamExt;
+
+    let expected_size = result.meta.size as u64;
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        anyhow::ensure!(
+            (bytes.len() as u64).saturating_add(chunk.len() as u64)
+                <= MAX_EDITOR_FINGERPRINT_BYTES,
+            "Remote file exceeds the conditional editor size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
     anyhow::ensure!(
-        bytes.len() as u64 <= MAX_EDITOR_FINGERPRINT_BYTES,
-        "Remote file exceeds the conditional editor size limit"
+        bytes.len() as u64 == expected_size,
+        "Remote editor read length changed"
     );
-    Ok((bytes, revision))
+    Ok((bytes::Bytes::from(bytes), revision))
 }
 
 async fn save_object_editor_revision(
