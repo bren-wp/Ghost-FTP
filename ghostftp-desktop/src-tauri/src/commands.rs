@@ -2420,7 +2420,21 @@ pub async fn sync_three_way_preview(
         .get(&session_id)
         .await
         .ok_or_else(|| "Connection is no longer active".to_string())?;
-    if reviewed_object_account(&session).is_some() {
+    let object = reviewed_object_account(&session).is_some();
+    preview.restore_choices =
+        sync::three_way::restore_choices(&preview.decisions, &local, &remote, object);
+    if let Ok(resolved) = sync::three_way::resolve_restorations(
+        &preview.decisions,
+        &preview.restore_choices,
+        &preview.restore_choices,
+    ) {
+        preview.can_restore_reviewed = if object {
+            sync::three_way::missing_bidirectional_plan(&resolved, &local, &remote).is_ok()
+        } else {
+            sync::three_way::missing_download_paths(&resolved, &local, &remote).is_ok()
+        };
+    }
+    if object {
         preview.can_sync_missing_both =
             sync::three_way::missing_bidirectional_plan(&preview.decisions, &local, &remote)
                 .is_ok();
@@ -2463,6 +2477,7 @@ pub async fn sync_three_way_download_missing(
     local_path: String,
     remote_path: String,
     fingerprint: String,
+    resolutions: Option<std::collections::BTreeMap<String, sync::three_way::RestoreChoice>>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -2480,13 +2495,20 @@ pub async fn sync_three_way_download_missing(
         .map_err(err)?;
     root.verify().map_err(err)?;
     let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
-    let reviewed =
+    let mut reviewed =
         sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
             .map_err(err)?;
     if reviewed.fingerprint != fingerprint {
         return Err("Folder contents or baseline changed; compare again".into());
     }
-    let (paths, expected) = if reviewed_object_account(&session).is_some() {
+    let object = reviewed_object_account(&session).is_some();
+    if let Some(selected) = resolutions {
+        let allowed = sync::three_way::restore_choices(&reviewed.decisions, &local, &remote, object);
+        reviewed.decisions =
+            sync::three_way::resolve_restorations(&reviewed.decisions, &allowed, &selected)
+                .map_err(err)?;
+    }
+    let (paths, expected) = if object {
         sync::three_way::missing_bidirectional_plan(&reviewed.decisions, &local, &remote)
             .map_err(err)?
     } else {

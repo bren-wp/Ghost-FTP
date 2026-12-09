@@ -365,12 +365,16 @@ export type ThreeWayDecision =
   | "reviewDeletion"
   | "conflict";
 
+export type RestoreChoice = "keepLocal" | "keepRemote" | "skip";
+
 export interface ThreeWayPreview {
   baselineRevision: string | null;
   fingerprint: string;
   decisions: Record<string, ThreeWayDecision>;
   canDownloadMissing: boolean;
   canSyncMissingBoth: boolean;
+  restoreChoices: Record<string, RestoreChoice>;
+  canRestoreReviewed: boolean;
   pendingJournalCount: number;
 }
 

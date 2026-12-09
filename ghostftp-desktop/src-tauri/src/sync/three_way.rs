@@ -239,6 +239,8 @@ pub struct Preview {
     pub decisions: BTreeMap<String, Decision>,
     pub can_download_missing: bool,
     pub can_sync_missing_both: bool,
+    pub restore_choices: BTreeMap<String, RestoreChoice>,
+    pub can_restore_reviewed: bool,
     pub pending_journal_count: usize,
 }
 
@@ -278,8 +280,79 @@ pub fn preview(
         decisions,
         can_download_missing,
         can_sync_missing_both: false,
+        restore_choices: BTreeMap::new(),
+        can_restore_reviewed: false,
         pending_journal_count: 0,
     })
+}
+
+/// Only the surviving regular file can be restored. Skip never authorizes
+/// a mutation or a checkpoint over divergent inventories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreChoice {
+    KeepLocal,
+    KeepRemote,
+    Skip,
+}
+
+pub(crate) fn restore_choices(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+    object: bool,
+) -> BTreeMap<String, RestoreChoice> {
+    decisions
+        .iter()
+        .filter_map(|(path, decision)| {
+            if !matches!(decision, Decision::Conflict | Decision::ReviewDeletion)
+                || !crate::transfer::safe_local_download_leaf(path)
+                || (object && !safe_reviewed_object_leaf(path))
+            {
+                return None;
+            }
+            match (local.get(path), remote.get(path)) {
+                (None, Some(Node::File { .. })) => {
+                    Some((path.clone(), RestoreChoice::KeepRemote))
+                }
+                (Some(Node::File { size, .. }), None)
+                    if object && *size <= MAX_REVIEWED_OBJECT_UPLOAD =>
+                {
+                    Some((path.clone(), RestoreChoice::KeepLocal))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Apply explicit choices to a fresh server-derived decision map. Require
+/// exactly the eligible choices; never reinterpret an edit or a deletion as
+/// permission to replace a surviving file. The ordinary missing-file planner
+/// still validates aliases, root paths, capacity and the exact final union.
+pub(crate) fn resolve_restorations(
+    decisions: &BTreeMap<String, Decision>,
+    allowed: &BTreeMap<String, RestoreChoice>,
+    selected: &BTreeMap<String, RestoreChoice>,
+) -> Result<BTreeMap<String, Decision>> {
+    anyhow::ensure!(
+        !allowed.is_empty() && selected.len() == allowed.len(),
+        "Choose a resolution for every restorable conflict"
+    );
+    let mut resolved = decisions.clone();
+    for (path, choice) in selected {
+        anyhow::ensure!(
+            allowed.get(path) == Some(choice),
+            "Skipped, stale or unsupported conflict resolution"
+        );
+        let direction = match choice {
+            RestoreChoice::KeepLocal => Decision::CopyLocalToRemote,
+            RestoreChoice::KeepRemote => Decision::CopyRemoteToLocal,
+            RestoreChoice::Skip => anyhow::bail!("Skipped conflicts remain unresolved"),
+        };
+        resolved.insert(path.clone(), direction);
+    }
+    Ok(resolved)
 }
 
 /// Only a bounded, flat batch of genuinely absent local regular files is
@@ -516,6 +589,39 @@ mod tests {
         assert!(verify_download_result(&expected, &changed, &expected).is_err());
         assert!(verify_download_result(&expected, &changed, &changed).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_restore_preserves_surviving_version_and_rejects_skip_or_wrong_side() {
+        let local = Snapshot::from([("data.txt".into(), file(b"old"))]);
+        let remote = Snapshot::from([("data.txt".into(), file(b"new"))]);
+        let baseline = Checkpoint::new(
+            uuid::Uuid::new_v4().to_string(),
+            local.clone(),
+            local.clone(),
+        )
+        .unwrap();
+        let empty = Snapshot::new();
+        let decisions = compare(Some(&baseline), &empty, &remote).unwrap();
+        let allowed = restore_choices(&decisions, &empty, &remote, false);
+        assert_eq!(allowed.get("data.txt"), Some(&RestoreChoice::KeepRemote));
+        let resolved = resolve_restorations(&decisions, &allowed, &allowed).unwrap();
+        assert_eq!(
+            missing_download_paths(&resolved, &empty, &remote).unwrap(),
+            vec!["data.txt"]
+        );
+        for choice in [RestoreChoice::KeepLocal, RestoreChoice::Skip] {
+            let selected = BTreeMap::from([("data.txt".into(), choice)]);
+            assert!(resolve_restorations(&decisions, &allowed, &selected).is_err());
+        }
+        let decisions = compare(Some(&baseline), &local, &empty).unwrap();
+        assert!(restore_choices(&decisions, &local, &empty, false).is_empty());
+        let allowed = restore_choices(&decisions, &local, &empty, true);
+        let resolved = resolve_restorations(&decisions, &allowed, &allowed).unwrap();
+        let (_, expected) = missing_bidirectional_plan(&resolved, &local, &empty).unwrap();
+        assert_eq!(expected, local);
+        let decisions = compare(None, &local, &remote).unwrap();
+        assert!(restore_choices(&decisions, &local, &remote, true).is_empty());
     }
 
     #[test]

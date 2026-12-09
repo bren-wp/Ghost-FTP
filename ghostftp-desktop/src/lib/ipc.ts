@@ -22,6 +22,7 @@ import type {
   SyncDirection,
   SyncPlan,
   ThreeWayPreview,
+  RestoreChoice,
   SyncStrategy,
   TerminalDataEvent,
   TerminalExitEvent,
@@ -444,8 +445,10 @@ export const ipc = {
     remotePath: string,
     fingerprint: string,
   ) => invoke<string>("sync_three_way_checkpoint", { sessionId, localPath, remotePath, fingerprint }),
-  syncThreeWayDownloadMissing: (sessionId: SessionId, localPath: string, remotePath: string, fingerprint: string) =>
-    invoke<string>("sync_three_way_download_missing", { sessionId, localPath, remotePath, fingerprint }),
+  syncThreeWayDownloadMissing: (
+    sessionId: SessionId, localPath: string, remotePath: string, fingerprint: string,
+    resolutions?: Record<string, RestoreChoice>,
+  ) => invoke<string>("sync_three_way_download_missing", { sessionId, localPath, remotePath, fingerprint, resolutions }),
 
   syncExecute: (sessionId: SessionId, plan: SyncPlan) =>
     invoke<string[]>("sync_execute", { sessionId, plan }),
