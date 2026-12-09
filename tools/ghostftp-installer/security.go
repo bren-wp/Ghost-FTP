@@ -64,3 +64,18 @@ func decodeInstallerJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	}
 	return true
 }
+
+// Bind every request, including the unauthenticated session bootstrap, to
+// the exact loopback listener authority. Never trust a request's Host as
+// the sole source of truth for its expected Origin.
+func installerLocalHandler(expectedHost string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setInstallerSecurityHeaders(w)
+		origin := r.Header.Get("Origin")
+		if r.Host != expectedHost || (origin != "" && origin != "http://"+expectedHost) || strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			http.Error(w, "forbidden local request", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

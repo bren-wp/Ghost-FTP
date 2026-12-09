@@ -1,4 +1,4 @@
-> **Ghost FTP v1.0.1 Stable-channel candidate. Previous public release: v1.0.0. Publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Ghost FTP v1.0.2 Stable-channel candidate. Previous public release: v1.0.1. Publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP — Implemented Features
 

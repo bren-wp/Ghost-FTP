@@ -4,13 +4,11 @@
 //!
 //! Lifecycle:
 //!   1. Frontend calls `start_edit(session_id, remote_path)`.
-//!   2. Backend downloads the file to `tempdir/ghostftp-edits/{uuid}/{basename}`.
+//!   2. Backend downloads into a persistent app-data recovery workspace.
 //!   3. Backend opens the tempfile with the OS default editor.
-//!   4. A `notify` watcher monitors the tempfile's parent dir. On every Modify
-//!      event we debounce 500 ms, then upload the tempfile back to
-//!      `remote_path` and emit `editor://saved`.
-//!   5. Frontend can call `stop_edit(edit_id)` to clean up; or the manager's
-//!      Drop tears down the watcher when the AppState goes away.
+//!   4. The watcher conditionally saves only supported remote revisions.
+//!      Other connections keep local copies; ambiguous saves stop the watcher.
+//!   5. Closing stops watching but deliberately retains the recovery workspace.
 
 use crate::session::Session;
 use anyhow::{Context, Result};
@@ -43,6 +41,7 @@ pub struct EditStartedEvent {
     pub session_id: String,
     pub remote_path: String,
     pub local_temp_path: String,
+    pub conditional_remote_save: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -97,7 +96,7 @@ fn editor_fingerprint(path: &std::path::Path) -> Result<EditorFingerprint> {
 
 /// A failed local write must never truncate the only editable copy.
 /// Create a unique sibling, sync its bytes, then atomically replace the real
-/// file; a failed rename leaves the original untouched and discards staging.
+/// file; a failed rename retains staging as possible recovery evidence.
 fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Result<()> {
     let meta = std::fs::symlink_metadata(path).context("lstat local edit target")?;
     anyhow::ensure!(
@@ -108,32 +107,63 @@ fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Resul
     let staged = parent.join(format!(".ghostftp-edit-{}.tmp", Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    let result = (|| -> Result<()> {
-        let mut temp = options
-            .open(&staged)
-            .context("create editor staging copy")?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
-            .context("secure editor staging copy")?;
-        temp.write_all(content)
-            .context("write editor staging copy")?;
-        temp.sync_all().context("flush edited data to disk")?;
-        // Windows may forbid a rename while the staging handle is open.
-        // Close the handle before attempting the atomic promotion.
-        drop(temp);
-        // Fail closed if the original became a symlink while staging.
-        let current = std::fs::symlink_metadata(path).context("recheck edited target")?;
+    // Never delete a pathname after failed exclusive creation or promotion:
+    // ownership could be ambiguous, and staging may contain unsaved text.
+    let mut temp = options
+        .open(&staged)
+        .context("create editor staging copy")?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+        .context("secure editor staging copy")?;
+    temp.write_all(content)
+        .context("write editor staging copy")?;
+    temp.sync_all().context("flush edited data to disk")?;
+    // Windows may forbid a rename while the staging handle is open.
+    // Close the handle before attempting the atomic promotion.
+    drop(temp);
+    // Fail closed if the original became a symlink while staging.
+    let current = std::fs::symlink_metadata(path).context("recheck edited target")?;
+    anyhow::ensure!(
+        current.file_type().is_file(),
+        "editor target changed file type"
+    );
+    std::fs::rename(&staged, path).context("commit edited copy")?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+struct EditorDraft {
+    path: PathBuf,
+    // This state is live-session-only; disk contents are recovery data,
+    // never an authorization to replay a write after restart.
+    generation: Arc<std::sync::Mutex<u64>>,
+}
+
+impl EditorDraft {
+    async fn persist(&self, generation: u64, content: String) -> Result<()> {
         anyhow::ensure!(
-            current.file_type().is_file(),
-            "editor target changed file type"
+            generation > 0 && content.len() <= MAX_BUILTIN_EDITOR_BYTES,
+            "Invalid editor recovery draft"
         );
-        std::fs::rename(&staged, path).context("commit edited copy")?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
+        let path = self.path.clone();
+        let state = Arc::clone(&self.generation);
+        // Keep the ordering lock inside the blocking operation. Dropping
+        // the IPC future must not unlock an unfinished filesystem write.
+        tokio::task::spawn_blocking(move || {
+            let mut current = state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Editor draft ordering lock unavailable"))?;
+            if generation <= *current {
+                return Ok(());
+            }
+            write_editor_copy_atomically(&path, content.as_bytes())?;
+            *current = generation;
+            Ok(())
+        })
+        .await
+        .context("join editor draft write")?
     }
-    result
 }
 
 struct EditState {
@@ -141,8 +171,8 @@ struct EditState {
     _maintenance: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     /// Held only to keep the watcher alive. Dropping it stops the watcher.
     _watcher: RecommendedWatcher,
-    tempdir: PathBuf,
     local_path: PathBuf,
+    draft: Option<Arc<EditorDraft>>,
     write_gate: Arc<Mutex<()>>,
 }
 
@@ -173,31 +203,98 @@ impl EditManager {
         );
         let name = editor_local_leaf(&remote_path)?;
         let edit_id = Uuid::new_v4().to_string();
-        let parent = std::env::temp_dir().join("ghostftp-edits");
-        std::fs::create_dir_all(&parent).context("create private editor directory")?;
-        let meta = std::fs::symlink_metadata(&parent).context("lstat editor directory")?;
-        anyhow::ensure!(
-            meta.file_type().is_dir(),
-            "editor directory is not a real directory"
-        );
-        // Editor temp copies may contain .env, configuration secrets or source
-        // code. The default Unix mkdir umask can allow other users to read
-        // them; ensure no group/other traversal before downloading any data.
-        #[cfg(unix)]
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
-            .context("secure editor parent directory")?;
+        let parent = editor_recovery_dir(&app.path().app_data_dir()?)?;
         let base = parent.join(&edit_id);
         std::fs::create_dir(&base).context("create unique editor workspace")?;
         #[cfg(unix)]
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
             .context("secure editor workspace")?;
 
-        let local_path = base.join(name);
-
-        // Download the file into the tempfile.
-        download_to(&session, &remote_path, &local_path)
-            .await
-            .with_context(|| format!("downloading {remote_path}"))?;
+        // Separate metadata from the arbitrary server-controlled filename.
+        let content_dir = base.join("content");
+        std::fs::create_dir(&content_dir)?;
+        let local_path = content_dir.join(name);
+        let conditional_remote_save = matches!(
+            &*session,
+            Session::Object(obj) if obj.profile.protocol == "azure"
+                && !obj.profile.endpoint.as_ref().is_some_and(|value| !value.is_empty())
+        );
+        let revision = if conditional_remote_save {
+            let Session::Object(obj) = &*session else {
+                anyhow::bail!("Editor connection changed");
+            };
+            let (bytes, revision) =
+                read_object_editor_revision(obj.store.as_ref(), &remote_path).await?;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&local_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Some(revision)
+        } else {
+            download_to(&session, &remote_path, &local_path)
+                .await
+                .with_context(|| format!("downloading {remote_path}"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&local_path)?
+                .sync_all()?;
+            None
+        };
+        // A built-in draft is outside the watched content directory. Typing
+        // recovery must not trigger a network save before the user chooses Save.
+        let draft = if builtin
+            && std::fs::metadata(&local_path)?.len() <= MAX_BUILTIN_EDITOR_BYTES as u64
+        {
+            let path = base.join("draft.txt");
+            let mut initial = std::fs::File::open(&local_path)?;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            #[cfg(unix)]
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            std::io::copy(
+                &mut (&mut initial).take(MAX_BUILTIN_EDITOR_BYTES as u64 + 1),
+                &mut file,
+            )?;
+            anyhow::ensure!(
+                file.metadata()?.len() <= MAX_BUILTIN_EDITOR_BYTES as u64,
+                "Editor recovery draft exceeds size limit"
+            );
+            file.sync_all()?;
+            Some(Arc::new(EditorDraft {
+                path,
+                generation: Arc::new(std::sync::Mutex::new(0)),
+            }))
+        } else {
+            None
+        };
+        // Recovery metadata is descriptive only, never a remote-write grant.
+        let mut manifest = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(base.join("recovery.json"))?;
+        serde_json::to_writer(
+            &mut manifest,
+            &serde_json::json!({
+                "version": 1,
+                "editId": edit_id,
+                "profileId": session.profile().id,
+                "remotePath": remote_path,
+                "fileName": name,
+                "draftFile": draft.as_ref().map(|_| "draft.txt"),
+                "remoteSaveRequiresFreshReview": true
+            }),
+        )?;
+        manifest.sync_all()?;
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&content_dir)?.sync_all()?;
+            std::fs::File::open(&base)?.sync_all()?;
+            std::fs::File::open(&parent)?.sync_all()?;
+        }
 
         // A content-aware baseline prevents our initial download from being
         // uploaded again, and catches equal-mtime edits from native editors.
@@ -237,7 +334,7 @@ impl EditManager {
         // Watch the parent dir so atomic-rename saves (write to .swp, rename
         // over) still trigger us.
         watcher
-            .watch(&base, RecursiveMode::NonRecursive)
+            .watch(&content_dir, RecursiveMode::NonRecursive)
             .context("watching tempdir")?;
 
         // Spawn the debounce + upload task. Lives as long as the watcher
@@ -251,6 +348,7 @@ impl EditManager {
         tokio::spawn(async move {
             let _maintenance = task_maintenance;
             let mut last_uploaded = initial_fingerprint;
+            let mut revision = revision;
             let debounce = Duration::from_millis(500);
 
             loop {
@@ -288,14 +386,24 @@ impl EditManager {
                     continue;
                 }
 
-                match upload_from(
-                    &upload_session,
-                    upload_local.to_string_lossy().as_ref(),
-                    &upload_remote,
-                )
-                .await
-                {
-                    Ok(bytes) => {
+                let result = match (&*upload_session, revision.as_ref()) {
+                    (Session::Object(obj), Some(expected)) => {
+                        save_object_editor_revision(
+                            obj.store.as_ref(),
+                            &upload_remote,
+                            &upload_local,
+                            &fingerprint,
+                            expected,
+                        )
+                        .await
+                    }
+                    _ => Err(anyhow::anyhow!(
+                        "Local recovery copy retained; this connection has no verified conditional remote save"
+                    )),
+                };
+                match result {
+                    Ok((bytes, next_revision)) => {
+                        revision = Some(next_revision);
                         // Only successful uploads acknowledge a local version.
                         // A failed remote write must stay dirty for the next
                         // periodic retry; never claim the save is complete.
@@ -318,21 +426,23 @@ impl EditManager {
                                 message: e.to_string(),
                             },
                         );
+                        // A conflict or ambiguous acknowledgement is never
+                        // automatically retried against a newer revision.
+                        return;
                     }
                 }
             }
         });
 
-        // Spawn the editor — non-blocking; we keep watching regardless of
-        // whether the editor process exits. Uses the configured editor command
-        // when set, else the OS default app. If launch fails, explicitly drop
-        // the watcher and remove the downloaded temp copy; the edit was never
-        // registered in `sessions`, so stop() cannot clean it up later.
+        // A failed external editor launch still leaves a recoverable copy.
+        // Never remove data merely because a process launch failed.
         if !builtin {
             if let Err(error) = spawn_editor(&local_path, editor.as_deref()) {
                 drop(watcher);
-                let _ = std::fs::remove_dir_all(&base);
-                return Err(error);
+                return Err(error.context(format!(
+                    "Recovery copy retained at {}",
+                    local_path.display()
+                )));
             }
         }
 
@@ -341,6 +451,7 @@ impl EditManager {
             session_id,
             remote_path,
             local_temp_path: local_path.to_string_lossy().into_owned(),
+            conditional_remote_save,
         };
 
         self.sessions.lock().await.insert(
@@ -348,8 +459,8 @@ impl EditManager {
             EditState {
                 _maintenance: maintenance,
                 _watcher: watcher,
-                tempdir: base,
                 local_path,
+                draft,
                 write_gate: Arc::new(Mutex::new(())),
             },
         );
@@ -412,13 +523,29 @@ impl EditManager {
         .context("join atomic editor write")?
     }
 
+    pub async fn write_draft(&self, edit_id: &str, generation: u64, content: String) -> Result<()> {
+        let (draft, maintenance) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(edit_id)
+                .context("editing session is no longer active")?;
+            (
+                session
+                    .draft
+                    .clone()
+                    .context("No built-in recovery draft")?,
+                Arc::clone(&session._maintenance),
+            )
+        };
+        let _maintenance = maintenance;
+        draft.persist(generation, content).await
+    }
+
     pub async fn stop(&self, edit_id: &str) -> Result<()> {
-        let removed = self.sessions.lock().await.remove(edit_id);
-        if let Some(state) = removed {
-            // Dropping `state` drops the watcher, which terminates the
-            // debounce task on its next recv. Clean up the temp dir.
-            let _ = std::fs::remove_dir_all(&state.tempdir);
-        }
+        // External editors can still write after closing this session.
+        // Never delete the only recovery copy, even after an acknowledgement.
+        // Retention is intentionally conservative pending explicit safe cleanup.
+        self.sessions.lock().await.remove(edit_id);
         Ok(())
     }
 }
@@ -427,6 +554,46 @@ impl Default for EditManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Only a fixed application-owned directory is exposed for manual recovery.
+/// It is never accepted from the webview and does not authorize an upload.
+fn editor_recovery_dir(data_dir: &std::path::Path) -> Result<PathBuf> {
+    let parent = data_dir.join("editor-recovery");
+    std::fs::create_dir_all(&parent).context("create private editor directory")?;
+    let meta = std::fs::symlink_metadata(&parent).context("lstat editor directory")?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "editor directory is not a real directory"
+    );
+    let canonical = std::fs::canonicalize(&parent)?;
+    anyhow::ensure!(
+        canonical == std::fs::canonicalize(data_dir)?.join("editor-recovery"),
+        "Editor recovery directory was redirected"
+    );
+    #[cfg(unix)]
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .context("secure editor parent directory")?;
+    Ok(parent)
+}
+
+pub(crate) async fn open_recovery_folder(app: AppHandle) -> Result<()> {
+    let data_dir = app.path().app_data_dir()?;
+    tokio::task::spawn_blocking(move || {
+        let dir = editor_recovery_dir(&data_dir)?;
+        #[cfg(windows)]
+        crate::windows_process::open_with_shell(dir.as_os_str())?;
+        #[cfg(unix)]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .context("open editor recovery directory")?;
+        }
+        Ok(())
+    })
+    .await
+    .context("join editor recovery directory operation")?
 }
 
 /// Use the same portable name policy as ordinary downloads. Never resolve a
@@ -729,6 +896,96 @@ async fn download_to(
     Ok(())
 }
 
+/// The revision comes from the same GET as the downloaded bytes, not a
+/// separate HEAD which could observe a different object.
+async fn read_object_editor_revision(
+    store: &dyn object_store::ObjectStore,
+    remote_path: &str,
+) -> Result<(bytes::Bytes, object_store::UpdateVersion)> {
+    let path = object_store::path::Path::from(remote_path.trim_start_matches('/'));
+    let result = store.get(&path).await?;
+    anyhow::ensure!(
+        result.meta.size as u64 <= MAX_EDITOR_FINGERPRINT_BYTES,
+        "Remote file exceeds the conditional editor size limit"
+    );
+    let revision = object_store::UpdateVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    anyhow::ensure!(
+        revision.e_tag.is_some(),
+        "Remote editor revision unavailable"
+    );
+    use futures::StreamExt;
+
+    let expected_size = result.meta.size as u64;
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        anyhow::ensure!(
+            (bytes.len() as u64).saturating_add(chunk.len() as u64) <= MAX_EDITOR_FINGERPRINT_BYTES,
+            "Remote file exceeds the conditional editor size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    anyhow::ensure!(
+        bytes.len() as u64 == expected_size,
+        "Remote editor read length changed"
+    );
+    Ok((bytes::Bytes::from(bytes), revision))
+}
+
+async fn save_object_editor_revision(
+    store: &dyn object_store::ObjectStore,
+    remote_path: &str,
+    local_path: &std::path::Path,
+    fingerprint: &EditorFingerprint,
+    revision: &object_store::UpdateVersion,
+) -> Result<(u64, object_store::UpdateVersion)> {
+    use tokio::io::AsyncReadExt;
+
+    let expected = fingerprint
+        .digest
+        .context("Edited file exceeds the conditional save limit")?;
+    let file = tokio::fs::File::open(local_path).await?;
+    let mut buffer = Vec::new();
+    file.take(MAX_EDITOR_FINGERPRINT_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .await?;
+    let digest: [u8; 32] = Sha256::digest(&buffer).into();
+    anyhow::ensure!(
+        buffer.len() as u64 == fingerprint.size && digest == expected,
+        "Local editor content changed during save"
+    );
+    anyhow::ensure!(
+        revision.e_tag.is_some(),
+        "Remote editor revision unavailable"
+    );
+    let path = object_store::path::Path::from(remote_path.trim_start_matches('/'));
+    let result = store
+        .put_opts(
+            &path,
+            bytes::Bytes::from(buffer).into(),
+            object_store::PutOptions {
+                mode: object_store::PutMode::Update(revision.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .context("Conditional remote save rejected; recovery copy retained")?;
+    let (observed, next) = read_object_editor_revision(store, remote_path).await?;
+    let actual: [u8; 32] = Sha256::digest(&observed).into();
+    anyhow::ensure!(
+        result.e_tag.is_some()
+            && next.e_tag == result.e_tag
+            && next.version == result.version
+            && actual == expected,
+        "Remote save acknowledgement or content could not be verified"
+    );
+    Ok((fingerprint.size, next))
+}
+
 /// Upload a local file back to `remote_path`, returning the byte count. Writes
 /// in place (replacing whatever is at `remote_path`) on every backend — also the
 /// engine behind the Agent Bridge's `write` on protocols with no direct write op.
@@ -991,6 +1248,110 @@ pub(crate) async fn upload_from(
 #[cfg(test)]
 mod builtin_editor_integrity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conditional_editor_conflict_retains_both_versions() {
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+        let store = InMemory::new();
+        let path = Path::from("index.txt");
+        store
+            .put(&path, bytes::Bytes::from_static(b"original").into())
+            .await
+            .unwrap();
+        let (_, revision) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ghostftp-editor-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("index.txt");
+        std::fs::write(&local, b"my draft").unwrap();
+        let fingerprint = editor_fingerprint(&local).unwrap();
+        store
+            .put(&path, bytes::Bytes::from_static(b"other writer").into())
+            .await
+            .unwrap();
+        assert!(
+            save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &revision)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&local).unwrap(), b"my draft");
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"other writer"
+        );
+        let (_, current) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        save_object_editor_revision(&store, "index.txt", &local, &fingerprint, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"my draft"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_draft_rejects_out_of_order_writes_and_retains_latest_text() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-draft-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("draft.txt");
+        std::fs::write(&path, b"initial").unwrap();
+        let draft = EditorDraft {
+            path: path.clone(),
+            generation: Arc::new(std::sync::Mutex::new(0)),
+        };
+        draft.persist(2, "latest".into()).await.unwrap();
+        draft.persist(1, "stale".into()).await.unwrap();
+        assert!(draft.persist(0, "invalid".into()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
+        drop(draft);
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editor_recovery_directory_preserves_drafts_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let recovery = editor_recovery_dir(&dir).unwrap();
+        let draft = recovery.join("draft.txt");
+        std::fs::write(&draft, b"unsaved text").unwrap();
+        assert_eq!(editor_recovery_dir(&dir).unwrap(), recovery);
+        assert_eq!(std::fs::read(&draft).unwrap(), b"unsaved text");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_recovery_directory_refuses_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ghostftp-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("other");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, dir.join("editor-recovery")).unwrap();
+        assert!(editor_recovery_dir(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn editor_rejects_unsafe_local_leaf_names() {

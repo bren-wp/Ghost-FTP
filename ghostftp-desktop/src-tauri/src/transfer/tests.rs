@@ -2,6 +2,205 @@
 use super::download_staging::DownloadStagingOpenFailure;
 use super::*;
 
+#[tokio::test]
+async fn reviewed_download_rejects_same_length_wrong_content_before_promotion() {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("ghostftp-reviewed-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&root).await.unwrap();
+    let stage = root.join("stage");
+    tokio::fs::write(&stage, b"new").await.unwrap();
+    let file = tokio::fs::File::open(&stage).await.unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"new"));
+    assert!(verify_reviewed_download(&file, &expected).await.is_ok());
+    tokio::fs::write(&stage, b"bad").await.unwrap();
+    assert!(verify_reviewed_download(&file, &expected).await.is_err());
+    drop(file);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn pinned_sync_root_detects_directory_replacement_at_same_path() {
+    let base = std::env::temp_dir().join(format!("ghostftp-root-{}", Uuid::new_v4()));
+    let root = base.join("root");
+    let moved = base.join("original");
+    std::fs::create_dir_all(&root).unwrap();
+    let first = DownloadParentGuard::open(&root.join("file")).unwrap();
+    let identity = first.directory_identity().unwrap();
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let second = DownloadParentGuard::open(&root.join("file")).unwrap();
+    assert_ne!(identity, second.directory_identity().unwrap());
+    assert!(first.verify().is_err());
+    assert!(second.verify().is_ok());
+    drop(first);
+    drop(second);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn onedrive_upload_session_preserves_policy_and_requires_final_commit() {
+    use reqwest::StatusCode;
+
+    let create = onedrive_upload_session_args(false);
+    assert_eq!(create["item"]["@microsoft.graph.conflictBehavior"], "fail");
+    let replace = onedrive_upload_session_args(true);
+    assert_eq!(
+        replace["item"]["@microsoft.graph.conflictBehavior"],
+        "replace"
+    );
+    assert!(verify_onedrive_chunk_ack(StatusCode::ACCEPTED, false).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::ACCEPTED, true).is_err());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CREATED, false).is_err());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CREATED, true).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::OK, true).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CONFLICT, true).is_err());
+}
+
+#[test]
+fn cloud_lookup_never_grants_new_replacement_authority() {
+    assert!(reject_unreviewed_cloud_replacement(false, true).is_err());
+    assert!(reject_unreviewed_cloud_replacement(false, false).is_ok());
+    assert!(reject_unreviewed_cloud_replacement(true, true).is_ok());
+    assert!(reject_unreviewed_cloud_replacement(true, false).is_ok());
+}
+
+#[test]
+fn webdav_nonreplacement_put_carries_server_precondition() {
+    let client = reqwest::Client::new();
+    let url = "https://example.invalid/report.txt";
+    let create = webdav_upload_precondition(client.put(url), false)
+        .build()
+        .unwrap();
+    assert_eq!(
+        create
+            .headers()
+            .get(reqwest::header::IF_NONE_MATCH)
+            .unwrap(),
+        "*"
+    );
+    let overwrite = webdav_upload_precondition(client.put(url), true)
+        .build()
+        .unwrap();
+    assert!(!overwrite
+        .headers()
+        .contains_key(reqwest::header::IF_NONE_MATCH));
+}
+
+#[test]
+fn dropbox_nonreplacement_upload_requests_strict_conflict() {
+    let create = dropbox_upload_args("/report.txt", false);
+    assert_eq!(create["mode"], "add");
+    assert_eq!(create["autorename"], false);
+    assert_eq!(create["strict_conflict"], true);
+    let replace = dropbox_upload_args("/report.txt", true);
+    assert_eq!(replace["mode"], "overwrite");
+    assert_eq!(replace["autorename"], false);
+    assert_eq!(replace["strict_conflict"], false);
+}
+
+#[tokio::test]
+async fn reviewed_object_payload_is_immutable_and_preserves_concurrent_destination() {
+    use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStore};
+    use sha2::{Digest, Sha256};
+
+    let base = std::env::temp_dir().join(format!("ghostftp-reviewed-put-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let local_root = base.join("local");
+    std::fs::create_dir(&local_root).unwrap();
+    let local = local_root.join("data.txt");
+    std::fs::write(&local, b"old").unwrap();
+    let db = Arc::new(crate::db::Db::open(&base.join("ghostftp.db")).unwrap());
+    let root = ReviewedDownloadRoot::new(local_root, db).unwrap();
+    let reviewed = ReviewedObjectUpload {
+        root,
+        size: 3,
+        sha256: format!("{:x}", Sha256::digest(b"old")),
+    };
+    let bytes = read_reviewed_object_payload(&local, &reviewed)
+        .await
+        .unwrap();
+    std::fs::write(&local, b"new").unwrap();
+    assert!(read_reviewed_object_payload(&local, &reviewed)
+        .await
+        .is_err());
+    let store = InMemory::new();
+    let destination = ObjectPath::from("data.txt");
+    put_object_with_policy(&store, &destination, bytes.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&destination)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        bytes
+    );
+    let occupied = ObjectPath::from("occupied.txt");
+    store
+        .put(&occupied, bytes::Bytes::from_static(b"concurrent").into())
+        .await
+        .unwrap();
+    assert!(put_object_with_policy(&store, &occupied, bytes, false)
+        .await
+        .is_err());
+    assert_eq!(
+        store
+            .get(&occupied)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"concurrent"
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    drop(reviewed);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn conditional_object_upload_preserves_a_concurrent_destination() {
+    use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+    let store = InMemory::new();
+    let path = Path::from("sync/report.txt");
+    assert!(matches!(
+        store.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    // Simulate a competing writer after the absence check.
+    store
+        .put(&path, bytes::Bytes::from_static(b"concurrent").into())
+        .await
+        .unwrap();
+    assert!(
+        put_object_with_policy(&store, &path, bytes::Bytes::from_static(b"reviewed"), false)
+            .await
+            .is_err()
+    );
+    let actual = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"concurrent");
+
+    let new_path = Path::from("sync/new.txt");
+    put_object_with_policy(&store, &new_path, bytes::Bytes::from_static(b"new"), false)
+        .await
+        .unwrap();
+    let actual = store.get(&new_path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"new");
+
+    put_object_with_policy(&store, &path, bytes::Bytes::from_static(b"explicit"), true)
+        .await
+        .unwrap();
+    let actual = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(actual.as_ref(), b"explicit");
+}
+
 #[test]
 fn agent_delta_completion_checks_remote_size_and_reused_bytes() {
     assert!(verify_agent_delta_upload_completion(1000, 800, 800, 1000, 1000).is_ok());

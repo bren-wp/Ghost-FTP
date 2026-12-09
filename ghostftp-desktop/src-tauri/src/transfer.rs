@@ -1130,6 +1130,19 @@ use self::integrity::{
 
 mod download_staging;
 mod recovery_authorization;
+
+/// Domain-separated synchronization evidence uses the existing OS-vault
+/// authentication key, but never grants a transfer-recovery admission.
+pub(crate) fn seal_sync_journal(payload: &[u8]) -> Result<String> {
+    Ok(serde_json::to_string(&recovery_authorization::seal_new(
+        payload,
+    )?)?)
+}
+
+pub(crate) fn verify_sync_journal(payload: &[u8], proof: &str) -> Result<()> {
+    let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
+    recovery_authorization::verify(payload, &proof)
+}
 mod remote_upload_staging;
 mod retry_gate;
 use download_staging::{
@@ -2772,8 +2785,11 @@ impl TransferManager {
                         id_for_task,
                         session,
                         remote_path,
-                        final_path,
-                        allow_replace,
+                        DownloadTarget {
+                            final_path,
+                            allow_replace,
+                            reviewed: None,
+                        },
                         app_for_task,
                     ),
                 )
@@ -2794,6 +2810,7 @@ impl TransferManager {
                         UploadSource {
                             local,
                             expected_sha256: expected_source_sha256,
+                            reviewed: None,
                         },
                         final_remote,
                         allow_replace,
@@ -2963,6 +2980,53 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
+        self.start_download_inner(session, remote_path, local_dir, policy, app, None)
+            .await
+    }
+
+    pub(crate) async fn start_reviewed_download(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        root: ReviewedDownloadRoot,
+        expected_sha256: String,
+        app: AppHandle,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            matches!(
+                &*session,
+                Session::Ssh(_) | Session::Ftp(_) | Session::Object(_)
+            ),
+            "Reviewed download requires a content-verified backend"
+        );
+        let local_dir = root
+            .path
+            .to_str()
+            .context("Reviewed download root is not valid UTF-8")?
+            .to_string();
+        self.start_download_inner(
+            session,
+            remote_path,
+            local_dir,
+            OverwritePolicy::Skip,
+            app,
+            Some(ReviewedDownload {
+                parent_guard: root.guard,
+                expected_sha256,
+            }),
+        )
+        .await
+    }
+
+    async fn start_download_inner(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        local_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        reviewed: Option<ReviewedDownload>,
+    ) -> Result<String> {
         let _admission = self.transfer_admission()?;
         let file_name = basename(&remote_path);
         anyhow::ensure!(
@@ -2970,9 +3034,13 @@ impl TransferManager {
             "download path contains an unsafe local filename"
         );
         let local_root = PathBuf::from(&local_dir);
-        tokio::fs::create_dir_all(&local_root)
-            .await
-            .with_context(|| format!("create download directory {}", local_root.display()))?;
+        if let Some(reviewed) = &reviewed {
+            reviewed.parent_guard.verify()?;
+        } else {
+            tokio::fs::create_dir_all(&local_root)
+                .await
+                .with_context(|| format!("create download directory {}", local_root.display()))?;
+        }
         let size = remote_size(&session, &remote_path).await.unwrap_or(0);
 
         let initial = local_root.join(file_name);
@@ -3011,7 +3079,10 @@ impl TransferManager {
             final_path: final_path.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         };
-        let descriptor = if skip {
+        // A reviewed sync transfer depends on a live pinned directory and
+        // content fingerprint. A generic retry cannot reconstruct that review.
+        // Persist its history, but require a new comparison after interruption.
+        let descriptor = if skip || reviewed.is_some() {
             descriptor
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
@@ -3025,15 +3096,17 @@ impl TransferManager {
             return Ok(id);
         }
 
-        self.retry.lock().await.insert(
-            id.clone(),
-            RetryInfo::Download {
-                session: Arc::clone(&session),
-                remote_path: remote_path.clone(),
-                final_path: final_path.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        if reviewed.is_none() {
+            self.retry.lock().await.insert(
+                id.clone(),
+                RetryInfo::Download {
+                    session: Arc::clone(&session),
+                    remote_path: remote_path.clone(),
+                    final_path: final_path.clone(),
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                },
+            );
+        }
         self.waiting.lock().await.push_back(id.clone());
         self.pauses
             .lock()
@@ -3054,8 +3127,11 @@ impl TransferManager {
                 id_for_task,
                 session,
                 remote_path,
-                final_path,
-                policy == OverwritePolicy::Overwrite,
+                DownloadTarget {
+                    final_path,
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                    reviewed,
+                },
                 app,
             ),
         )
@@ -3283,6 +3359,58 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
+        self.start_upload_inner(session, local_path, remote_dir, policy, app, None)
+            .await
+    }
+
+    pub(crate) async fn start_reviewed_object_upload(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        root: ReviewedDownloadRoot,
+        node: crate::sync::three_way::Node,
+        app: AppHandle,
+    ) -> Result<String> {
+        let crate::sync::three_way::Node::File { size, sha256 } = node else {
+            anyhow::bail!("Reviewed upload source is not a regular file");
+        };
+        anyhow::ensure!(
+            matches!(&*session, Session::Object(obj) if obj.profile.protocol == "azure"
+                && !obj.profile.endpoint.as_ref().is_some_and(|endpoint| !endpoint.is_empty()))
+                && size <= crate::sync::three_way::MAX_REVIEWED_OBJECT_UPLOAD,
+            "Reviewed upload requires a standard Azure conditional single put"
+        );
+        let (parent, name) = crate::remotefs::remote_destination_parent_name(&remote_path)?;
+        anyhow::ensure!(
+            crate::sync::three_way::safe_reviewed_object_leaf(name),
+            "Unsafe reviewed object filename"
+        );
+        root.verify()?;
+        let local = root.path.join(name);
+        let local_path = local
+            .to_str()
+            .context("Invalid local upload path")?
+            .to_string();
+        self.start_upload_inner(
+            session,
+            local_path,
+            parent.to_string(),
+            OverwritePolicy::Skip,
+            app,
+            Some(ReviewedObjectUpload { root, size, sha256 }),
+        )
+        .await
+    }
+
+    async fn start_upload_inner(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        local_path: String,
+        remote_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        reviewed: Option<ReviewedObjectUpload>,
+    ) -> Result<String> {
         let _admission = self.transfer_admission()?;
         let local = PathBuf::from(&local_path);
         // Native file pickers can return a symlink even when the UI has no
@@ -3305,6 +3433,10 @@ impl TransferManager {
                 anyhow::anyhow!("upload source has an unsafe filename: {}", local.display())
             })?;
         let size = metadata.len();
+        if let Some(reviewed) = &reviewed {
+            reviewed.root.verify()?;
+            anyhow::ensure!(size == reviewed.size, "Reviewed upload size changed");
+        }
 
         // Join with the separator the destination already uses, and don't add a
         // second one. A Windows agent target spelled `C:\srv\` used to produce
@@ -3341,7 +3473,7 @@ impl TransferManager {
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         };
-        let descriptor = if skip {
+        let descriptor = if skip || reviewed.is_some() {
             descriptor
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
@@ -3356,15 +3488,17 @@ impl TransferManager {
             return Ok(id);
         }
 
-        self.retry.lock().await.insert(
-            id.clone(),
-            RetryInfo::Upload {
-                session: Arc::clone(&session),
-                local: local.clone(),
-                final_remote: final_remote.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        if reviewed.is_none() {
+            self.retry.lock().await.insert(
+                id.clone(),
+                RetryInfo::Upload {
+                    session: Arc::clone(&session),
+                    local: local.clone(),
+                    final_remote: final_remote.clone(),
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                },
+            );
+        }
         self.waiting.lock().await.push_back(id.clone());
         self.pauses
             .lock()
@@ -3387,6 +3521,7 @@ impl TransferManager {
                 UploadSource {
                     local,
                     expected_sha256: expected_source_sha256,
+                    reviewed,
                 },
                 final_remote,
                 policy == OverwritePolicy::Overwrite,
@@ -4836,6 +4971,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio::io::AsyncReadExt;
 
@@ -4852,6 +4988,12 @@ impl TransferManager {
             .await
             .with_context(|| format!("stat {}", local_path.display()))?;
         let size = meta.len();
+        // Multipart completion on this adapter does not carry a create-only
+        // condition. Never fall back to an unconditional write for Skip/Rename.
+        anyhow::ensure!(
+            allow_replace || size <= 16 * 1024 * 1024,
+            "Conditional object upload exceeds the supported single-put size"
+        );
         let mut file = tokio::fs::File::open(local_path)
             .await
             .with_context(|| format!("open {}", local_path.display()))?;
@@ -4861,11 +5003,15 @@ impl TransferManager {
             let mut buf = Vec::with_capacity(size as usize);
             (&mut file).take(size + 1).read_to_end(&mut buf).await?;
             require_exact_upload_length(size, buf.len() as u64)?;
-            session
-                .store
-                .put(&p, bytes::Bytes::from(buf).into())
-                .await
-                .with_context(|| format!("s3 put {key}"))?;
+            self.checkpoint(id, 0).await?;
+            put_object_with_policy(
+                session.store.as_ref(),
+                &p,
+                bytes::Bytes::from(buf),
+                allow_replace,
+            )
+            .await
+            .with_context(|| format!("object put {key}"))?;
             self.update(id, |t| t.transferred = size).await;
             if let Some(t) = self.get(id).await {
                 let _ = app.emit("transfer://progress", &t);
@@ -4999,6 +5145,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio_util::io::ReaderStream;
 
@@ -5017,10 +5164,11 @@ impl TransferManager {
         self.checkpoint(id, size).await?;
 
         let url = session.url_for(remote_path, false);
-        let resp = session
+        let request = session
             .request(reqwest::Method::PUT, url)
             .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(body)
+            .body(body);
+        let resp = webdav_upload_precondition(request, allow_replace)
             .send()
             .await
             .with_context(|| format!("PUT {remote_path}"))?;
@@ -5144,7 +5292,7 @@ impl TransferManager {
         Ok(file)
     }
 
-    /// Upload a file to Dropbox via `/2/files/upload` (overwrite mode). Simple
+    /// Upload a file to Dropbox via `/2/files/upload` with the selected policy. Simple
     /// single-shot upload; Dropbox caps that at 150 MB, so larger files are
     /// refused with a clear message (chunked upload_session is a follow-up).
     async fn run_dropbox_upload(
@@ -5154,6 +5302,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio_util::io::ReaderStream;
 
@@ -5175,10 +5324,7 @@ impl TransferManager {
         }
 
         let dbx = crate::remotefs::dropbox::dropbox_api_path(remote_path);
-        let arg = serde_json::json!({
-            "path": dbx, "mode": "overwrite", "autorename": false, "mute": true
-        })
-        .to_string();
+        let arg = dropbox_upload_args(&dbx, allow_replace).to_string();
         let url = format!("{}/2/files/upload", session.content_base);
 
         // Proactive refresh covers the common case; on a hard 401 we refresh and
@@ -5432,6 +5578,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         self.update(id, |t| t.status = TransferStatus::Transferring)
             .await;
@@ -5446,13 +5593,29 @@ impl TransferManager {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4 * 1024 * 1024);
 
-        if size <= simple_max {
+        // The simple PUT path is unconditional. Use a provider-side conflict
+        // policy for all non-replacing writes, including small files.
+        if allow_replace && size <= simple_max {
             self.checkpoint(id, size).await?;
             self.onedrive_simple_upload(id, &session, local_path, remote_path)
                 .await?;
         } else {
-            self.onedrive_session_upload(id, &session, local_path, remote_path, size, app)
-                .await?;
+            anyhow::ensure!(
+                size > 0,
+                "Conditional OneDrive upload of an empty file is unsupported"
+            );
+            self.onedrive_session_upload(
+                id,
+                &session,
+                local_path,
+                remote_path,
+                OneDriveUploadOptions {
+                    size,
+                    allow_replace,
+                },
+                app,
+            )
+            .await?;
         }
         self.update(id, |t| t.transferred = size).await;
         Ok(())
@@ -5506,15 +5669,17 @@ impl TransferManager {
         session: &Arc<OneDriveSession>,
         local_path: &Path,
         remote_path: &str,
-        size: u64,
+        options: OneDriveUploadOptions,
         app: &AppHandle,
     ) -> Result<()> {
-        // Create the upload session.
+        let OneDriveUploadOptions {
+            size,
+            allow_replace,
+        } = options;
+        // Create the upload session with an explicit provider collision policy.
         let item = crate::remotefs::onedrive::item_ref(remote_path);
         let create = format!("{item}/createUploadSession");
-        let body = serde_json::json!({
-            "item": { "@microsoft.graph.conflictBehavior": "replace" }
-        });
+        let body = onedrive_upload_session_args(allow_replace);
         let sess = session
             .rpc(reqwest::Method::POST, &create, Some(&body))
             .await?;
@@ -5565,7 +5730,19 @@ impl TransferManager {
                     "upload {remote_path} chunk failed ({code}): {text}"
                 ));
             }
-            offset += filled as u64;
+            let next_offset = offset + filled as u64;
+            verify_onedrive_chunk_ack(resp.status(), next_offset == size)?;
+            if next_offset == size {
+                let item: serde_json::Value = resp.json().await?;
+                anyhow::ensure!(
+                    item.get("id")
+                        .and_then(|id| id.as_str())
+                        .is_some_and(|id| !id.is_empty())
+                        && item.get("size").and_then(|size| size.as_u64()) == Some(size),
+                    "OneDrive final upload response did not confirm the expected item"
+                );
+            }
+            offset = next_offset;
             if last_emit.elapsed() > Duration::from_millis(100) {
                 self.update(id, |t| t.transferred = offset).await;
                 if let Some(t) = self.get(id).await {
@@ -5645,6 +5822,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         _app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use crate::session::gdrive::{basename, normalize, parent_of};
 
@@ -5659,6 +5837,7 @@ impl TransferManager {
         let name = basename(&norm).to_string();
         let parent_id = session.folder_id(&parent_of(&norm)).await?;
         let existing = session.find_child(&parent_id, &name).await?;
+        reject_unreviewed_cloud_replacement(allow_replace, existing.is_some())?;
         let bytes = read_cloud_upload_bounded(local_path, size).await?;
         let token = session.access_token().await?;
         self.checkpoint(id, size).await?;
@@ -5784,6 +5963,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         _app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use crate::session::boxdrive::{basename, normalize, parent_of};
 
@@ -5798,6 +5978,7 @@ impl TransferManager {
         let name = basename(&norm).to_string();
         let parent_id = session.folder_id(&parent_of(&norm)).await?;
         let existing = session.find_child(&parent_id, &name).await?;
+        reject_unreviewed_cloud_replacement(allow_replace, existing.is_some())?;
         // Box multipart supports a streaming body. Do not allocate the entire
         // local file (potentially >4 GiB) into process memory.
         let input = tokio::fs::File::open(local_path)
@@ -5893,6 +6074,92 @@ async fn webdav_head(session: &Arc<WebdavSession>, path: &str) -> Result<(u64, b
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((size, true))
+}
+
+struct OneDriveUploadOptions {
+    size: u64,
+    allow_replace: bool,
+}
+
+fn onedrive_upload_session_args(allow_replace: bool) -> serde_json::Value {
+    serde_json::json!({
+        "item": {
+            "@microsoft.graph.conflictBehavior": if allow_replace { "replace" } else { "fail" }
+        }
+    })
+}
+
+/// HTTP 202 acknowledges a fragment, not publication of a drive item.
+fn verify_onedrive_chunk_ack(status: reqwest::StatusCode, final_chunk: bool) -> Result<()> {
+    use reqwest::StatusCode;
+    let valid = if final_chunk {
+        matches!(status, StatusCode::OK | StatusCode::CREATED)
+    } else {
+        status == StatusCode::ACCEPTED
+    };
+    anyhow::ensure!(valid, "OneDrive upload completion was not confirmed");
+    Ok(())
+}
+
+/// The adapter must not upgrade a create request to a content replacement
+/// when a fresh lookup observes an occupied destination.
+fn reject_unreviewed_cloud_replacement(allow_replace: bool, occupied: bool) -> Result<()> {
+    anyhow::ensure!(
+        allow_replace || !occupied,
+        "File conflict: destination is occupied; replacement was not authorized"
+    );
+    Ok(())
+}
+
+/// Ask the WebDAV server to evaluate the absence condition at PUT time.
+/// Server conformance and atomicity must still be verified independently.
+fn webdav_upload_precondition(
+    request: reqwest::RequestBuilder,
+    allow_replace: bool,
+) -> reqwest::RequestBuilder {
+    if allow_replace {
+        request
+    } else {
+        request.header(reqwest::header::IF_NONE_MATCH, "*")
+    }
+}
+
+/// Dropbox must reject a name collision instead of changing the selected
+/// destination or replacing the competing writer's file.
+fn dropbox_upload_args(path: &str, allow_replace: bool) -> serde_json::Value {
+    serde_json::json!({
+        "path": path,
+        "mode": if allow_replace { "overwrite" } else { "add" },
+        "autorename": false,
+        "strict_conflict": !allow_replace,
+        "mute": true
+    })
+}
+
+/// The destination existence probe is advisory; enforce the actual condition
+/// at the object-store service. Unsupported conditional puts fail closed.
+async fn put_object_with_policy(
+    store: &dyn object_store::ObjectStore,
+    path: &object_store::path::Path,
+    bytes: bytes::Bytes,
+    allow_replace: bool,
+) -> Result<()> {
+    let mode = if allow_replace {
+        object_store::PutMode::Overwrite
+    } else {
+        object_store::PutMode::Create
+    };
+    store
+        .put_opts(
+            path,
+            bytes.into(),
+            object_store::PutOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 async fn object_exists_fail_closed(
@@ -6404,10 +6671,14 @@ async fn run_download_task(
     id: String,
     session: Arc<Session>,
     remote_path: String,
-    final_path: PathBuf,
-    allow_replace: bool,
+    target: DownloadTarget,
     app: AppHandle,
 ) {
+    let DownloadTarget {
+        final_path,
+        allow_replace,
+        reviewed,
+    } = target;
     let Some(initial_permit) = mgr.admit(&id).await else {
         return;
     };
@@ -6420,7 +6691,11 @@ async fn run_download_task(
     // other backend writes a whole-file stream, so route it through a sibling
     // staging file and promote only after the complete backend operation succeeds.
     let staged_download = !matches!(&*session, Session::Agent(_));
-    let parent_guard = match DownloadParentGuard::with_db(&final_path, mgr.db.clone()) {
+    let guard = match &reviewed {
+        Some(reviewed) => Ok(reviewed.parent_guard.clone()),
+        None => DownloadParentGuard::with_db(&final_path, mgr.db.clone()),
+    };
+    let parent_guard = match guard {
         Ok(guard) => guard,
         Err(error) => {
             finalize(&mgr, &id, &app, Err(error)).await;
@@ -6534,6 +6809,12 @@ async fn run_download_task(
                     Some(record) => verify_download_writer(&writer, record.transferred).await,
                     None => Err(anyhow::anyhow!("completed download record disappeared")),
                 };
+                let checked = match (checked, &reviewed) {
+                    (Ok(()), Some(reviewed)) => {
+                        verify_reviewed_download(&writer, &reviewed.expected_sha256).await
+                    }
+                    (result, _) => result,
+                };
                 match checked {
                     Ok(()) => {
                         parent_guard
@@ -6561,9 +6842,78 @@ async fn run_download_task(
 }
 
 /// Upload twin of `run_download_task`.
+struct ReviewedObjectUpload {
+    root: ReviewedDownloadRoot,
+    size: u64,
+    sha256: String,
+}
+
 struct UploadSource {
     local: PathBuf,
     expected_sha256: Option<[u8; 32]>,
+    reviewed: Option<ReviewedObjectUpload>,
+}
+
+/// Read one bounded, immutable, content-verified payload. Never reopen the
+/// local source for the network operation after validating this buffer.
+async fn read_reviewed_object_payload(
+    local: &Path,
+    reviewed: &ReviewedObjectUpload,
+) -> Result<bytes::Bytes> {
+    use sha2::{Digest, Sha256};
+
+    anyhow::ensure!(
+        reviewed.size <= crate::sync::three_way::MAX_REVIEWED_OBJECT_UPLOAD,
+        "Reviewed upload exceeds conditional single-put limit"
+    );
+    reviewed.root.verify()?;
+    let metadata = tokio::fs::symlink_metadata(local).await?;
+    anyhow::ensure!(
+        metadata.file_type().is_file() && metadata.len() == reviewed.size,
+        "Reviewed upload source changed"
+    );
+    let snapshot = capture_local_upload_snapshot(local).await?;
+    let mut file = tokio::fs::File::open(local).await?;
+    snapshot.verify(&file.metadata().await?)?;
+    let mut bytes = Vec::with_capacity(reviewed.size as usize);
+    (&mut file)
+        .take(reviewed.size + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    snapshot.verify(&file.metadata().await?)?;
+    verify_local_upload_snapshot(local, &snapshot).await?;
+    anyhow::ensure!(
+        bytes.len() as u64 == reviewed.size
+            && format!("{:x}", Sha256::digest(&bytes)) == reviewed.sha256,
+        "Reviewed upload content changed"
+    );
+    reviewed.root.verify()?;
+    Ok(bytes::Bytes::from(bytes))
+}
+
+/// Send exactly the reviewed payload with the provider's atomic create-only
+/// condition. Never replay a mutation with an ambiguous acknowledgement.
+async fn run_reviewed_object_upload(
+    mgr: &Arc<TransferManager>,
+    id: &str,
+    session: &Arc<Session>,
+    local: &Path,
+    final_remote: &str,
+    reviewed: &ReviewedObjectUpload,
+) -> Result<()> {
+    let Session::Object(obj) = &**session else {
+        anyhow::bail!("Reviewed upload backend changed");
+    };
+    let bytes = read_reviewed_object_payload(local, reviewed).await?;
+    mgr.update(id, |t| t.status = TransferStatus::Transferring)
+        .await;
+    mgr.checkpoint(id, reviewed.size).await?;
+    ensure_upload_promotion_allowed(mgr, id).await?;
+    reviewed.root.verify()?;
+    let path = object_store::path::Path::from(final_remote.trim_start_matches('/'));
+    put_object_with_policy(obj.store.as_ref(), &path, bytes, false).await?;
+    mgr.update(id, |t| t.transferred = reviewed.size).await;
+    Ok(())
 }
 
 async fn run_upload_task(
@@ -6582,7 +6932,15 @@ async fn run_upload_task(
     let UploadSource {
         local,
         expected_sha256,
+        reviewed,
     } = source;
+    if let Some(reviewed) = reviewed {
+        let result =
+            run_reviewed_object_upload(&mgr, &id, &session, &local, &final_remote, &reviewed).await;
+        finalize(&mgr, &id, &app, result).await;
+        mgr.bump_queue(&app).await;
+        return;
+    }
     if let Some(expected) = expected_sha256 {
         let verified = full_source_sha256(&local).await.and_then(|(_, actual)| {
             anyhow::ensure!(actual == expected, "Original upload source content changed");
@@ -6679,6 +7037,62 @@ async fn run_upload_task(
 /// Verify the bytes on the original writer, without reopening its pathname.
 /// The parent guard checks the live writer's identity against the destination
 /// directory entry immediately before promotion.
+/// Keep the same directory handle from comparison through queued promotion.
+#[derive(Clone)]
+pub(crate) struct ReviewedDownloadRoot {
+    path: PathBuf,
+    guard: DownloadParentGuard,
+}
+
+impl ReviewedDownloadRoot {
+    pub(crate) fn new(path: PathBuf, db: Arc<crate::db::Db>) -> Result<Self> {
+        let guard = DownloadParentGuard::with_db(&path.join(".ghostftp-root-check"), Some(db))?;
+        Ok(Self { path, guard })
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.guard.verify()
+    }
+
+    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
+        self.guard.directory_identity()
+    }
+}
+
+struct ReviewedDownload {
+    parent_guard: DownloadParentGuard,
+    expected_sha256: String,
+}
+
+struct DownloadTarget {
+    final_path: PathBuf,
+    allow_replace: bool,
+    reviewed: Option<ReviewedDownload>,
+}
+
+/// Hash the original staging handle, not a path that could have been replaced.
+async fn verify_reviewed_download(file: &tokio::fs::File, expected: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let mut reader = file.try_clone().await?;
+    reader.seek(SeekFrom::Start(0)).await?;
+    let length = reader.metadata().await?.len();
+    let mut remaining = length;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..count]).await?;
+        digest.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    anyhow::ensure!(
+        reader.metadata().await?.len() == length && format!("{:x}", digest.finalize()) == expected,
+        "Downloaded content changed since the reviewed comparison"
+    );
+    Ok(())
+}
+
 async fn verify_download_writer(file: &tokio::fs::File, transferred: u64) -> Result<()> {
     let metadata = file.metadata().await?;
     anyhow::ensure!(
@@ -6876,30 +7290,30 @@ async fn dispatch_upload(
                 .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
         Session::Object(obj) => {
-            mgr.run_object_upload(id, obj.clone(), local, final_remote, app)
+            mgr.run_object_upload(id, obj.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Webdav(dav) => {
-            mgr.run_webdav_upload(id, dav.clone(), local, final_remote, app)
+            mgr.run_webdav_upload(id, dav.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Http(_) => Err(anyhow::anyhow!(
             "HTTP source is read-only — upload not supported"
         )),
         Session::Dropbox(dbx) => {
-            mgr.run_dropbox_upload(id, dbx.clone(), local, final_remote, app)
+            mgr.run_dropbox_upload(id, dbx.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::OneDrive(od) => {
-            mgr.run_onedrive_upload(id, od.clone(), local, final_remote, app)
+            mgr.run_onedrive_upload(id, od.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::GDrive(gd) => {
-            mgr.run_gdrive_upload(id, gd.clone(), local, final_remote, app)
+            mgr.run_gdrive_upload(id, gd.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Box(bx) => {
-            mgr.run_box_upload(id, bx.clone(), local, final_remote, app)
+            mgr.run_box_upload(id, bx.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Shopify(sh) => {

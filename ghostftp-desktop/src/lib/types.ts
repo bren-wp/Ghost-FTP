@@ -365,10 +365,17 @@ export type ThreeWayDecision =
   | "reviewDeletion"
   | "conflict";
 
+export type RestoreChoice = "keepLocal" | "keepRemote" | "skip";
+
 export interface ThreeWayPreview {
   baselineRevision: string | null;
   fingerprint: string;
   decisions: Record<string, ThreeWayDecision>;
+  canDownloadMissing: boolean;
+  canSyncMissingBoth: boolean;
+  restoreChoices: Record<string, RestoreChoice>;
+  canRestoreReviewed: boolean;
+  pendingJournalCount: number;
 }
 
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----
@@ -651,6 +658,7 @@ export interface EditStartedEvent {
   sessionId: string;
   remotePath: string;
   localTempPath: string;
+  conditionalRemoteSave: boolean;
 }
 
 export interface EditSavedEvent {

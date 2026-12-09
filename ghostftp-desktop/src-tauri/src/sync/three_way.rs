@@ -1,7 +1,7 @@
-//! Read-only, content-based three-way comparison and durable checkpoints.
-//! No transfer or deletion is authorized by this module. The existing
-//! one-way execution engine remains separate until conditional writes and
-//! conflict resolution can be verified for every supported adapter.
+//! Content-based three-way comparison and durable checkpoints.
+//! The initial execution subset permits only new remote files to be copied
+//! into the selected local root. Replacement, deletion and remote mutation
+//! require independent conditional-write and recovery support.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,6 +237,11 @@ pub struct Preview {
     pub baseline_revision: Option<String>,
     pub fingerprint: String,
     pub decisions: BTreeMap<String, Decision>,
+    pub can_download_missing: bool,
+    pub can_sync_missing_both: bool,
+    pub restore_choices: BTreeMap<String, RestoreChoice>,
+    pub can_restore_reviewed: bool,
+    pub pending_journal_count: usize,
 }
 
 pub fn preview(
@@ -268,11 +273,191 @@ pub fn preview(
         DigestWriter(&mut digest),
         &(scope, session_id, &baseline_revision, local, remote),
     )?;
+    let can_download_missing = missing_download_paths(&decisions, local, remote).is_ok();
     Ok(Preview {
         baseline_revision,
         fingerprint: format!("{:x}", digest.finalize()),
         decisions,
+        can_download_missing,
+        can_sync_missing_both: false,
+        restore_choices: BTreeMap::new(),
+        can_restore_reviewed: false,
+        pending_journal_count: 0,
     })
+}
+
+/// Only the surviving regular file can be restored. Skip never authorizes
+/// a mutation or a checkpoint over divergent inventories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreChoice {
+    KeepLocal,
+    KeepRemote,
+    Skip,
+}
+
+pub(crate) fn restore_choices(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+    object: bool,
+) -> BTreeMap<String, RestoreChoice> {
+    decisions
+        .iter()
+        .filter_map(|(path, decision)| {
+            if !matches!(decision, Decision::Conflict | Decision::ReviewDeletion)
+                || !crate::transfer::safe_local_download_leaf(path)
+                || (object && !safe_reviewed_object_leaf(path))
+            {
+                return None;
+            }
+            match (local.get(path), remote.get(path)) {
+                (None, Some(Node::File { .. })) => Some((path.clone(), RestoreChoice::KeepRemote)),
+                (Some(Node::File { size, .. }), None)
+                    if object && *size <= MAX_REVIEWED_OBJECT_UPLOAD =>
+                {
+                    Some((path.clone(), RestoreChoice::KeepLocal))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Apply explicit choices to a fresh server-derived decision map. Require
+/// exactly the eligible choices; never reinterpret an edit or a deletion as
+/// permission to replace a surviving file. The ordinary missing-file planner
+/// still validates aliases, root paths, capacity and the exact final union.
+pub(crate) fn resolve_restorations(
+    decisions: &BTreeMap<String, Decision>,
+    allowed: &BTreeMap<String, RestoreChoice>,
+    selected: &BTreeMap<String, RestoreChoice>,
+) -> Result<BTreeMap<String, Decision>> {
+    anyhow::ensure!(
+        !allowed.is_empty() && selected.len() == allowed.len(),
+        "Choose a resolution for every restorable conflict"
+    );
+    let mut resolved = decisions.clone();
+    for (path, choice) in selected {
+        anyhow::ensure!(
+            allowed.get(path) == Some(choice),
+            "Skipped, stale or unsupported conflict resolution"
+        );
+        let direction = match choice {
+            RestoreChoice::KeepLocal => Decision::CopyLocalToRemote,
+            RestoreChoice::KeepRemote => Decision::CopyRemoteToLocal,
+            RestoreChoice::Skip => anyhow::bail!("Skipped conflicts remain unresolved"),
+        };
+        resolved.insert(path.clone(), direction);
+    }
+    Ok(resolved)
+}
+
+/// Only a bounded, flat batch of genuinely absent local regular files is
+/// executable. A modification, deletion, directory, alias or conflict must
+/// not be silently treated as an addition.
+pub fn missing_download_paths(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !decisions.is_empty() && decisions.len() <= 32,
+        "Select a comparison with one to 32 missing local files"
+    );
+    let mut names = BTreeSet::new();
+    for path in remote.keys().chain(local.keys()) {
+        if !path.contains('/') {
+            names.insert((path.to_lowercase(), path));
+        }
+    }
+    let mut folded = BTreeSet::new();
+    for (name, _) in names {
+        anyhow::ensure!(folded.insert(name), "Ambiguous local filename alias");
+    }
+    let mut paths = Vec::with_capacity(decisions.len());
+    for (path, decision) in decisions {
+        anyhow::ensure!(
+            *decision == Decision::CopyRemoteToLocal
+                && !local.contains_key(path)
+                && matches!(remote.get(path), Some(Node::File { .. }))
+                && crate::transfer::safe_local_download_leaf(path),
+            "Only missing regular files in the local root can be downloaded"
+        );
+        paths.push(path.clone());
+    }
+    Ok(paths)
+}
+
+pub(crate) const MAX_REVIEWED_OBJECT_UPLOAD: u64 = 16 * 1024 * 1024;
+
+/// Reject object-key aliases and encoding ambiguities before any mutation.
+pub(crate) fn safe_reviewed_object_leaf(path: &str) -> bool {
+    crate::transfer::safe_local_download_leaf(path)
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Only missing regular files, never edits, deletes, directories or
+/// ambiguous names. The expected final inventory is the exact reviewed union.
+pub(crate) fn missing_bidirectional_plan(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<(Vec<String>, Snapshot)> {
+    anyhow::ensure!(
+        !decisions.is_empty() && decisions.len() <= 32,
+        "Select a comparison with one to 32 missing files"
+    );
+    let mut names = BTreeSet::new();
+    let mut expected = local.clone();
+    for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
+        if !path.contains('/') {
+            anyhow::ensure!(
+                names.insert(path.to_lowercase()),
+                "Ambiguous filename alias"
+            );
+        }
+    }
+    for (path, node) in remote {
+        if let Some(existing) = expected.insert(path.clone(), node.clone()) {
+            anyhow::ensure!(existing == *node, "Existing files differ");
+        }
+    }
+    for (path, decision) in decisions {
+        anyhow::ensure!(safe_reviewed_object_leaf(path), "Unsafe object filename");
+        let allowed = match decision {
+            Decision::CopyLocalToRemote => {
+                !remote.contains_key(path)
+                    && matches!(local.get(path), Some(Node::File { size, .. }) if *size <= MAX_REVIEWED_OBJECT_UPLOAD)
+            }
+            Decision::CopyRemoteToLocal => {
+                !local.contains_key(path) && matches!(remote.get(path), Some(Node::File { .. }))
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            allowed,
+            "Only missing regular root files can be synchronized"
+        );
+    }
+    validate_snapshot(&expected)?;
+    Ok((decisions.keys().cloned().collect(), expected))
+}
+
+/// Never bless an unrelated concurrent edit, even if both trees happen to
+/// match after the operation.
+pub fn verify_download_result(
+    expected: &Snapshot,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<()> {
+    anyhow::ensure!(
+        local == expected && remote == expected,
+        "Folder contents changed or transfer verification failed; compare again"
+    );
+    Ok(())
 }
 
 pub fn verify_checkpoint_preview(current: &Preview, reviewed: &str) -> Result<()> {
@@ -352,6 +537,128 @@ mod tests {
     }
 
     #[test]
+    fn missing_downloads_reject_edits_deletes_aliases_and_nested_paths() {
+        let empty = Snapshot::new();
+        let remote = single(b"new");
+        let plan = compare(None, &empty, &remote).unwrap();
+        assert_eq!(
+            missing_download_paths(&plan, &empty, &remote).unwrap(),
+            vec!["data.txt".to_string()]
+        );
+        let old = single(b"old");
+        let base =
+            Checkpoint::new(uuid::Uuid::new_v4().to_string(), old.clone(), old.clone()).unwrap();
+        let edit = compare(Some(&base), &old, &remote).unwrap();
+        assert!(missing_download_paths(&edit, &old, &remote).is_err());
+        let deletion = compare(Some(&base), &empty, &old).unwrap();
+        assert!(missing_download_paths(&deletion, &empty, &old).is_err());
+        let alias = BTreeMap::from([("DATA.txt".into(), file(b"local"))]);
+        let alias_plan = compare(None, &alias, &remote).unwrap();
+        assert!(missing_download_paths(&alias_plan, &alias, &remote).is_err());
+        let nested = BTreeMap::from([
+            ("dir".into(), Node::Directory),
+            ("dir/data.txt".into(), file(b"new")),
+        ]);
+        let nested_plan = compare(None, &empty, &nested).unwrap();
+        assert!(missing_download_paths(&nested_plan, &empty, &nested).is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_download_result_refuses_same_size_concurrent_changes() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-sync-result-{}", uuid::Uuid::new_v4()));
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("data.txt"), b"new").unwrap();
+        let expected = capture(&LocalFs, remote.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        std::fs::copy(remote.join("data.txt"), local.join("data.txt")).unwrap();
+        let observed = capture(&LocalFs, local.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(verify_download_result(&expected, &observed, &expected).is_ok());
+        std::fs::write(local.join("data.txt"), b"bad").unwrap();
+        let changed = capture(&LocalFs, local.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(verify_download_result(&expected, &changed, &expected).is_err());
+        assert!(verify_download_result(&expected, &changed, &changed).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_restore_preserves_surviving_version_and_rejects_skip_or_wrong_side() {
+        let local = Snapshot::from([("data.txt".into(), file(b"old"))]);
+        let remote = Snapshot::from([("data.txt".into(), file(b"new"))]);
+        let baseline = Checkpoint::new(
+            uuid::Uuid::new_v4().to_string(),
+            local.clone(),
+            local.clone(),
+        )
+        .unwrap();
+        let empty = Snapshot::new();
+        let decisions = compare(Some(&baseline), &empty, &remote).unwrap();
+        let allowed = restore_choices(&decisions, &empty, &remote, false);
+        assert_eq!(allowed.get("data.txt"), Some(&RestoreChoice::KeepRemote));
+        let resolved = resolve_restorations(&decisions, &allowed, &allowed).unwrap();
+        assert_eq!(
+            missing_download_paths(&resolved, &empty, &remote).unwrap(),
+            vec!["data.txt"]
+        );
+        for choice in [RestoreChoice::KeepLocal, RestoreChoice::Skip] {
+            let selected = BTreeMap::from([("data.txt".into(), choice)]);
+            assert!(resolve_restorations(&decisions, &allowed, &selected).is_err());
+        }
+        let decisions = compare(Some(&baseline), &local, &empty).unwrap();
+        assert!(restore_choices(&decisions, &local, &empty, false).is_empty());
+        let allowed = restore_choices(&decisions, &local, &empty, true);
+        let resolved = resolve_restorations(&decisions, &allowed, &allowed).unwrap();
+        let (_, expected) = missing_bidirectional_plan(&resolved, &local, &empty).unwrap();
+        assert_eq!(expected, local);
+        let decisions = compare(None, &local, &remote).unwrap();
+        assert!(restore_choices(&decisions, &local, &remote, true).is_empty());
+    }
+
+    #[test]
+    fn mixed_missing_plan_never_authorizes_replacement_or_aliases() {
+        let local = Snapshot::from([("local.txt".into(), file(b"local"))]);
+        let remote = Snapshot::from([("remote.txt".into(), file(b"remote"))]);
+        let decisions = compare(None, &local, &remote).unwrap();
+        let (paths, expected) = missing_bidirectional_plan(&decisions, &local, &remote).unwrap();
+        assert_eq!(paths, vec!["local.txt", "remote.txt"]);
+        assert_eq!(expected.len(), 2);
+        assert!(verify_download_result(&expected, &expected, &expected).is_ok());
+        let conflict = Snapshot::from([("local.txt".into(), file(b"other"))]);
+        let decisions = compare(None, &local, &conflict).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &conflict).is_err());
+        let alias = Snapshot::from([("LOCAL.txt".into(), file(b"other"))]);
+        let decisions = compare(None, &local, &alias).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &alias).is_err());
+        assert!(!safe_reviewed_object_leaf("unsafe%2Fname"));
+        let baseline = Checkpoint::new(
+            uuid::Uuid::new_v4().to_string(),
+            local.clone(),
+            local.clone(),
+        )
+        .unwrap();
+        let deleted = Snapshot::new();
+        let decisions = compare(Some(&baseline), &local, &deleted).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &deleted).is_err());
+        let oversized = Snapshot::from([(
+            "large.txt".into(),
+            Node::File {
+                size: MAX_REVIEWED_OBJECT_UPLOAD + 1,
+                sha256: "a".repeat(64),
+            },
+        )]);
+        let decisions = compare(None, &oversized, &deleted).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &oversized, &deleted).is_err());
+    }
+
+    #[test]
     fn parent_conflict_blocks_descendants() {
         let local = BTreeMap::from([("dir".into(), file(b"user"))]);
         let remote = BTreeMap::from([
@@ -379,6 +686,7 @@ mod tests {
         let first = capture(&LocalFs, local_root, None).await.unwrap();
         let second = capture(&LocalFs, remote_root, None).await.unwrap();
         let database = root.join("ghostftp.db");
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let revision = {
             let db = Db::open(&database).unwrap();
             db.upsert_sync_state("old-pair", "existing.txt", 3, 1, None, 1)
@@ -417,6 +725,7 @@ mod tests {
                 .commit_three_way_baseline(&scope, Some(&revision), first, second)
                 .is_err());
         }
+        crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -352,6 +352,7 @@ fn sync_recovery_directory(parent: &std::fs::File) -> Result<()> {
 
 /// Hold the initially resolved directory for the lifetime of a download.
 /// Existing path-based backend I/O still needs identity checks at boundaries.
+#[derive(Clone)]
 pub(super) struct DownloadParentGuard {
     path: PathBuf,
     handle: std::sync::Arc<std::fs::File>,
@@ -2494,6 +2495,23 @@ impl DownloadParentGuard {
         let identity = (0, 0);
         db.download_recovery_check_destination(&recovery_destination_key(identity, target)?)?;
         Ok(Some(lock))
+    }
+
+    /// Filesystem identity of the open directory, not of its mutable path.
+    pub(super) fn directory_identity(&self) -> Result<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.handle.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(windows)]
+        {
+            let (volume, index) = windows_file_identity(&*self.handle)?;
+            Ok((u64::from(volume), index))
+        }
+        #[cfg(not(any(unix, windows)))]
+        anyhow::bail!("Stable directory identity is unavailable on this platform")
     }
 
     pub(super) fn verify(&self) -> Result<()> {

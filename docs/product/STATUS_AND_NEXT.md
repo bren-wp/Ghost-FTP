@@ -1,4 +1,4 @@
-> **Current source: Ghost FTP v1.0.1 Stable candidate; previously published v1.0.0. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
+> **Current source: Ghost FTP v1.0.2 Stable candidate; previously published v1.0.1. Stable publication requires exact-source CI and package verification; signing and installed-device acceptance are reported separately.**
 
 # Ghost FTP — Project Status & Recommended Next Work
 
@@ -17,3 +17,8 @@ Windows 10/11 x64 and Linux x86_64: FTP, explicit FTPS and SFTP, saved sites, lo
 - Preserve user data, original branding and all supported localizations; verify real functional options.
 
 See the [capability roadmap](CAPABILITY_ROADMAP.md) for detailed scope and evidence. Stable manual distribution is signing-independent; automatic update verification remains signature-required. Older status snapshots are retained in Git history, not active instructions.
+
+
+## Candidate CI reconciliation
+
+CI reconciliation (9 December 2026): at `9b375e235bf0d52cbd6692d5606525f1691af095`, Linux quality, Windows hardening and candidate formatting failed on the same rustfmt diff in `commands.rs` and `transfer.rs`. Apply the exact formatter output from [candidate CI](https://github.com/bren-wp/Ghost-FTP/actions/runs/48407112238) without changing synchronization behavior, hash validation, dependency versions or release gates. The guarded missing-download path requires a fresh comparison after interruption, verifies session/root identity and reviewed content, and commits a baseline only after final observations match. Complete bidirectional transfer, remote conditional promotion, conflict resolution and crash recovery still require native acceptance.

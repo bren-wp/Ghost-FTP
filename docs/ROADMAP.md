@@ -1,6 +1,6 @@
 # Ghost FTP — Windows/Linux development roadmap
 
-**Development candidate:** v1.0.1 Stable; previously published v1.0.0. **Stable channel:** v0.99.90 onward after successful verification; signing and installed-device evidence are tracked separately.
+**Development candidate:** v1.0.2 Stable; previously published v1.0.1. **Stable channel:** v0.99.90 onward after successful verification; signing and installed-device evidence are tracked separately.
 
 ## Development priorities
 

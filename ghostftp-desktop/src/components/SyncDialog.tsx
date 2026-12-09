@@ -23,6 +23,7 @@ import type {
   SyncStrategy,
   ThreeWayPreview,
   ThreeWayDecision,
+  RestoreChoice,
 } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import { messageOf } from "@/lib/errors";
@@ -117,6 +118,26 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     } finally {
       requestInFlight.current = false;
       setPlanning(false);
+    }
+  };
+
+  const downloadMissing = async (resolutions?: Record<string, RestoreChoice>) => {
+    if (!sessionId || !currentComparison || requestInFlight.current) return;
+    if (resolutions ? !currentComparison.canRestoreReviewed :
+      !(currentComparison.canDownloadMissing || currentComparison.canSyncMissingBoth)) return;
+    requestInFlight.current = true;
+    setExecuting(true);
+    setError(null);
+    setBaselineSaved(null);
+    try {
+      await ipc.syncThreeWayDownloadMissing(sessionId, localPath, remotePath, currentComparison.fingerprint, resolutions);
+      setBaselineSaved({ sessionId, localPath, remotePath });
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setComparison(null);
+      setExecuting(false);
+      requestInFlight.current = false;
     }
   };
 
@@ -310,7 +331,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
         )}
 
         {currentComparison && (
-          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} busy={planning} />
+          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} onDownload={downloadMissing} busy={planning || executing} />
         )}
         {baselineSaved && !comparison &&
           baselineSaved.sessionId === sessionId &&
@@ -364,22 +385,60 @@ const comparisonLabels: Record<ThreeWayDecision, string> = {
 function ThreeWaySummary({
   preview,
   onSave,
+  onDownload,
   busy,
 }: {
   preview: ThreeWayPreview;
   onSave: () => void;
+  onDownload: (resolutions?: Record<string, RestoreChoice>) => void;
   busy: boolean;
 }) {
   const entries = Object.entries(preview.decisions);
   const pageSize = 200;
   const [page, setPage] = useState(0);
+  const [selected, setSelected] = useState<Record<string, RestoreChoice>>({});
+  const restoreEntries = Object.entries(preview.restoreChoices);
+  const allRestored = restoreEntries.length > 0 &&
+    restoreEntries.every(([path, choice]) => Object.prototype.hasOwnProperty.call(selected, path) && selected[path] === choice);
   const pageCount = Math.max(1, Math.ceil(entries.length / pageSize));
   const start = page * pageSize;
   return (
     <div className="mx-4 mb-3 min-h-0 overflow-auto rounded-md border border-border bg-bg-subtle text-xs">
       <div className="space-y-2 border-b border-border p-3">
         <p>{preview.baselineRevision ? "Compared with saved baseline." : "No common baseline saved."}</p>
-        <p className="text-text-muted">Comparison only. No files are changed.</p>
+        <p className="text-text-muted">Files are not changed until you choose an action.</p>
+        {preview.pendingJournalCount > 0 && (
+          <p role="status" className="text-text-muted">
+            {preview.pendingJournalCount} unfinished synchronization record(s) retained.
+            Review the current comparison before continuing; previous transfers are not replayed.
+          </p>
+        )}
+        {(preview.canDownloadMissing || preview.canSyncMissingBoth) && (
+          <button
+            onClick={() => onDownload()}
+            disabled={busy}
+            className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
+          >
+            {preview.canSyncMissingBoth
+              ? "Synchronize missing files in both directions without replacing existing files"
+              : "Download missing files without replacing existing files"}
+          </button>
+        )}
+        {restoreEntries.length > 0 && (
+          <>
+            <p className="text-text-muted">Choose the surviving version to restore missing files. Skip leaves the conflict unresolved and does not change the baseline.</p>
+            <button
+              onClick={() => onDownload(Object.fromEntries(restoreEntries))}
+              disabled={busy || !preview.canRestoreReviewed || !allRestored}
+              className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
+            >
+              Restore reviewed files without replacement
+            </button>
+            {!preview.canRestoreReviewed && (
+              <p className="text-text-muted">Other differences require resolution before this batch can be applied.</p>
+            )}
+          </>
+        )}
         {entries.length === 0 && (
           <>
             <p>Both folders match.</p>
@@ -397,6 +456,27 @@ function ThreeWaySummary({
         <Row key={path} dangerTone={decision === "conflict" || decision === "reviewDeletion"}>
           <span className="shrink-0">{comparisonLabels[decision]}</span>
           <code className="min-w-0 flex-1 break-all font-mono">{path}</code>
+          {Object.prototype.hasOwnProperty.call(preview.restoreChoices, path) ? (
+            <select
+              aria-label={`Resolution for ${path}`}
+              value={Object.prototype.hasOwnProperty.call(selected, path) ? selected[path] : "skip"}
+              disabled={busy}
+              onChange={(event) => {
+                const choice = event.target.value;
+                if (choice === "skip" || choice === preview.restoreChoices[path]) {
+                  setSelected((previous) => ({ ...previous, [path]: choice as RestoreChoice }));
+                }
+              }}
+              className="max-w-[9rem] rounded border border-border bg-bg-panel px-1 py-1"
+            >
+              <option value="skip">Skip</option>
+              <option value={preview.restoreChoices[path]}>
+                {preview.restoreChoices[path] === "keepLocal" ? "Keep Local" : "Keep Remote"}
+              </option>
+            </select>
+          ) : (decision === "conflict" || decision === "reviewDeletion") && (
+            <span className="text-text-muted">Unresolved · no safe replacement</span>
+          )}
         </Row>
       ))}
       {entries.length > 0 && (

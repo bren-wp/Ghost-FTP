@@ -769,7 +769,28 @@ function AgentBridgeSecurityCard() {
 }
 function SecurityPanel(){return <div className="mx-auto w-full max-w-4xl space-y-4"><SecurityCard/><AgentBridgeSecurityCard/><RemoteAgentSecurityCard/></div>}
 function ShortcutsCard(){return <Card icon={<Keyboard size={20}/>} title="Keyboard Shortcuts" subtitle="Core Ghost FTP shortcuts."><div className="grid grid-cols-[1fr_auto] gap-x-8 gap-y-2 text-[12px]"><span>New connection</span><kbd>Ctrl + N</kbd><span>Settings</span><kbd>Ctrl + ,</kbd><span>Open Transfers</span><kbd>Ctrl + T</kbd><span>Command palette</span><kbd>Ctrl + K</kbd></div></Card>}
-function AdvancedPanel(){return <div className="mx-auto grid w-full max-w-5xl gap-4 xl:grid-cols-2"><ShortcutsCard/><div className="xl:col-span-2"><TerminalCard/></div></div>}
+function EditorRecoveryCard() {
+  const [opening, setOpening] = useState(false);
+  const gate = useRef(false);
+  const open = async () => {
+    if (gate.current) return;
+    gate.current = true;
+    setOpening(true);
+    try {
+      await ipc.editorOpenRecoveryFolder();
+    } catch (error) {
+      toastError(error, "Couldn't open editor recovery folder");
+    } finally {
+      gate.current = false;
+      setOpening(false);
+    }
+  };
+  return <Card icon={<ShieldCheck size={20}/>} title="Editor recovery" subtitle="Local copies are kept when remote edits cannot be confirmed.">
+    <p className="text-xs text-text-muted">Review retained files before uploading them to a server. Closing an editor does not delete its recovery copy.</p>
+    <button type="button" className="ghost-mini-button" disabled={opening} aria-busy={opening} onClick={() => void open()}>Open recovery folder</button>
+  </Card>;
+}
+function AdvancedPanel(){return <div className="mx-auto grid w-full max-w-5xl gap-4 xl:grid-cols-2"><ShortcutsCard/><EditorRecoveryCard/><div className="xl:col-span-2"><TerminalCard/></div></div>}
 
 function Nav({
   section,
