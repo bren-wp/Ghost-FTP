@@ -45,12 +45,12 @@ export function BuiltinCodeEditor(){
     let canceled=false;
     saveInFlight.current=false;
     draftGeneration.current=0;
-    draftSession.current=id;
+    draftSession.current=null;
     setDraftError(null);
     setWriting(false);
     setLoading(true);setLoaded(false);setError(null);setContent("");setSaved("");setPending(null);setQuery("");setReplacement("");setReplaceNotice(null);
     void ipc.editorReadText(id).then(text=>{
-      if(!canceled){setContent(text);setSaved(text);setLoaded(true);}
+      if(!canceled){draftSession.current=id;setContent(text);setSaved(text);setLoaded(true);}
     }).catch(err=>{if(!canceled)setError(messageOf(err));})
       .finally(()=>{if(!canceled)setLoading(false);});
     return ()=>{canceled=true;draftSession.current=null;};

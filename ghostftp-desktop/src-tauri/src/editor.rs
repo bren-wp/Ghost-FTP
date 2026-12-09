@@ -137,7 +137,7 @@ struct EditorDraft {
     path: PathBuf,
     // This state is live-session-only; disk contents are recovery data,
     // never an authorization to replay a write after restart.
-    generation: Mutex<u64>,
+    generation: Arc<std::sync::Mutex<u64>>,
 }
 
 impl EditorDraft {
@@ -146,16 +146,23 @@ impl EditorDraft {
             generation > 0 && content.len() <= MAX_BUILTIN_EDITOR_BYTES,
             "Invalid editor recovery draft"
         );
-        let mut current = self.generation.lock().await;
-        if generation <= *current {
-            return Ok(());
-        }
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || write_editor_copy_atomically(&path, content.as_bytes()))
-            .await
-            .context("join editor draft write")??;
-        *current = generation;
-        Ok(())
+        let state = Arc::clone(&self.generation);
+        // Keep the ordering lock inside the blocking operation. Dropping
+        // the IPC future must not unlock an unfinished filesystem write.
+        tokio::task::spawn_blocking(move || {
+            let mut current = state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Editor draft ordering lock unavailable"))?;
+            if generation <= *current {
+                return Ok(());
+            }
+            write_editor_copy_atomically(&path, content.as_bytes())?;
+            *current = generation;
+            Ok(())
+        })
+        .await
+        .context("join editor draft write")?
     }
 }
 
@@ -259,7 +266,7 @@ impl EditManager {
             file.sync_all()?;
             Some(Arc::new(EditorDraft {
                 path,
-                generation: Mutex::new(0),
+                generation: Arc::new(std::sync::Mutex::new(0)),
             }))
         } else {
             None
@@ -1311,7 +1318,7 @@ mod builtin_editor_integrity_tests {
         std::fs::write(&path, b"initial").unwrap();
         let draft = EditorDraft {
             path: path.clone(),
-            generation: Mutex::new(0),
+            generation: Arc::new(std::sync::Mutex::new(0)),
         };
         draft.persist(2, "latest".into()).await.unwrap();
         draft.persist(1, "stale".into()).await.unwrap();
