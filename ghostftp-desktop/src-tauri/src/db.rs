@@ -239,13 +239,27 @@ struct SyncBaselineRedo {
 
 /// Hash the complete ordered journal and baseline state, including revision
 /// and exact inventory payload. The digest lives outside SQLite, in the vault.
-/// Older candidate journal-only witnesses deliberately fail closed.
+/// The current format covers every archive. Legacy formats are only accepted
+/// for an exact, non-lossy upgrade of the state they actually protected.
 fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>> {
+    sync_journal_digest_version(conn, scope, 3)
+}
+
+fn sync_journal_digest_version(
+    conn: &Connection,
+    scope: &str,
+    version: u8,
+) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
-    digest.update(b"ghostftp-sync-journal-witness-v3");
+    match version {
+        1 => digest.update(b"ghostftp-sync-journal-witness-v1"),
+        2 => digest.update(b"ghostftp-sync-journal-witness-v2"),
+        3 => digest.update(b"ghostftp-sync-journal-witness-v3"),
+        _ => anyhow::bail!("Unknown synchronization witness format"),
+    }
     digest.update(scope.as_bytes());
     let baseline: Option<(String, String)> = conn
         .query_row(
@@ -255,20 +269,24 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
         )
         .optional()?;
     let has_baseline = baseline.is_some();
-    match baseline {
-        Some((revision, payload)) => {
-            anyhow::ensure!(
-                uuid::Uuid::parse_str(&revision).is_ok()
-                    && payload.len() <= crate::sync::three_way::MAX_BASELINE_BYTES,
-                "Invalid witnessed synchronization baseline"
-            );
-            digest.update([1]);
-            digest.update((revision.len() as u64).to_le_bytes());
-            digest.update(revision.as_bytes());
-            digest.update((payload.len() as u64).to_le_bytes());
-            digest.update(payload.as_bytes());
+    if version == 1 {
+        anyhow::ensure!(!has_baseline, "Legacy witness did not protect the baseline");
+    } else {
+        match baseline {
+            Some((revision, payload)) => {
+                anyhow::ensure!(
+                    uuid::Uuid::parse_str(&revision).is_ok()
+                        && payload.len() <= crate::sync::three_way::MAX_BASELINE_BYTES,
+                    "Invalid witnessed synchronization baseline"
+                );
+                digest.update([1]);
+                digest.update((revision.len() as u64).to_le_bytes());
+                digest.update(revision.as_bytes());
+                digest.update((payload.len() as u64).to_le_bytes());
+                digest.update(payload.as_bytes());
+            }
+            None => digest.update([0]),
         }
-        None => digest.update([0]),
     }
     let mut count = 0usize;
     for (domain, sql) in [
@@ -307,6 +325,15 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         }
+    }
+    if version < 3 {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_download_archive WHERE scope = ?1)",
+            [scope],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!exists, "Legacy witness did not protect archives");
+        return Ok((has_baseline || count > 0).then(|| format!("{:x}", digest.finalize())));
     }
     let mut stmt = conn.prepare(
         "SELECT id, payload, proof FROM sync_download_archive WHERE scope = ?1 ORDER BY id",
@@ -1140,11 +1167,23 @@ impl Db {
         let account = self.sync_witness_account(scope)?;
         let witnessed = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
         let actual = sync_journal_digest(conn, scope)?;
-        anyhow::ensure!(
-            witnessed == actual,
-            "Synchronization journal witness mismatch; recovery review required"
-        );
-        Ok(())
+        if witnessed == actual {
+            return Ok(());
+        }
+        // Never bootstrap a nonempty unwitnessed database. A v1 witness
+        // cannot endorse an existing baseline, and v1/v2 cannot endorse
+        // archives. Only exact previously protected state may migrate.
+        if let (Some(witnessed), Some(actual)) = (&witnessed, &actual) {
+            for version in [2, 1] {
+                if let Ok(Some(legacy)) = sync_journal_digest_version(conn, scope, version) {
+                    if legacy == *witnessed {
+                        self.write_sync_witness(&account, actual)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("Synchronization journal witness mismatch; recovery review required")
     }
 
     // Advance the independent witness before committing SQLite. Interruption
@@ -3759,6 +3798,59 @@ mod tests {
         assert!(db
             .commit_three_way_baseline(&scope, None, Snapshot::new(), Snapshot::new())
             .is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_witness_migration_requires_exact_legacy_coverage() {
+        use crate::sync::three_way::Snapshot;
+
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-sync-witness-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let scope = "e".repeat(64);
+        let checkpoint = db
+            .commit_three_way_baseline(&scope, None, Snapshot::new(), Snapshot::new())
+            .unwrap();
+        let account = db.sync_witness_account(&scope).unwrap();
+        let (legacy, current) = {
+            let conn = db.conn.lock().unwrap();
+            assert!(sync_journal_digest_version(&conn, &scope, 1).is_err());
+            (
+                sync_journal_digest_version(&conn, &scope, 2)
+                    .unwrap()
+                    .unwrap(),
+                sync_journal_digest(&conn, &scope).unwrap().unwrap(),
+            )
+        };
+        db.write_sync_witness(&account, &legacy).unwrap();
+        assert_eq!(
+            db.load_three_way_baseline(&scope).unwrap().unwrap(),
+            checkpoint
+        );
+        assert_eq!(
+            crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account).unwrap(),
+            Some(current)
+        );
+        db.write_sync_witness(&account, &legacy).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sync_three_way_baseline SET revision = ?1 WHERE scope = ?2",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), scope],
+            )
+            .unwrap();
+        assert!(db.load_three_way_baseline(&scope).is_err());
+        assert_eq!(
+            crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account).unwrap(),
+            Some(legacy)
+        );
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
