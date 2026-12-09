@@ -487,6 +487,7 @@ mod tests {
         let first = capture(&LocalFs, local_root, None).await.unwrap();
         let second = capture(&LocalFs, remote_root, None).await.unwrap();
         let database = root.join("ghostftp.db");
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let revision = {
             let db = Db::open(&database).unwrap();
             db.upsert_sync_state("old-pair", "existing.txt", 3, 1, None, 1)
@@ -525,6 +526,7 @@ mod tests {
                 .commit_three_way_baseline(&scope, Some(&revision), first, second)
                 .is_err());
         }
+        crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

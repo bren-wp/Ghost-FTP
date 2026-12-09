@@ -208,14 +208,39 @@ pub(crate) struct SyncDownloadIntent {
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
 
-/// Hash the complete ordered journal state (including each file transition).
-/// The digest lives outside SQLite, in the OS credential vault.
+/// Hash the complete ordered journal and baseline state, including revision
+/// and exact inventory payload. The digest lives outside SQLite, in the vault.
+/// Older candidate journal-only witnesses deliberately fail closed.
 fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
-    digest.update(b"ghostftp-sync-journal-witness-v1");
+    digest.update(b"ghostftp-sync-journal-witness-v2");
     digest.update(scope.as_bytes());
+    let baseline: Option<(String, String)> = conn
+        .query_row(
+            "SELECT revision, payload FROM sync_three_way_baseline WHERE scope = ?1",
+            [scope],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let has_baseline = baseline.is_some();
+    match baseline {
+        Some((revision, payload)) => {
+            anyhow::ensure!(
+                uuid::Uuid::parse_str(&revision).is_ok()
+                    && payload.len() <= crate::sync::three_way::MAX_BASELINE_BYTES,
+                "Invalid witnessed synchronization baseline"
+            );
+            digest.update([1]);
+            digest.update((revision.len() as u64).to_le_bytes());
+            digest.update(revision.as_bytes());
+            digest.update((payload.len() as u64).to_le_bytes());
+            digest.update(payload.as_bytes());
+        }
+        None => digest.update([0]),
+    }
     let mut count = 0usize;
     for (domain, sql) in [
         (
@@ -251,7 +276,7 @@ fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>>
             digest.update(bytes);
         }
     }
-    Ok((count > 0).then(|| format!("{:x}", digest.finalize())))
+    Ok((has_baseline || count > 0).then(|| format!("{:x}", digest.finalize())))
 }
 
 fn sync_snapshot_digest(snapshot: &crate::sync::three_way::Snapshot) -> Result<String> {
@@ -826,8 +851,10 @@ impl Db {
         use crate::sync::three_way::{validate_scope, Checkpoint, Snapshot, MAX_BASELINE_BYTES};
         use rusqlite::OptionalExtension;
         validate_scope(scope)?;
-        let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String)> = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, scope)?;
+        let row: Option<(String, String)> = tx
             .query_row(
                 "SELECT revision, payload FROM sync_three_way_baseline WHERE scope = ?1",
                 [scope],
@@ -864,14 +891,18 @@ impl Db {
             payload.len() <= MAX_BASELINE_BYTES,
             "three-way baseline exceeds size limit"
         );
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, scope)?;
         Self::write_three_way_baseline(
-            &conn,
+            &tx,
             scope,
             expected_revision,
             &checkpoint.revision,
             &payload,
         )?;
+        self.publish_sync_witness(&tx, scope)?;
+        tx.commit()?;
         Ok(checkpoint)
     }
 
@@ -927,7 +958,10 @@ impl Db {
         let digest =
             sync_journal_digest(conn, scope)?.context("Missing synchronization journal")?;
         crate::credentials::vault_set(SYNC_WITNESS_SERVICE, &account, &digest)?;
-        self.verify_sync_witness(conn, scope)
+        self.verify_sync_witness(conn, scope)?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("sync-witness-before-sqlite-commit");
+        Ok(())
     }
 
     /// Authenticate retained records on a fresh comparison or after restart.
@@ -3296,7 +3330,7 @@ mod tests {
         assert!(db
             .commit_sync_download(&tampered, remote.clone(), remote)
             .is_err());
-        assert!(db.load_three_way_baseline(&next_scope).unwrap().is_none());
+        assert!(db.load_three_way_baseline(&next_scope).is_err());
         assert_eq!(
             db.load_three_way_baseline(&scope).unwrap().unwrap(),
             checkpoint
@@ -3323,6 +3357,143 @@ mod tests {
             .execute("DELETE FROM sync_download_journal", [])
             .unwrap();
         assert!(db.verify_sync_download_journal(&scope).is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_baseline_witness_detects_independent_rollback_and_deletion() {
+        use crate::sync::three_way::Snapshot;
+
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-sync-baseline-witness-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let scope = "c".repeat(64);
+        let empty = Snapshot::new();
+        let first = db
+            .commit_three_way_baseline(&scope, None, empty.clone(), empty.clone())
+            .unwrap();
+        let next = db
+            .commit_three_way_baseline(&scope, Some(&first.revision), empty.clone(), empty)
+            .unwrap();
+        assert_eq!(
+            db.load_three_way_baseline(&scope).unwrap(),
+            Some(next.clone())
+        );
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_three_way_baseline SET revision = ?1 WHERE scope = ?2",
+                rusqlite::params![first.revision, scope],
+            )
+            .unwrap();
+        }
+        assert!(db.load_three_way_baseline(&scope).is_err());
+        assert!(db.verify_sync_download_journal(&scope).is_err());
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_three_way_baseline SET revision = ?1, payload = '[]' WHERE scope = ?2",
+                rusqlite::params![next.revision, scope],
+            )
+            .unwrap();
+        }
+        assert!(db.load_three_way_baseline(&scope).is_err());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM sync_three_way_baseline WHERE scope = ?1",
+                [&scope],
+            )
+            .unwrap();
+        assert!(db.load_three_way_baseline(&scope).is_err());
+        assert!(db
+            .commit_three_way_baseline(&scope, None, Snapshot::new(), Snapshot::new())
+            .is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn sync_witness_process_kill_preserves_prior_baseline_and_fails_closed() {
+        use crate::sync::three_way::Snapshot;
+
+        const CHILD_ROOT: &str = "GHOSTFTP_SYNC_WITNESS_KILL_TEST_ROOT";
+        let scope = "d".repeat(64);
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            crate::credentials::configure_recovery_test_vault(
+                root.join("vault"),
+                Some("sync-witness-before-sqlite-commit".into()),
+            );
+            let db = Db::open(&root.join("ghostftp.db")).unwrap();
+            let old = db.load_three_way_baseline(&scope).unwrap().unwrap();
+            db.commit_three_way_baseline(
+                &scope,
+                Some(&old.revision),
+                Snapshot::new(),
+                Snapshot::new(),
+            )
+            .unwrap();
+            panic!("Child did not reach witness publication checkpoint");
+        }
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-sync-witness-kill-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let old = db
+            .commit_three_way_baseline(&scope, None, Snapshot::new(), Snapshot::new())
+            .unwrap();
+        drop(db);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("sync_witness_process_kill_preserves_prior_baseline_and_fails_closed")
+            .env(CHILD_ROOT, &root)
+            .spawn()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..100 {
+            if root.join("vault/checkpoint").exists() {
+                ready = true;
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let killed = child.kill().is_ok();
+        let status = child.wait().unwrap();
+        assert!(ready && killed && !status.success());
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let revision: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT revision FROM sync_three_way_baseline WHERE scope = ?1",
+                [&scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, old.revision);
+        assert!(db.load_three_way_baseline(&scope).is_err());
+        assert!(db
+            .commit_three_way_baseline(
+                &scope,
+                Some(&old.revision),
+                Snapshot::new(),
+                Snapshot::new(),
+            )
+            .is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
