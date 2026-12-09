@@ -170,7 +170,42 @@ const MIGRATIONS: &[&str] = &[
         payload     TEXT NOT NULL,
         updated_ms  INTEGER NOT NULL
     ) WITHOUT ROWID;",
+    // v13 — authenticated reviewed download evidence. An unfinished intent
+    // is retained across restart, never an authorization to replay a write.
+    "CREATE TABLE sync_download_journal (
+        id                  TEXT PRIMARY KEY,
+        scope               TEXT NOT NULL,
+        payload             TEXT NOT NULL,
+        proof               TEXT NOT NULL,
+        completion_revision TEXT,
+        completion_proof    TEXT,
+        created_ms          INTEGER NOT NULL,
+        CHECK ((completion_revision IS NULL) = (completion_proof IS NULL))
+    ) WITHOUT ROWID;
+    CREATE INDEX sync_download_journal_scope_idx ON sync_download_journal(scope);",
 ];
+
+/// Live execution token. Not deserializable from the UI or from disk.
+pub(crate) struct SyncDownloadIntent {
+    id: String,
+    scope: String,
+    baseline_revision: Option<String>,
+    expected_digest: String,
+    payload: String,
+    proof: String,
+}
+
+fn sync_snapshot_digest(snapshot: &crate::sync::three_way::Snapshot) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    crate::sync::three_way::validate_snapshot(snapshot)?;
+    let bytes = serde_json::to_vec(snapshot)?;
+    anyhow::ensure!(
+        bytes.len() <= crate::sync::three_way::MAX_BASELINE_BYTES,
+        "Synchronization journal inventory exceeds size limit"
+    );
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
 
 /// A persisted per-file sync record — what the source looked like the last time
 /// this pair synced it. The reconciler diffs the *current* source against this to
@@ -771,22 +806,166 @@ impl Db {
             "three-way baseline exceeds size limit"
         );
         let conn = self.conn.lock().unwrap();
+        Self::write_three_way_baseline(
+            &conn,
+            scope,
+            expected_revision,
+            &checkpoint.revision,
+            &payload,
+        )?;
+        Ok(checkpoint)
+    }
+
+    fn write_three_way_baseline(
+        conn: &Connection,
+        scope: &str,
+        expected_revision: Option<&str>,
+        revision: &str,
+        payload: &str,
+    ) -> Result<()> {
         let changed = match expected_revision {
             Some(expected) => conn.execute(
                 "UPDATE sync_three_way_baseline SET revision = ?2, payload = ?3, updated_ms = ?4
                  WHERE scope = ?1 AND revision = ?5",
-                rusqlite::params![scope, checkpoint.revision, payload, now_ms(), expected],
+                rusqlite::params![scope, revision, payload, now_ms(), expected],
             )?,
             None => conn.execute(
                 "INSERT INTO sync_three_way_baseline (scope, revision, payload, updated_ms)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope) DO NOTHING",
-                rusqlite::params![scope, checkpoint.revision, payload, now_ms()],
+                rusqlite::params![scope, revision, payload, now_ms()],
             )?,
         };
         anyhow::ensure!(
             changed == 1,
             "three-way baseline changed; create a new preview"
         );
+        Ok(())
+    }
+
+    /// Persist authenticated intent before any reviewed transfer is queued.
+    /// No recovery admission is issued; interrupted runs need fresh review.
+    pub(crate) fn begin_sync_download(
+        &self,
+        scope: &str,
+        reviewed: &crate::sync::three_way::Preview,
+        expected: &crate::sync::three_way::Snapshot,
+        paths: &[String],
+    ) -> Result<SyncDownloadIntent> {
+        use crate::sync::three_way::{validate_scope, Decision, Node};
+        use rusqlite::OptionalExtension;
+
+        validate_scope(scope)?;
+        validate_scope(&reviewed.fingerprint)?;
+        anyhow::ensure!(
+            !paths.is_empty()
+                && paths.len() <= 32
+                && paths.len() == reviewed.decisions.len()
+                && paths.iter().all(|path| {
+                    reviewed.decisions.get(path) == Some(&Decision::CopyRemoteToLocal)
+                        && matches!(expected.get(path), Some(Node::File { .. }))
+                        && crate::transfer::safe_local_download_leaf(path)
+                }),
+            "Invalid synchronization journal plan"
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let expected_digest = sync_snapshot_digest(expected)?;
+        let payload = serde_json::to_string(&(
+            "ghostftp-sync-download-intent-v1",
+            self.recovery_scope()?,
+            &id,
+            scope,
+            &reviewed.baseline_revision,
+            &reviewed.fingerprint,
+            &expected_digest,
+            paths,
+        ))?;
+        let proof = crate::transfer::seal_sync_journal(payload.as_bytes())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT revision FROM sync_three_way_baseline WHERE scope = ?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            current == reviewed.baseline_revision,
+            "Synchronization baseline changed; compare again"
+        );
+        tx.execute(
+            "INSERT INTO sync_download_journal (id, scope, payload, proof, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, scope, payload, proof, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(SyncDownloadIntent {
+            id,
+            scope: scope.to_string(),
+            baseline_revision: reviewed.baseline_revision.clone(),
+            expected_digest,
+            payload,
+            proof,
+        })
+    }
+
+    /// The baseline and authenticated terminal receipt commit together or
+    /// neither does. A stale, missing or tampered intent cannot advance it.
+    pub(crate) fn commit_sync_download(
+        &self,
+        intent: &SyncDownloadIntent,
+        local: crate::sync::three_way::Snapshot,
+        remote: crate::sync::three_way::Snapshot,
+    ) -> Result<crate::sync::three_way::Checkpoint> {
+        use crate::sync::three_way::{Checkpoint, MAX_BASELINE_BYTES};
+
+        crate::transfer::verify_sync_journal(intent.payload.as_bytes(), &intent.proof)?;
+        anyhow::ensure!(
+            sync_snapshot_digest(&local)? == intent.expected_digest && local == remote,
+            "Synchronization result differs from the authenticated intent"
+        );
+        let checkpoint = Checkpoint::new(uuid::Uuid::new_v4().to_string(), local, remote)?;
+        let payload = serde_json::to_string(&(&checkpoint.local, &checkpoint.remote))?;
+        anyhow::ensure!(
+            payload.len() <= MAX_BASELINE_BYTES,
+            "three-way baseline exceeds size limit"
+        );
+        let receipt = serde_json::to_vec(&(
+            "ghostftp-sync-download-completion-v1",
+            self.recovery_scope()?,
+            &intent.id,
+            &intent.payload,
+            &intent.proof,
+            &checkpoint.revision,
+        ))?;
+        let proof = crate::transfer::seal_sync_journal(&receipt)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE sync_download_journal SET completion_revision = ?1, completion_proof = ?2
+             WHERE id = ?3 AND scope = ?4 AND payload = ?5 AND proof = ?6
+             AND completion_revision IS NULL",
+            rusqlite::params![
+                checkpoint.revision,
+                proof,
+                intent.id,
+                intent.scope,
+                intent.payload,
+                intent.proof,
+            ],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Synchronization journal intent changed or is missing"
+        );
+        Self::write_three_way_baseline(
+            &tx,
+            &intent.scope,
+            intent.baseline_revision.as_deref(),
+            &checkpoint.revision,
+            &payload,
+        )?;
+        tx.commit()?;
         Ok(checkpoint)
     }
 
@@ -2739,6 +2918,62 @@ mod tests {
         assert!(!db.terminal_journal_contains("a").unwrap());
         assert_eq!(db.transfer_ledger_list().unwrap()[0].1, "terminal");
         assert!(db.terminal_journal_commit("a", "terminal").is_err());
+    }
+
+    #[test]
+    fn sync_download_journal_survives_restart_and_commits_atomically() {
+        use crate::sync::three_way::{preview, Node, Snapshot};
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!("ghostftp-sync-journal-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let scope = "a".repeat(64);
+        let local = Snapshot::new();
+        let remote = Snapshot::from([(
+            "data.txt".into(),
+            Node::File {
+                size: 3,
+                sha256: format!("{:x}", Sha256::digest(b"new")),
+            },
+        )]);
+        let reviewed = preview(&scope, "session", None, &local, &remote).unwrap();
+        let paths = vec!["data.txt".to_string()];
+        let db = Db::open(&path).unwrap();
+        let intent = db.begin_sync_download(&scope, &reviewed, &remote, &paths).unwrap();
+        let stale = db.begin_sync_download(&scope, &reviewed, &remote, &paths).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let unfinished: i64 = db.conn.lock().unwrap().query_row(
+            "SELECT count(*) FROM sync_download_journal WHERE completion_revision IS NULL",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(unfinished, 2);
+        assert!(db.load_three_way_baseline(&scope).unwrap().is_none());
+        assert!(db.commit_sync_download(&intent, local.clone(), remote.clone()).is_err());
+        let checkpoint = db.commit_sync_download(&intent, remote.clone(), remote.clone()).unwrap();
+        assert!(db.commit_sync_download(&intent, remote.clone(), remote.clone()).is_err());
+        assert!(db.commit_sync_download(&stale, remote.clone(), remote.clone()).is_err());
+        let completion: Option<String> = db.conn.lock().unwrap().query_row(
+            "SELECT completion_revision FROM sync_download_journal WHERE id = ?1",
+            [&stale.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(completion.is_none(), "stale baseline must roll back completion");
+        let next_scope = "b".repeat(64);
+        let reviewed = preview(&next_scope, "session", None, &local, &remote).unwrap();
+        let tampered = db.begin_sync_download(&next_scope, &reviewed, &remote, &paths).unwrap();
+        db.conn.lock().unwrap().execute(
+            "UPDATE sync_download_journal SET payload = 'tampered' WHERE id = ?1",
+            [&tampered.id],
+        ).unwrap();
+        assert!(db.commit_sync_download(&tampered, remote.clone(), remote).is_err());
+        assert!(db.load_three_way_baseline(&next_scope).unwrap().is_none());
+        assert_eq!(db.load_three_way_baseline(&scope).unwrap().unwrap(), checkpoint);
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1130,6 +1130,19 @@ use self::integrity::{
 
 mod download_staging;
 mod recovery_authorization;
+
+/// Domain-separated synchronization evidence uses the existing OS-vault
+/// authentication key, but never grants a transfer-recovery admission.
+pub(crate) fn seal_sync_journal(payload: &[u8]) -> Result<String> {
+    Ok(serde_json::to_string(&recovery_authorization::seal_new(
+        payload,
+    )?)?)
+}
+
+pub(crate) fn verify_sync_journal(payload: &[u8], proof: &str) -> Result<()> {
+    let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
+    recovery_authorization::verify(payload, &proof)
+}
 mod remote_upload_staging;
 mod retry_gate;
 use download_staging::{

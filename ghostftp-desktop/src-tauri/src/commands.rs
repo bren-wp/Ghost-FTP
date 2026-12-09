@@ -2415,6 +2415,10 @@ pub async fn sync_three_way_download_missing(
     }
     let paths = sync::three_way::missing_download_paths(&reviewed.decisions, &local, &remote)
         .map_err(err)?;
+    let intent = state
+        .db
+        .begin_sync_download(&scope, &reviewed, &remote, &paths)
+        .map_err(err)?;
     for path in paths {
         let live = state
             .sessions
@@ -2463,12 +2467,7 @@ pub async fn sync_three_way_download_missing(
         .map_err(err)?;
     let saved = state
         .db
-        .commit_three_way_baseline(
-            &scope,
-            reviewed.baseline_revision.as_deref(),
-            observed_local,
-            observed_remote,
-        )
+        .commit_sync_download(&intent, observed_local, observed_remote)
         .map_err(err)?;
     Ok(saved.revision)
 }
