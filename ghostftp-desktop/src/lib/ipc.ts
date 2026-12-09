@@ -459,6 +459,8 @@ export const ipc = {
   stopEdit: (editId: string) => invoke<void>("stop_edit", { editId }),
   editorOpenRecoveryFolder: () => invoke<void>("editor_open_recovery_folder"),
   editorReadText: (editId: string) => invoke<string>("editor_read_text", { editId }),
+  editorWriteDraft: (editId: string, generation: number, content: string) =>
+    invoke<void>("editor_write_draft", { editId, generation, content }),
   editorWriteText: (editId: string, content: string) =>
     invoke<void>("editor_write_text", { editId, content }),
 

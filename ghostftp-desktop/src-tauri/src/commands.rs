@@ -2766,6 +2766,20 @@ pub async fn editor_read_text(
 }
 
 #[tauri::command]
+pub async fn editor_write_draft(
+    edit_id: String,
+    generation: u64,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .editors
+        .write_draft(&edit_id, generation, content)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 pub async fn editor_write_text(
     edit_id: String,
     content: String,

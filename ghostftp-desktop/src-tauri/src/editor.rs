@@ -96,7 +96,7 @@ fn editor_fingerprint(path: &std::path::Path) -> Result<EditorFingerprint> {
 
 /// A failed local write must never truncate the only editable copy.
 /// Create a unique sibling, sync its bytes, then atomically replace the real
-/// file; a failed rename leaves the original untouched and discards staging.
+/// file; a failed rename retains staging as possible recovery evidence.
 fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Result<()> {
     let meta = std::fs::symlink_metadata(path).context("lstat local edit target")?;
     anyhow::ensure!(
@@ -133,12 +133,39 @@ fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Resul
     Ok(())
 }
 
+struct EditorDraft {
+    path: PathBuf,
+    // This state is live-session-only; disk contents are recovery data,
+    // never an authorization to replay a write after restart.
+    generation: Mutex<u64>,
+}
+
+impl EditorDraft {
+    async fn persist(&self, generation: u64, content: String) -> Result<()> {
+        anyhow::ensure!(
+            generation > 0 && content.len() <= MAX_BUILTIN_EDITOR_BYTES,
+            "Invalid editor recovery draft"
+        );
+        let mut current = self.generation.lock().await;
+        if generation <= *current {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || write_editor_copy_atomically(&path, content.as_bytes()))
+            .await
+            .context("join editor draft write")??;
+        *current = generation;
+        Ok(())
+    }
+}
+
 struct EditState {
     // Shared with the upload task and atomic writes until their actual completion.
     _maintenance: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     /// Held only to keep the watcher alive. Dropping it stops the watcher.
     _watcher: RecommendedWatcher,
     local_path: PathBuf,
+    draft: Option<Arc<EditorDraft>>,
     write_gate: Arc<Mutex<()>>,
 }
 
@@ -208,6 +235,35 @@ impl EditManager {
                 .sync_all()?;
             None
         };
+        // A built-in draft is outside the watched content directory. Typing
+        // recovery must not trigger a network save before the user chooses Save.
+        let draft = if builtin
+            && std::fs::metadata(&local_path)?.len() <= MAX_BUILTIN_EDITOR_BYTES as u64
+        {
+            let path = base.join("draft.txt");
+            let mut initial = std::fs::File::open(&local_path)?;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            #[cfg(unix)]
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            std::io::copy(
+                &mut (&mut initial).take(MAX_BUILTIN_EDITOR_BYTES as u64 + 1),
+                &mut file,
+            )?;
+            anyhow::ensure!(
+                file.metadata()?.len() <= MAX_BUILTIN_EDITOR_BYTES as u64,
+                "Editor recovery draft exceeds size limit"
+            );
+            file.sync_all()?;
+            Some(Arc::new(EditorDraft {
+                path,
+                generation: Mutex::new(0),
+            }))
+        } else {
+            None
+        };
         // Recovery metadata is descriptive only, never a remote-write grant.
         let mut manifest = std::fs::OpenOptions::new()
             .write(true)
@@ -221,6 +277,7 @@ impl EditManager {
                 "profileId": session.profile().id,
                 "remotePath": remote_path,
                 "fileName": name,
+                "draftFile": draft.as_ref().map(|_| "draft.txt"),
                 "remoteSaveRequiresFreshReview": true
             }),
         )?;
@@ -396,6 +453,7 @@ impl EditManager {
                 _maintenance: maintenance,
                 _watcher: watcher,
                 local_path,
+                draft,
                 write_gate: Arc::new(Mutex::new(())),
             },
         );
@@ -456,6 +514,26 @@ impl EditManager {
         })
         .await
         .context("join atomic editor write")?
+    }
+
+    pub async fn write_draft(
+        &self,
+        edit_id: &str,
+        generation: u64,
+        content: String,
+    ) -> Result<()> {
+        let (draft, maintenance) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(edit_id)
+                .context("editing session is no longer active")?;
+            (
+                session.draft.clone().context("No built-in recovery draft")?,
+                Arc::clone(&session._maintenance),
+            )
+        };
+        let _maintenance = maintenance;
+        draft.persist(generation, content).await
     }
 
     pub async fn stop(&self, edit_id: &str) -> Result<()> {
@@ -1222,6 +1300,25 @@ mod builtin_editor_integrity_tests {
                 .as_ref(),
             b"my draft"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_draft_rejects_out_of_order_writes_and_retains_latest_text() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-draft-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("draft.txt");
+        std::fs::write(&path, b"initial").unwrap();
+        let draft = EditorDraft {
+            path: path.clone(),
+            generation: Mutex::new(0),
+        };
+        draft.persist(2, "latest".into()).await.unwrap();
+        draft.persist(1, "stale".into()).await.unwrap();
+        assert!(draft.persist(0, "invalid".into()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
+        drop(draft);
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

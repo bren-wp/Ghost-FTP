@@ -561,6 +561,7 @@ original user data and staged restore were preserved for repair"
             commands::stop_edit,
             commands::editor_open_recovery_folder,
             commands::editor_read_text,
+            commands::editor_write_draft,
             commands::editor_write_text,
             commands::list_directory,
             commands::capabilities,

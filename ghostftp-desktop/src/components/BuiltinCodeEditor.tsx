@@ -29,6 +29,9 @@ export function BuiltinCodeEditor(){
   const [pending,setPending]=useState<{content:string;at:number}|null>(null);
   const [writing,setWriting]=useState(false);
   const saveInFlight=useRef(false);
+  const draftGeneration=useRef(0);
+  const draftSession=useRef<string|null>(null);
+  const [draftError,setDraftError]=useState<string|null>(null);
   const area=useRef<HTMLTextAreaElement>(null);
   const backdrop=useRef<HTMLPreElement>(null);
   const finder=useRef<HTMLInputElement>(null);
@@ -41,13 +44,16 @@ export function BuiltinCodeEditor(){
     if(!id)return;
     let canceled=false;
     saveInFlight.current=false;
+    draftGeneration.current=0;
+    draftSession.current=id;
+    setDraftError(null);
     setWriting(false);
     setLoading(true);setLoaded(false);setError(null);setContent("");setSaved("");setPending(null);setQuery("");setReplacement("");setReplaceNotice(null);
     void ipc.editorReadText(id).then(text=>{
       if(!canceled){setContent(text);setSaved(text);setLoaded(true);}
     }).catch(err=>{if(!canceled)setError(messageOf(err));})
       .finally(()=>{if(!canceled)setLoading(false);});
-    return ()=>{canceled=true;};
+    return ()=>{canceled=true;draftSession.current=null;};
   },[id]);
 
   useEffect(()=>{
@@ -65,13 +71,29 @@ export function BuiltinCodeEditor(){
     }
   },[pending,active?.lastError]);
 
+  // A separate recovery file is persisted without touching the watched
+  // remote-save copy. Generations prevent late IPC from restoring old text.
+  useEffect(()=>{
+    if(!id||!loaded||draftSession.current!==id||new TextEncoder().encode(content).length>MAX_EDIT_BYTES)return;
+    const generation=++draftGeneration.current;
+    const timer=window.setTimeout(()=>{
+      void ipc.editorWriteDraft(id,generation,content).then(()=>{
+        if(draftSession.current===id&&draftGeneration.current===generation)setDraftError(null);
+      }).catch(err=>{
+        if(draftSession.current===id&&draftGeneration.current===generation)setDraftError(messageOf(err));
+      });
+    },350);
+    return ()=>window.clearTimeout(timer);
+  },[id,loaded,content]);
+
   const close=useCallback(()=>{
     if(!id||writing||(saveInFlight.current&&!pending))return;
     if((dirty||pending)&&!window.confirm("Close this editor? The latest text will be retained in the local recovery copy."))return;
     if(!dirty){void stop(id);return;}
     saveInFlight.current=true;
     setWriting(true);
-    void ipc.editorWriteText(id,content).then(()=>stop(id))
+    const generation=++draftGeneration.current;
+    void ipc.editorWriteDraft(id,generation,content).then(()=>ipc.editorWriteText(id,content)).then(()=>stop(id))
       .catch(err=>setError(messageOf(err)))
       .finally(()=>{saveInFlight.current=false;setWriting(false);});
   },[id,dirty,pending,writing,stop,content]);
@@ -84,6 +106,7 @@ export function BuiltinCodeEditor(){
     setWriting(true);setError(null);
     try{
       const at=Date.now();
+      await ipc.editorWriteDraft(id,++draftGeneration.current,content);
       await ipc.editorWriteText(id,content);
       if(active?.conditionalRemoteSave&&!active.lastError){
         setPending({content,at}); // not a confirmed remote save!
@@ -184,6 +207,7 @@ export function BuiltinCodeEditor(){
           {replaceNotice&&<span role="status" className="text-[11px] text-[#8ed7ff]">{replaceNotice}</span>}
         </div>
         {error&&<div role="alert" className="bg-red-950/30 px-4 py-2 text-xs text-red-300">{error}</div>}
+        {draftError&&<div role="alert" className="bg-red-950/30 px-4 py-2 text-xs text-red-300">Recovery draft could not be saved: {draftError}</div>}
         {active&&!active.conditionalRemoteSave&&<div role="status" className="bg-amber-950/30 px-4 py-2 text-xs text-amber-200">Local recovery only. This connection does not support verified conditional remote saves.</div>}
         {active?.lastError&&<div role="alert" className="bg-amber-950/30 px-4 py-2 text-xs text-amber-200">Remote save stopped. Recovery copy retained: {active.lastError}</div>}
         {active&&<div className="break-all px-4 py-1 text-[11px] text-[#9fb9d0]">Recovery copy: {active.localTempPath}</div>}
