@@ -938,10 +938,11 @@ mod control_connect_budget_tests {
             (std::io::ErrorKind::PermissionDenied, 1),
         ] {
             let mut calls = 0;
-            let result = connect_control_with_refusal_retry(&addr, Duration::from_secs(3), |_, _| {
-                calls += 1;
-                Err::<(), _>(kind.into())
-            });
+            let result =
+                connect_control_with_refusal_retry(&addr, Duration::from_secs(3), |_, _| {
+                    calls += 1;
+                    Err::<(), _>(kind.into())
+                });
             assert_eq!(result.unwrap_err().kind(), kind);
             assert_eq!(calls, expected_calls);
         }
