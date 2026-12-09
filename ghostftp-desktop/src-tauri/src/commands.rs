@@ -3021,7 +3021,11 @@ mod sync_copy_policy_tests {
 
     #[test]
     fn reviewed_existing_one_way_copies_keep_their_legacy_policy() {
-        for reason in [SyncReason::Newer, SyncReason::SizeChanged, SyncReason::Edited] {
+        for reason in [
+            SyncReason::Newer,
+            SyncReason::SizeChanged,
+            SyncReason::Edited,
+        ] {
             assert_eq!(sync_copy_policy(reason), OverwritePolicy::Overwrite);
         }
     }

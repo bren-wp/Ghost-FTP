@@ -1,6 +1,12 @@
 <!-- Ghost FTP by Brendigo -->
 
-## 1.0.1 — 8 December 2026 (development candidate)
+## 1.0.2 — 9 December 2026 (development candidate)
+
+- Use non-replacing transfer policy for synchronization copies reviewed as Missing; existing one-way replacement semantics remain unchanged.
+- Format the regression test and synchronize release metadata without altering the immutable v1.0.1 tag.
+- Native synchronization acceptance, conditional remote promotion and crash recovery remain pending.
+
+## 1.0.1 — 8 December 2026 (development candidate notes; subsequently published Stable)
 
 - Preserve distinct legacy scheduler snapshots and changed source data after successful native migration; retain empty malformed records without automatically dispatching transfers.
 - Add regression tests and an initial 30-area production acceptance register. Full native acceptance and publication remain pending.
