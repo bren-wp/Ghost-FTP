@@ -370,6 +370,7 @@ export interface ThreeWayPreview {
   fingerprint: string;
   decisions: Record<string, ThreeWayDecision>;
   canDownloadMissing: boolean;
+  canSyncMissingBoth: boolean;
   pendingJournalCount: number;
 }
 

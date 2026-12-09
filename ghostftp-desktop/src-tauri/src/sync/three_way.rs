@@ -238,6 +238,7 @@ pub struct Preview {
     pub fingerprint: String,
     pub decisions: BTreeMap<String, Decision>,
     pub can_download_missing: bool,
+    pub can_sync_missing_both: bool,
     pub pending_journal_count: usize,
 }
 
@@ -276,6 +277,7 @@ pub fn preview(
         fingerprint: format!("{:x}", digest.finalize()),
         decisions,
         can_download_missing,
+        can_sync_missing_both: false,
         pending_journal_count: 0,
     })
 }
@@ -314,6 +316,57 @@ pub fn missing_download_paths(
         paths.push(path.clone());
     }
     Ok(paths)
+}
+
+pub(crate) const MAX_REVIEWED_OBJECT_UPLOAD: u64 = 16 * 1024 * 1024;
+
+/// Reject object-key aliases and encoding ambiguities before any mutation.
+pub(crate) fn safe_reviewed_object_leaf(path: &str) -> bool {
+    crate::transfer::safe_local_download_leaf(path)
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Only missing regular files, never edits, deletes, directories or
+/// ambiguous names. The expected final inventory is the exact reviewed union.
+pub(crate) fn missing_bidirectional_plan(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<(Vec<String>, Snapshot)> {
+    anyhow::ensure!(
+        !decisions.is_empty() && decisions.len() <= 32,
+        "Select a comparison with one to 32 missing files"
+    );
+    let mut names = BTreeSet::new();
+    let mut expected = local.clone();
+    for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
+        if !path.contains('/') {
+            anyhow::ensure!(names.insert(path.to_lowercase()), "Ambiguous filename alias");
+        }
+    }
+    for (path, node) in remote {
+        if let Some(existing) = expected.insert(path.clone(), node.clone()) {
+            anyhow::ensure!(existing == *node, "Existing files differ");
+        }
+    }
+    for (path, decision) in decisions {
+        anyhow::ensure!(safe_reviewed_object_leaf(path), "Unsafe object filename");
+        let allowed = match decision {
+            Decision::CopyLocalToRemote => {
+                !remote.contains_key(path)
+                    && matches!(local.get(path), Some(Node::File { size, .. }) if *size <= MAX_REVIEWED_OBJECT_UPLOAD)
+            }
+            Decision::CopyRemoteToLocal => {
+                !local.contains_key(path) && matches!(remote.get(path), Some(Node::File { .. }))
+            }
+            _ => false,
+        };
+        anyhow::ensure!(allowed, "Only missing regular root files can be synchronized");
+    }
+    validate_snapshot(&expected)?;
+    Ok((decisions.keys().cloned().collect(), expected))
 }
 
 /// Never bless an unrelated concurrent edit, even if both trees happen to
@@ -457,6 +510,24 @@ mod tests {
         assert!(verify_download_result(&expected, &changed, &expected).is_err());
         assert!(verify_download_result(&expected, &changed, &changed).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_missing_plan_never_authorizes_replacement_or_aliases() {
+        let local = Snapshot::from([("local.txt".into(), file(b"local"))]);
+        let remote = Snapshot::from([("remote.txt".into(), file(b"remote"))]);
+        let decisions = compare(None, &local, &remote).unwrap();
+        let (paths, expected) = missing_bidirectional_plan(&decisions, &local, &remote).unwrap();
+        assert_eq!(paths, vec!["local.txt", "remote.txt"]);
+        assert_eq!(expected.len(), 2);
+        assert!(verify_download_result(&expected, &expected, &expected).is_ok());
+        let conflict = Snapshot::from([("local.txt".into(), file(b"other"))]);
+        let decisions = compare(None, &local, &conflict).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &conflict).is_err());
+        let alias = Snapshot::from([("LOCAL.txt".into(), file(b"other"))]);
+        let decisions = compare(None, &local, &alias).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &alias).is_err());
+        assert!(!safe_reviewed_object_leaf("unsafe%2Fname"));
     }
 
     #[test]

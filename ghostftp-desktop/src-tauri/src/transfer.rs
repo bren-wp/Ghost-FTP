@@ -2810,6 +2810,7 @@ impl TransferManager {
                         UploadSource {
                             local,
                             expected_sha256: expected_source_sha256,
+                            reviewed: None,
                         },
                         final_remote,
                         allow_replace,
@@ -2992,8 +2993,8 @@ impl TransferManager {
         app: AppHandle,
     ) -> Result<String> {
         anyhow::ensure!(
-            matches!(&*session, Session::Ssh(_) | Session::Ftp(_)),
-            "Reviewed download requires FTP, FTPS or SFTP"
+            matches!(&*session, Session::Ssh(_) | Session::Ftp(_) | Session::Object(_)),
+            "Reviewed download requires a content-verified backend"
         );
         let local_dir = root
             .path
@@ -3355,6 +3356,55 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
+        self.start_upload_inner(session, local_path, remote_dir, policy, app, None)
+            .await
+    }
+
+    pub(crate) async fn start_reviewed_object_upload(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        root: ReviewedDownloadRoot,
+        node: crate::sync::three_way::Node,
+        app: AppHandle,
+    ) -> Result<String> {
+        let crate::sync::three_way::Node::File { size, sha256 } = node else {
+            anyhow::bail!("Reviewed upload source is not a regular file");
+        };
+        anyhow::ensure!(
+            matches!(&*session, Session::Object(obj) if obj.profile.protocol == "azure"
+                && !obj.profile.endpoint.as_ref().is_some_and(|endpoint| !endpoint.is_empty()))
+                && size <= crate::sync::three_way::MAX_REVIEWED_OBJECT_UPLOAD,
+            "Reviewed upload requires a standard Azure conditional single put"
+        );
+        let (parent, name) = crate::remotefs::remote_destination_parent_name(&remote_path)?;
+        anyhow::ensure!(
+            crate::sync::three_way::safe_reviewed_object_leaf(name),
+            "Unsafe reviewed object filename"
+        );
+        root.verify()?;
+        let local = root.path.join(name);
+        let local_path = local.to_str().context("Invalid local upload path")?.to_string();
+        self.start_upload_inner(
+            session,
+            local_path,
+            parent.to_string(),
+            OverwritePolicy::Skip,
+            app,
+            Some(ReviewedObjectUpload { root, size, sha256 }),
+        )
+        .await
+    }
+
+    async fn start_upload_inner(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        local_path: String,
+        remote_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        reviewed: Option<ReviewedObjectUpload>,
+    ) -> Result<String> {
         let _admission = self.transfer_admission()?;
         let local = PathBuf::from(&local_path);
         // Native file pickers can return a symlink even when the UI has no
@@ -3377,6 +3427,10 @@ impl TransferManager {
                 anyhow::anyhow!("upload source has an unsafe filename: {}", local.display())
             })?;
         let size = metadata.len();
+        if let Some(reviewed) = &reviewed {
+            reviewed.root.verify()?;
+            anyhow::ensure!(size == reviewed.size, "Reviewed upload size changed");
+        }
 
         // Join with the separator the destination already uses, and don't add a
         // second one. A Windows agent target spelled `C:\srv\` used to produce
@@ -3413,7 +3467,7 @@ impl TransferManager {
             final_remote: final_remote.clone(),
             allow_replace: policy == OverwritePolicy::Overwrite,
         };
-        let descriptor = if skip {
+        let descriptor = if skip || reviewed.is_some() {
             descriptor
         } else {
             descriptor.authorize_new(&transfer, self.db.clone()).await
@@ -3428,15 +3482,17 @@ impl TransferManager {
             return Ok(id);
         }
 
-        self.retry.lock().await.insert(
-            id.clone(),
-            RetryInfo::Upload {
-                session: Arc::clone(&session),
-                local: local.clone(),
-                final_remote: final_remote.clone(),
-                allow_replace: policy == OverwritePolicy::Overwrite,
-            },
-        );
+        if reviewed.is_none() {
+            self.retry.lock().await.insert(
+                id.clone(),
+                RetryInfo::Upload {
+                    session: Arc::clone(&session),
+                    local: local.clone(),
+                    final_remote: final_remote.clone(),
+                    allow_replace: policy == OverwritePolicy::Overwrite,
+                },
+            );
+        }
         self.waiting.lock().await.push_back(id.clone());
         self.pauses
             .lock()
@@ -3459,6 +3515,7 @@ impl TransferManager {
                 UploadSource {
                     local,
                     expected_sha256: expected_source_sha256,
+                    reviewed,
                 },
                 final_remote,
                 policy == OverwritePolicy::Overwrite,
@@ -6779,9 +6836,60 @@ async fn run_download_task(
 }
 
 /// Upload twin of `run_download_task`.
+struct ReviewedObjectUpload {
+    root: ReviewedDownloadRoot,
+    size: u64,
+    sha256: String,
+}
+
 struct UploadSource {
     local: PathBuf,
     expected_sha256: Option<[u8; 32]>,
+    reviewed: Option<ReviewedObjectUpload>,
+}
+
+/// Send the exact bytes that were content-reviewed, rather than reopening
+/// the source after hashing. No staging name or generic retry authorization
+/// is needed for an atomic create-only object PUT.
+async fn run_reviewed_object_upload(
+    mgr: &Arc<TransferManager>,
+    id: &str,
+    session: &Arc<Session>,
+    local: &Path,
+    final_remote: &str,
+    reviewed: &ReviewedObjectUpload,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let Session::Object(obj) = &**session else {
+        anyhow::bail!("Reviewed upload backend changed");
+    };
+    reviewed.root.verify()?;
+    let metadata = tokio::fs::symlink_metadata(local).await?;
+    anyhow::ensure!(
+        metadata.file_type().is_file() && metadata.len() == reviewed.size,
+        "Reviewed upload source changed"
+    );
+    let snapshot = capture_local_upload_snapshot(local).await?;
+    let mut file = tokio::fs::File::open(local).await?;
+    snapshot.verify(&file.metadata().await?)?;
+    let mut bytes = Vec::with_capacity(reviewed.size as usize);
+    (&mut file).take(reviewed.size + 1).read_to_end(&mut bytes).await?;
+    snapshot.verify(&file.metadata().await?)?;
+    verify_local_upload_snapshot(local, &snapshot).await?;
+    anyhow::ensure!(
+        bytes.len() as u64 == reviewed.size
+            && format!("{:x}", Sha256::digest(&bytes)) == reviewed.sha256,
+        "Reviewed upload content changed"
+    );
+    mgr.update(id, |t| t.status = TransferStatus::Transferring).await;
+    mgr.checkpoint(id, reviewed.size).await?;
+    ensure_upload_promotion_allowed(mgr, id).await?;
+    reviewed.root.verify()?;
+    let path = object_store::path::Path::from(final_remote.trim_start_matches('/'));
+    put_object_with_policy(obj.store.as_ref(), &path, bytes::Bytes::from(bytes), false).await?;
+    mgr.update(id, |t| t.transferred = reviewed.size).await;
+    Ok(())
 }
 
 async fn run_upload_task(
@@ -6800,7 +6908,14 @@ async fn run_upload_task(
     let UploadSource {
         local,
         expected_sha256,
+        reviewed,
     } = source;
+    if let Some(reviewed) = reviewed {
+        let result = run_reviewed_object_upload(&mgr, &id, &session, &local, &final_remote, &reviewed).await;
+        finalize(&mgr, &id, &app, result).await;
+        mgr.bump_queue(&app).await;
+        return;
+    }
     if let Some(expected) = expected_sha256 {
         let verified = full_source_sha256(&local).await.and_then(|(_, actual)| {
             anyhow::ensure!(actual == expected, "Original upload source content changed");

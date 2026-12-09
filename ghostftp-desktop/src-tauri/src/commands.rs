@@ -2267,8 +2267,35 @@ pub async fn sync_plan(
     Ok(plan)
 }
 
+// Default Azure endpoints bind an explicit storage account and container.
+// Other object providers/custom endpoints do not inherit that capability.
+fn reviewed_object_account(session: &Session) -> Option<String> {
+    let Session::Object(obj) = session else {
+        return None;
+    };
+    let profile = &obj.profile;
+    if profile.protocol != "azure"
+        || profile.endpoint.as_ref().is_some_and(|endpoint| !endpoint.is_empty())
+    {
+        return None;
+    }
+    let account = profile
+        .account
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&profile.username);
+    if account.is_empty()
+        || obj.container.is_empty()
+        || !account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || !obj.container.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some(account.to_string())
+}
+
 // Only backends with native content hashing and a stable profile namespace
-// are eligible. Cloud account identity must be verified before enabling it.
+// are eligible.
 async fn three_way_capture(
     session_id: &str,
     local_path: &str,
@@ -2280,13 +2307,14 @@ async fn three_way_capture(
         .get(session_id)
         .await
         .ok_or_else(|| anyhow::anyhow!("Connection is no longer active"))?;
+    let object_account = reviewed_object_account(&session);
     anyhow::ensure!(
-        matches!(&*session, Session::Ssh(_) | Session::Ftp(_)),
-        "Content comparison is available for FTP, FTPS and SFTP connections"
+        matches!(&*session, Session::Ssh(_) | Session::Ftp(_)) || object_account.is_some(),
+        "Content comparison is available for FTP, FTPS, SFTP and standard Azure storage"
     );
     let profile = session.profile();
     anyhow::ensure!(
-        !profile.id.is_empty() && !profile.host.is_empty(),
+        !profile.id.is_empty() && (!profile.host.is_empty() || object_account.is_some()),
         "Connection identity is missing"
     );
     let root = Path::new(local_path);
@@ -2310,8 +2338,27 @@ async fn three_way_capture(
     } else {
         normalized_remote
     };
-    // Only non-secret routing metadata enters the hashed namespace.
-    let identity = serde_json::to_string(&(
+    if object_account.is_some() {
+        anyhow::ensure!(
+            normalized_remote == "/"
+                || normalized_remote
+                    .strip_prefix('/')
+                    .is_some_and(|key| key.split('/').all(sync::three_way::safe_reviewed_object_leaf)),
+            "Select an unambiguous Azure storage prefix"
+        );
+    }
+    // Preserve the established FTP/SFTP scope. Bind the new object scope
+    // to the actual storage account, container and pinned local root.
+    let identity = if let Some(account) = object_account {
+        serde_json::to_string(&(
+            "ghostftp-three-way-azure-root-v1",
+            pinned.identity()?,
+            &profile.id,
+            account,
+            &profile.bucket,
+        ))?
+    } else {
+        serde_json::to_string(&(
         "ghostftp-three-way-root-v2",
         pinned.identity()?,
         &profile.id,
@@ -2322,7 +2369,8 @@ async fn three_way_capture(
         &profile.jump_host,
         profile.jump_port,
         &profile.jump_username,
-    ))?;
+        ))?
+    };
     let scope = sync::three_way::scope(&identity, canonical_text, normalized_remote)?;
     let local_fs = crate::remotefs::local::LocalFs;
     let remote_fs = fs_for_session(&session);
@@ -2359,6 +2407,13 @@ pub async fn sync_three_way_preview(
         sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
             .map_err(err)?;
     preview.pending_journal_count = state.db.verify_sync_download_journal(&scope).map_err(err)?;
+    let session = state.sessions.get(&session_id).await.ok_or_else(|| "Connection is no longer active".to_string())?;
+    if reviewed_object_account(&session).is_some() {
+        preview.can_sync_missing_both =
+            sync::three_way::missing_bidirectional_plan(&preview.decisions, &local, &remote).is_ok();
+        // Object-key validation must not be bypassed through the older action.
+        preview.can_download_missing = false;
+    }
     Ok(preview)
 }
 
@@ -2418,11 +2473,19 @@ pub async fn sync_three_way_download_missing(
     if reviewed.fingerprint != fingerprint {
         return Err("Folder contents or baseline changed; compare again".into());
     }
-    let paths = sync::three_way::missing_download_paths(&reviewed.decisions, &local, &remote)
-        .map_err(err)?;
+    let (paths, expected) = if reviewed_object_account(&session).is_some() {
+        sync::three_way::missing_bidirectional_plan(&reviewed.decisions, &local, &remote)
+            .map_err(err)?
+    } else {
+        (
+            sync::three_way::missing_download_paths(&reviewed.decisions, &local, &remote)
+                .map_err(err)?,
+            remote.clone(),
+        )
+    };
     let intent = state
         .db
-        .begin_sync_download(&scope, &reviewed, &remote, &paths)
+        .begin_sync_download(&scope, &reviewed, &expected, &paths)
         .map_err(err)?;
     for path in paths {
         let live = state
@@ -2435,7 +2498,7 @@ pub async fn sync_three_way_download_missing(
         {
             return Err("Connection or local folder changed; compare again".into());
         }
-        let Some(sync::three_way::Node::File { sha256, .. }) = remote.get(&path) else {
+        let Some(sync::three_way::Node::File { sha256, size }) = expected.get(&path) else {
             return Err("Reviewed source is not a regular file".into());
         };
         root.verify().map_err(err)?;
@@ -2444,17 +2507,31 @@ pub async fn sync_three_way_download_missing(
             .db
             .record_sync_download_file(&intent, &path, None)
             .map_err(err)?;
-        let id = state
-            .transfers
-            .start_reviewed_download(
-                session.clone(),
-                source,
-                root.clone(),
-                sha256.clone(),
-                app.clone(),
-            )
-            .await
-            .map_err(err)?;
+        let id = match reviewed.decisions.get(&path) {
+            Some(sync::three_way::Decision::CopyRemoteToLocal) => state
+                .transfers
+                .start_reviewed_download(
+                    session.clone(),
+                    source,
+                    root.clone(),
+                    sha256.clone(),
+                    app.clone(),
+                )
+                .await
+                .map_err(err)?,
+            Some(sync::three_way::Decision::CopyLocalToRemote) => state
+                .transfers
+                .start_reviewed_object_upload(
+                    session.clone(),
+                    source,
+                    root.clone(),
+                    sync::three_way::Node::File { size: *size, sha256: sha256.clone() },
+                    app.clone(),
+                )
+                .await
+                .map_err(err)?,
+            _ => return Err("Unsupported reviewed operation".into()),
+        };
         crate::foldersync::wait_for_transfers(&state.transfers, std::slice::from_ref(&id))
             .await
             .map_err(err)?;
@@ -2476,7 +2553,7 @@ pub async fn sync_three_way_download_missing(
         return Err("Connection or folder changed; compare again".into());
     }
     root.verify().map_err(err)?;
-    sync::three_way::verify_download_result(&remote, &observed_local, &observed_remote)
+    sync::three_way::verify_download_result(&expected, &observed_local, &observed_remote)
         .map_err(err)?;
     let saved = state
         .db

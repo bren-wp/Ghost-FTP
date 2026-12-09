@@ -121,7 +121,9 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   };
 
   const downloadMissing = async () => {
-    if (!sessionId || !currentComparison?.canDownloadMissing || requestInFlight.current) return;
+    if (!sessionId || !currentComparison ||
+      !(currentComparison.canDownloadMissing || currentComparison.canSyncMissingBoth) ||
+      requestInFlight.current) return;
     requestInFlight.current = true;
     setExecuting(true);
     setError(null);
@@ -406,13 +408,15 @@ function ThreeWaySummary({
             Review the current comparison before continuing; previous transfers are not replayed.
           </p>
         )}
-        {preview.canDownloadMissing && (
+        {(preview.canDownloadMissing || preview.canSyncMissingBoth) && (
           <button
             onClick={onDownload}
             disabled={busy}
             className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
           >
-            Download missing files without replacing existing files
+            {preview.canSyncMissingBoth
+              ? "Synchronize missing files in both directions without replacing existing files"
+              : "Download missing files without replacing existing files"}
           </button>
         )}
         {entries.length === 0 && (

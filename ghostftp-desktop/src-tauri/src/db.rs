@@ -1235,8 +1235,10 @@ impl Db {
                 .as_array()
                 .context("Invalid synchronization journal payload")?;
             anyhow::ensure!(
-                fields.len() == 8
-                    && fields[0].as_str() == Some("ghostftp-sync-download-intent-v1")
+                ((fields.len() == 8
+                    && fields[0].as_str() == Some("ghostftp-sync-download-intent-v1"))
+                    || (fields.len() == 9
+                        && fields[0].as_str() == Some("ghostftp-sync-download-intent-v2")))
                     && fields[1].as_str() == Some(db_scope.as_str())
                     && fields[2].as_str() == Some(id.as_str())
                     && fields[3].as_str() == Some(scope),
@@ -1383,7 +1385,10 @@ impl Db {
                 && paths.len() <= 32
                 && paths.len() == reviewed.decisions.len()
                 && paths.iter().all(|path| {
-                    reviewed.decisions.get(path) == Some(&Decision::CopyRemoteToLocal)
+                    matches!(
+                        reviewed.decisions.get(path),
+                        Some(Decision::CopyRemoteToLocal | Decision::CopyLocalToRemote)
+                    )
                         && matches!(expected.get(path), Some(Node::File { .. }))
                         && crate::transfer::safe_local_download_leaf(path)
                 }),
@@ -1392,7 +1397,7 @@ impl Db {
         let id = uuid::Uuid::new_v4().to_string();
         let expected_digest = sync_snapshot_digest(expected)?;
         let payload = serde_json::to_string(&(
-            "ghostftp-sync-download-intent-v1",
+            "ghostftp-sync-download-intent-v2",
             self.recovery_scope()?,
             &id,
             scope,
@@ -1400,6 +1405,7 @@ impl Db {
             &reviewed.fingerprint,
             &expected_digest,
             paths,
+            &reviewed.decisions,
         ))?;
         let proof = crate::transfer::seal_sync_journal(payload.as_bytes())?;
         let files = paths
