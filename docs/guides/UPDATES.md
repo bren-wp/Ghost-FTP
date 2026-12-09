@@ -2,6 +2,8 @@
 
 Ghost FTP is maintained for Windows and Linux desktop. Manual Windows EXE/MSI and Linux DEB/RPM installers are distributed through the [Ghost FTP Update Center](https://update.ghostftp.com/) once the verified web root is deployed. The source repository retains the full release inventory and release notes.
 
+Verified unsigned manual installers are published as Stable when the exact-source CI and package integrity gates pass. Missing signing credentials must not change the release channel or prevent verified manual distribution. See the [current release catalog](../releases/README.md).
+
 ## Signed in-app updates
 
 Where a signed updater package is published, verify its update signature, HTTPS metadata and version progression before applying it. Reject altered signatures, downgrades and untrusted update endpoints. A lack of signed update offers is **not** evidence that no newer manual installer exists.

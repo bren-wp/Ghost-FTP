@@ -1,6 +1,6 @@
 # Ghost FTP — cross-platform security, privacy and trust model
 
-**Assessment scope:** inspected source and repository CI for the 0.94.0 development candidate, following the published 0.93.0 foundation. **Not** an external penetration test, data protection certification, guaranteed bug-free assessment or proof that every cloud provider API works on every platform. This document separates existing safeguards from gaps and acceptance criteria.
+**Assessment scope:** security architecture and trust boundaries for the maintained Windows/Linux desktop client. Consult the [current release catalog](../releases/README.md) and [production acceptance register](../audits/PRODUCTION_ACCEPTANCE_1.0.1.md). Historical findings are not current test evidence; this is not an external penetration test or certification.
 
 ## 1. Security objectives and assets
 

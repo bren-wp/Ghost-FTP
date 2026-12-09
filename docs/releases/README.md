@@ -1,7 +1,26 @@
-# Ghost FTP version history
+# Ghost FTP — current releases
 
-Current development: **0.99.99 Stable candidate**. Previous published release: **v0.99.98**. The [complete GitHub Releases catalog](https://github.com/bren-wp/Ghost-FTP/releases) is authoritative for actual publication.
+Current development edition: **1.0.1 Stable candidate**. Previous published canonical release: **v1.0.0**.
 
-Canonical `0.x.y.md` notes remain as historical evidence. Earlier `2.1.1-rc.*.md` are immutable legacy records and not current application versions; [version-map.json](version-map.json) records their canonical migration provenance. Do not delete or overwrite historical tags, binary assets, digests, or published release notes.
+[GitHub Releases](https://github.com/bren-wp/Ghost-FTP/releases) is authoritative. The following editions were confirmed public and Stable on 9 December 2026. A development candidate is not a downloadable release.
+
+| Edition | Status | Release notes |
+| --- | --- | --- |
+| v1.0.1 | Development candidate; publication pending | [Notes](1.0.1.md) |
+| [v1.0.0](https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.0) | Published Stable | [Notes](1.0.0.md) |
+| [v0.99.99](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.99) | Published Stable | [Notes](0.99.99.md) |
+| [v0.99.98](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.98) | Published Stable | [Notes](0.99.98.md) |
+| [v0.99.97](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.97) | Published Stable | [Notes](0.99.97.md) |
+| [v0.99.96](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.96) | Published Stable | [Notes](0.99.96.md) |
+| [v0.99.95](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.95) | Published Stable | [Notes](0.99.95.md) |
+| [v0.99.94](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.94) | Published Stable | [Notes](0.99.94.md) |
+| [v0.99.93](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.93) | Published Stable | [Notes](0.99.93.md) |
+| [v0.99.92](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.92) | Published Stable | [Notes](0.99.92.md) |
+| [v0.99.91](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.91) | Published Stable | [Notes](0.99.91.md) |
+| [v0.99.90](https://github.com/bren-wp/Ghost-FTP/releases/tag/v0.99.90) | Published Stable | [Notes](0.99.90.md) |
+
+Unsigned manual installers remain eligible for Stable distribution after all required CI and package integrity checks. Automatic installation of unsigned updates is prohibited.
+
+Archived source notes and migration provenance are not a download catalog and must not be interpreted as public availability. Never recreate, delete or move historical tags or replace release bytes.
 
 [Versioning policy](VERSIONING.md) · [Release procedure](../release/PROCESS.md).
