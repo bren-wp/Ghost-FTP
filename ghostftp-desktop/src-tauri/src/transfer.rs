@@ -5502,6 +5502,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         self.update(id, |t| t.status = TransferStatus::Transferring)
             .await;
@@ -5516,13 +5517,29 @@ impl TransferManager {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4 * 1024 * 1024);
 
-        if size <= simple_max {
+        // The simple PUT path is unconditional. Use a provider-side conflict
+        // policy for all non-replacing writes, including small files.
+        if allow_replace && size <= simple_max {
             self.checkpoint(id, size).await?;
             self.onedrive_simple_upload(id, &session, local_path, remote_path)
                 .await?;
         } else {
-            self.onedrive_session_upload(id, &session, local_path, remote_path, size, app)
-                .await?;
+            anyhow::ensure!(
+                size > 0,
+                "Conditional OneDrive upload of an empty file is unsupported"
+            );
+            self.onedrive_session_upload(
+                id,
+                &session,
+                local_path,
+                remote_path,
+                OneDriveUploadOptions {
+                    size,
+                    allow_replace,
+                },
+                app,
+            )
+            .await?;
         }
         self.update(id, |t| t.transferred = size).await;
         Ok(())
@@ -5576,15 +5593,17 @@ impl TransferManager {
         session: &Arc<OneDriveSession>,
         local_path: &Path,
         remote_path: &str,
-        size: u64,
+        options: OneDriveUploadOptions,
         app: &AppHandle,
     ) -> Result<()> {
-        // Create the upload session.
+        let OneDriveUploadOptions {
+            size,
+            allow_replace,
+        } = options;
+        // Create the upload session with an explicit provider collision policy.
         let item = crate::remotefs::onedrive::item_ref(remote_path);
         let create = format!("{item}/createUploadSession");
-        let body = serde_json::json!({
-            "item": { "@microsoft.graph.conflictBehavior": "replace" }
-        });
+        let body = onedrive_upload_session_args(allow_replace);
         let sess = session
             .rpc(reqwest::Method::POST, &create, Some(&body))
             .await?;
@@ -5635,7 +5654,19 @@ impl TransferManager {
                     "upload {remote_path} chunk failed ({code}): {text}"
                 ));
             }
-            offset += filled as u64;
+            let next_offset = offset + filled as u64;
+            verify_onedrive_chunk_ack(resp.status(), next_offset == size)?;
+            if next_offset == size {
+                let item: serde_json::Value = resp.json().await?;
+                anyhow::ensure!(
+                    item.get("id")
+                        .and_then(|id| id.as_str())
+                        .is_some_and(|id| !id.is_empty())
+                        && item.get("size").and_then(|size| size.as_u64()) == Some(size),
+                    "OneDrive final upload response did not confirm the expected item"
+                );
+            }
+            offset = next_offset;
             if last_emit.elapsed() > Duration::from_millis(100) {
                 self.update(id, |t| t.transferred = offset).await;
                 if let Some(t) = self.get(id).await {
@@ -5967,6 +5998,31 @@ async fn webdav_head(session: &Arc<WebdavSession>, path: &str) -> Result<(u64, b
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((size, true))
+}
+
+struct OneDriveUploadOptions {
+    size: u64,
+    allow_replace: bool,
+}
+
+fn onedrive_upload_session_args(allow_replace: bool) -> serde_json::Value {
+    serde_json::json!({
+        "item": {
+            "@microsoft.graph.conflictBehavior": if allow_replace { "replace" } else { "fail" }
+        }
+    })
+}
+
+/// HTTP 202 acknowledges a fragment, not publication of a drive item.
+fn verify_onedrive_chunk_ack(status: reqwest::StatusCode, final_chunk: bool) -> Result<()> {
+    use reqwest::StatusCode;
+    let valid = if final_chunk {
+        matches!(status, StatusCode::OK | StatusCode::CREATED)
+    } else {
+        status == StatusCode::ACCEPTED
+    };
+    anyhow::ensure!(valid, "OneDrive upload completion was not confirmed");
+    Ok(())
 }
 
 /// The adapter must not upgrade a create request to a content replacement
@@ -7096,7 +7152,7 @@ async fn dispatch_upload(
                 .await
         }
         Session::OneDrive(od) => {
-            mgr.run_onedrive_upload(id, od.clone(), local, final_remote, app)
+            mgr.run_onedrive_upload(id, od.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::GDrive(gd) => {

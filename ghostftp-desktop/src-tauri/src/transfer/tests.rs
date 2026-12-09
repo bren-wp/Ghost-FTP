@@ -40,6 +40,25 @@ fn pinned_sync_root_detects_directory_replacement_at_same_path() {
 }
 
 #[test]
+fn onedrive_upload_session_preserves_policy_and_requires_final_commit() {
+    use reqwest::StatusCode;
+
+    let create = onedrive_upload_session_args(false);
+    assert_eq!(create["item"]["@microsoft.graph.conflictBehavior"], "fail");
+    let replace = onedrive_upload_session_args(true);
+    assert_eq!(
+        replace["item"]["@microsoft.graph.conflictBehavior"],
+        "replace"
+    );
+    assert!(verify_onedrive_chunk_ack(StatusCode::ACCEPTED, false).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::ACCEPTED, true).is_err());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CREATED, false).is_err());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CREATED, true).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::OK, true).is_ok());
+    assert!(verify_onedrive_chunk_ack(StatusCode::CONFLICT, true).is_err());
+}
+
+#[test]
 fn cloud_lookup_never_grants_new_replacement_authority() {
     assert!(reject_unreviewed_cloud_replacement(false, true).is_err());
     assert!(reject_unreviewed_cloud_replacement(false, false).is_ok());
