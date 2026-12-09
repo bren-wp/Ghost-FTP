@@ -19,6 +19,35 @@ async fn reviewed_download_rejects_same_length_wrong_content_before_promotion() 
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+#[test]
+fn webdav_nonreplacement_put_carries_server_precondition() {
+    let client = reqwest::Client::new();
+    let url = "https://example.invalid/report.txt";
+    let create = webdav_upload_precondition(client.put(url), false)
+        .build()
+        .unwrap();
+    assert_eq!(
+        create.headers().get(reqwest::header::IF_NONE_MATCH).unwrap(),
+        "*"
+    );
+    let overwrite = webdav_upload_precondition(client.put(url), true)
+        .build()
+        .unwrap();
+    assert!(!overwrite.headers().contains_key(reqwest::header::IF_NONE_MATCH));
+}
+
+#[test]
+fn dropbox_nonreplacement_upload_requests_strict_conflict() {
+    let create = dropbox_upload_args("/report.txt", false);
+    assert_eq!(create["mode"], "add");
+    assert_eq!(create["autorename"], false);
+    assert_eq!(create["strict_conflict"], true);
+    let replace = dropbox_upload_args("/report.txt", true);
+    assert_eq!(replace["mode"], "overwrite");
+    assert_eq!(replace["autorename"], false);
+    assert_eq!(replace["strict_conflict"], false);
+}
+
 #[tokio::test]
 async fn conditional_object_upload_preserves_a_concurrent_destination() {
     use object_store::{memory::InMemory, path::Path, ObjectStore};

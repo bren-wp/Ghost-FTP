@@ -5069,6 +5069,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio_util::io::ReaderStream;
 
@@ -5087,10 +5088,11 @@ impl TransferManager {
         self.checkpoint(id, size).await?;
 
         let url = session.url_for(remote_path, false);
-        let resp = session
+        let request = session
             .request(reqwest::Method::PUT, url)
             .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(body)
+            .body(body);
+        let resp = webdav_upload_precondition(request, allow_replace)
             .send()
             .await
             .with_context(|| format!("PUT {remote_path}"))?;
@@ -5214,7 +5216,7 @@ impl TransferManager {
         Ok(file)
     }
 
-    /// Upload a file to Dropbox via `/2/files/upload` (overwrite mode). Simple
+    /// Upload a file to Dropbox via `/2/files/upload` with the selected policy. Simple
     /// single-shot upload; Dropbox caps that at 150 MB, so larger files are
     /// refused with a clear message (chunked upload_session is a follow-up).
     async fn run_dropbox_upload(
@@ -5224,6 +5226,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use tokio_util::io::ReaderStream;
 
@@ -5245,10 +5248,7 @@ impl TransferManager {
         }
 
         let dbx = crate::remotefs::dropbox::dropbox_api_path(remote_path);
-        let arg = serde_json::json!({
-            "path": dbx, "mode": "overwrite", "autorename": false, "mute": true
-        })
-        .to_string();
+        let arg = dropbox_upload_args(&dbx, allow_replace).to_string();
         let url = format!("{}/2/files/upload", session.content_base);
 
         // Proactive refresh covers the common case; on a hard 401 we refresh and
@@ -5963,6 +5963,31 @@ async fn webdav_head(session: &Arc<WebdavSession>, path: &str) -> Result<(u64, b
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((size, true))
+}
+
+/// Ask the WebDAV server to evaluate the absence condition at PUT time.
+/// Server conformance and atomicity must still be verified independently.
+fn webdav_upload_precondition(
+    request: reqwest::RequestBuilder,
+    allow_replace: bool,
+) -> reqwest::RequestBuilder {
+    if allow_replace {
+        request
+    } else {
+        request.header(reqwest::header::IF_NONE_MATCH, "*")
+    }
+}
+
+/// Dropbox must reject a name collision instead of changing the selected
+/// destination or replacing the competing writer's file.
+fn dropbox_upload_args(path: &str, allow_replace: bool) -> serde_json::Value {
+    serde_json::json!({
+        "path": path,
+        "mode": if allow_replace { "overwrite" } else { "add" },
+        "autorename": false,
+        "strict_conflict": !allow_replace,
+        "mute": true
+    })
 }
 
 /// The destination existence probe is advisory; enforce the actual condition
@@ -7042,14 +7067,14 @@ async fn dispatch_upload(
                 .await
         }
         Session::Webdav(dav) => {
-            mgr.run_webdav_upload(id, dav.clone(), local, final_remote, app)
+            mgr.run_webdav_upload(id, dav.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Http(_) => Err(anyhow::anyhow!(
             "HTTP source is read-only — upload not supported"
         )),
         Session::Dropbox(dbx) => {
-            mgr.run_dropbox_upload(id, dbx.clone(), local, final_remote, app)
+            mgr.run_dropbox_upload(id, dbx.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::OneDrive(od) => {
