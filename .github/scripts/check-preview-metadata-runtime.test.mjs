@@ -52,11 +52,21 @@ const args = process.argv.slice(2);
 const state = process.env.MOCK_GH_DIRECTORY;
 if (!state) process.exit(2);
 const fileFor = v => path.join(state, v + ".json");
-const read = v => {
-  if (!fs.existsSync(fileFor(v))) {
-    console.error("gh: Not Found (HTTP 404)");
-    process.exit(1);
+const missing = (status = "404") => {
+  // Match the real CLI: JSON response bytes on stdout, immediately followed
+  // by the diagnostic on stderr, with no separating newline.
+  if (!fs.existsSync(path.join(state, "plain-404"))) {
+    process.stdout.write(JSON.stringify({
+      message: status === "404" ? "Not Found" : "Forbidden",
+      documentation_url: "https://docs.github.com/rest",
+      status,
+    }));
   }
+  console.error("gh: Not Found (HTTP 404)");
+  process.exit(1);
+};
+const read = v => {
+  if (!fs.existsSync(fileFor(v))) missing();
   return JSON.parse(fs.readFileSync(fileFor(v), "utf8"));
 };
 if (args[0] === "release" && args[1] === "download") {
@@ -72,10 +82,8 @@ const resource = args.find(x => x.startsWith("repos/"));
 if (!resource) process.exit(2);
 if (resource.includes("/git/ref/tags/")) {
   const version = resource.split("/").pop().slice(1);
-  if (fs.existsSync(path.join(state, version + ".tag-missing"))) {
-    console.error("gh: Not Found (HTTP 404)");
-    process.exit(1);
-  }
+  if (fs.existsSync(path.join(state, version + ".tag-conflicting-status"))) missing("403");
+  if (fs.existsSync(path.join(state, version + ".tag-missing"))) missing();
   if (fs.existsSync(path.join(state, version + ".tag-error"))) {
     console.error("gh: Forbidden (HTTP 403)");
     process.exit(1);
@@ -301,4 +309,18 @@ test("a missing canonical predecessor is never treated as optional historical me
     fs.rmSync(path.join(data, PREVIOUS_PUBLISHED + ".json")));
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /HTTP 404/);
+});
+
+test("plain CLI 404 remains supported for an unpublished current release", () => {
+  const {result} = runScenario(data => fs.writeFileSync(path.join(data, "plain-404"), ""));
+  assert.equal(result.status, 0, [result.stdout,result.stderr,result.error].join("\n"));
+  assert.match(result.stdout, /not yet publicly visible/);
+});
+
+test("a conflicting JSON status must not be accepted as an HTTP 404", () => {
+  const {result} = runScenario(data =>
+    fs.writeFileSync(path.join(data, "0.95.53.tag-conflicting-status"), ""));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /"status":"403"/);
+  assert.doesNotMatch(result.stdout, /Historical v0\.95\.53 unavailable/);
 });
