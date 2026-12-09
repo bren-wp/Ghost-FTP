@@ -183,6 +183,16 @@ const MIGRATIONS: &[&str] = &[
         CHECK ((completion_revision IS NULL) = (completion_proof IS NULL))
     ) WITHOUT ROWID;
     CREATE INDEX sync_download_journal_scope_idx ON sync_download_journal(scope);",
+    // v14 — individual reviewed file evidence, never a recovery admission.
+    "CREATE TABLE sync_download_file (
+        intent_id TEXT NOT NULL REFERENCES sync_download_journal(id),
+        path TEXT NOT NULL,
+        prepared_proof TEXT NOT NULL,
+        transfer_id TEXT,
+        confirmed_proof TEXT,
+        PRIMARY KEY (intent_id, path),
+        CHECK ((transfer_id IS NULL) = (confirmed_proof IS NULL))
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -191,8 +201,57 @@ pub(crate) struct SyncDownloadIntent {
     scope: String,
     baseline_revision: Option<String>,
     expected_digest: String,
+    files: std::collections::BTreeMap<String, crate::sync::three_way::Node>,
     payload: String,
     proof: String,
+}
+
+const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
+
+/// Hash the complete ordered journal state (including each file transition).
+/// The digest lives outside SQLite, in the OS credential vault.
+fn sync_journal_digest(conn: &Connection, scope: &str) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"ghostftp-sync-journal-witness-v1");
+    digest.update(scope.as_bytes());
+    let mut count = 0usize;
+    for (domain, sql) in [
+        (
+            "batch",
+            "SELECT id, payload, proof, completion_revision, completion_proof
+             FROM sync_download_journal WHERE scope = ?1 ORDER BY id",
+        ),
+        (
+            "file",
+            "SELECT f.intent_id, f.path, f.prepared_proof, f.transfer_id, f.confirmed_proof
+             FROM sync_download_file f JOIN sync_download_journal j ON j.id = f.intent_id
+             WHERE j.scope = ?1 ORDER BY f.intent_id, f.path",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([scope])?;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            anyhow::ensure!(count <= 8192, "Synchronization journal capacity reached");
+            let values: [Option<String>; 5] = [
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ];
+            anyhow::ensure!(
+                values.iter().flatten().all(|value| value.len() <= 65536),
+                "Oversized synchronization journal record"
+            );
+            let bytes = serde_json::to_vec(&(domain, values))?;
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+    }
+    Ok((count > 0).then(|| format!("{:x}", digest.finalize())))
 }
 
 fn sync_snapshot_digest(snapshot: &crate::sync::three_way::Snapshot) -> Result<String> {
@@ -842,17 +901,46 @@ impl Db {
         Ok(())
     }
 
+    fn sync_witness_account(&self, scope: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        crate::sync::three_way::validate_scope(scope)?;
+        let bytes = serde_json::to_vec(&(SYNC_WITNESS_SERVICE, self.recovery_scope()?, scope))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn verify_sync_witness(&self, conn: &Connection, scope: &str) -> Result<()> {
+        let account = self.sync_witness_account(scope)?;
+        let witnessed = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        let actual = sync_journal_digest(conn, scope)?;
+        anyhow::ensure!(
+            witnessed == actual,
+            "Synchronization journal witness mismatch; recovery review required"
+        );
+        Ok(())
+    }
+
+    // Advance the independent witness before committing SQLite. Interruption
+    // in the publication gap fails closed; never restore an old witness.
+    fn publish_sync_witness(&self, conn: &Connection, scope: &str) -> Result<()> {
+        let account = self.sync_witness_account(scope)?;
+        let digest = sync_journal_digest(conn, scope)?.context("Missing synchronization journal")?;
+        crate::credentials::vault_set(SYNC_WITNESS_SERVICE, &account, &digest)?;
+        self.verify_sync_witness(conn, scope)
+    }
+
     /// Authenticate retained records on a fresh comparison or after restart.
-    /// This is evidence only: it never reconstructs an executable intent or
-    /// permits cleanup. A missing row or rollback of the whole database still
-    /// requires an independent witness to detect.
+    /// Evidence never reconstructs an executable intent or permits cleanup.
+    /// The independent witness detects deletion and rollback of SQLite rows.
     pub(crate) fn verify_sync_download_journal(&self, scope: &str) -> Result<usize> {
         use crate::sync::three_way::validate_scope;
 
         validate_scope(scope)?;
         let db_scope = self.recovery_scope()?;
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, scope)?;
+        let mut stmt = tx.prepare(
             "SELECT id, payload, proof, completion_revision, completion_proof
              FROM sync_download_journal WHERE scope = ?1 ORDER BY id",
         )?;
@@ -945,8 +1033,14 @@ impl Db {
             paths,
         ))?;
         let proof = crate::transfer::seal_sync_journal(payload.as_bytes())?;
+        let files = paths
+            .iter()
+            .map(|path| Ok((path.clone(), expected.get(path).context("Missing reviewed file")?.clone())))
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        anyhow::ensure!(files.len() == paths.len(), "Duplicate reviewed file");
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, scope)?;
         let current: Option<String> = tx
             .query_row(
                 "SELECT revision FROM sync_three_way_baseline WHERE scope = ?1",
@@ -963,15 +1057,115 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![id, scope, payload, proof, now_ms()],
         )?;
+        self.publish_sync_witness(&tx, scope)?;
         tx.commit()?;
         Ok(SyncDownloadIntent {
             id,
             scope: scope.to_string(),
             baseline_revision: reviewed.baseline_revision.clone(),
             expected_digest,
+            files,
             payload,
             proof,
         })
+    }
+
+    fn sync_file_evidence(
+        &self,
+        intent: &SyncDownloadIntent,
+        path: &str,
+        transfer_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let node = intent.files.get(path).context("File was not reviewed")?;
+        Ok(serde_json::to_vec(&(
+            "ghostftp-sync-file-evidence-v1",
+            self.recovery_scope()?,
+            &intent.id,
+            &intent.scope,
+            &intent.proof,
+            path,
+            node,
+            transfer_id,
+        ))?)
+    }
+
+    /// Persist before queue admission, then record the completed transfer ID.
+    /// A duplicate preparation or confirmation never authorizes a replay.
+    pub(crate) fn record_sync_download_file(
+        &self,
+        intent: &SyncDownloadIntent,
+        path: &str,
+        transfer_id: Option<&str>,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+
+        crate::transfer::verify_sync_journal(intent.payload.as_bytes(), &intent.proof)?;
+        let evidence = self.sync_file_evidence(intent, path, transfer_id)?;
+        if let Some(id) = transfer_id {
+            anyhow::ensure!(uuid::Uuid::parse_str(id).is_ok(), "Invalid transfer ID");
+        }
+        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, &intent.scope)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_download_journal
+             WHERE id = ?1 AND scope = ?2 AND payload = ?3 AND proof = ?4
+             AND completion_revision IS NULL)",
+            rusqlite::params![intent.id, intent.scope, intent.payload, intent.proof],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(live, "Synchronization intent is no longer active");
+        if let Some(id) = transfer_id {
+            let prepared: String = tx
+                .query_row(
+                    "SELECT prepared_proof FROM sync_download_file
+                     WHERE intent_id = ?1 AND path = ?2 AND transfer_id IS NULL",
+                    rusqlite::params![intent.id, path],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("Missing or already confirmed file intent")?;
+            crate::transfer::verify_sync_journal(
+                &self.sync_file_evidence(intent, path, None)?,
+                &prepared,
+            )?;
+            let changed = tx.execute(
+                "UPDATE sync_download_file SET transfer_id = ?1, confirmed_proof = ?2
+                 WHERE intent_id = ?3 AND path = ?4 AND transfer_id IS NULL",
+                rusqlite::params![id, proof, intent.id, path],
+            )?;
+            anyhow::ensure!(changed == 1, "File confirmation changed");
+        } else {
+            tx.execute(
+                "INSERT INTO sync_download_file (intent_id, path, prepared_proof)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![intent.id, path, proof],
+            )?;
+        }
+        self.publish_sync_witness(&tx, &intent.scope)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn verify_sync_file_completion(&self, conn: &Connection, intent: &SyncDownloadIntent) -> Result<()> {
+        for path in intent.files.keys() {
+            let (prepared, transfer_id, confirmed): (String, String, String) = conn.query_row(
+                "SELECT prepared_proof, transfer_id, confirmed_proof FROM sync_download_file
+                 WHERE intent_id = ?1 AND path = ?2 AND transfer_id IS NOT NULL",
+                rusqlite::params![intent.id, path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).context("Reviewed file completion is missing")?;
+            crate::transfer::verify_sync_journal(
+                &self.sync_file_evidence(intent, path, None)?,
+                &prepared,
+            )?;
+            crate::transfer::verify_sync_journal(
+                &self.sync_file_evidence(intent, path, Some(&transfer_id))?,
+                &confirmed,
+            )?;
+        }
+        Ok(())
     }
 
     /// The baseline and authenticated terminal receipt commit together or
@@ -1006,6 +1200,8 @@ impl Db {
         let proof = crate::transfer::seal_sync_journal(&receipt)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_sync_witness(&tx, &intent.scope)?;
+        self.verify_sync_file_completion(&tx, intent)?;
         let changed = tx.execute(
             "UPDATE sync_download_journal SET completion_revision = ?1, completion_proof = ?2
              WHERE id = ?3 AND scope = ?4 AND payload = ?5 AND proof = ?6
@@ -1030,6 +1226,7 @@ impl Db {
             &checkpoint.revision,
             &payload,
         )?;
+        self.publish_sync_witness(&tx, &intent.scope)?;
         tx.commit()?;
         Ok(checkpoint)
     }
@@ -3030,6 +3227,16 @@ mod tests {
         assert!(db
             .commit_sync_download(&intent, local.clone(), remote.clone())
             .is_err());
+        assert!(db
+            .commit_sync_download(&intent, remote.clone(), remote.clone())
+            .is_err());
+        let transfer = uuid::Uuid::new_v4().to_string();
+        for token in [&intent, &stale] {
+            db.record_sync_download_file(token, "data.txt", None).unwrap();
+            assert!(db.record_sync_download_file(token, "data.txt", None).is_err());
+            db.record_sync_download_file(token, "data.txt", Some(&transfer)).unwrap();
+            assert!(db.record_sync_download_file(token, "data.txt", Some(&transfer)).is_err());
+        }
         let checkpoint = db
             .commit_sync_download(&intent, remote.clone(), remote.clone())
             .unwrap();
@@ -3084,6 +3291,11 @@ mod tests {
                 [&intent.id],
             )
             .unwrap();
+        assert!(db.verify_sync_download_journal(&scope).is_err());
+        // Removing the entire independent SQLite history must not be accepted
+        // as a new empty journal while the vault witness still exists.
+        db.conn.lock().unwrap().execute("DELETE FROM sync_download_file", []).unwrap();
+        db.conn.lock().unwrap().execute("DELETE FROM sync_download_journal", []).unwrap();
         assert!(db.verify_sync_download_journal(&scope).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();

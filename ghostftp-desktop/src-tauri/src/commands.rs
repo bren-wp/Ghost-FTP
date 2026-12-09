@@ -2440,6 +2440,10 @@ pub async fn sync_three_way_download_missing(
         };
         root.verify().map_err(err)?;
         let source = format!("{}/{}", remote_path.trim_end_matches('/'), path);
+        state
+            .db
+            .record_sync_download_file(&intent, &path, None)
+            .map_err(err)?;
         let id = state
             .transfers
             .start_reviewed_download(
@@ -2451,8 +2455,12 @@ pub async fn sync_three_way_download_missing(
             )
             .await
             .map_err(err)?;
-        crate::foldersync::wait_for_transfers(&state.transfers, &[id])
+        crate::foldersync::wait_for_transfers(&state.transfers, std::slice::from_ref(&id))
             .await
+            .map_err(err)?;
+        state
+            .db
+            .record_sync_download_file(&intent, &path, Some(&id))
             .map_err(err)?;
     }
     let (current_scope, observed_local, observed_remote) =
