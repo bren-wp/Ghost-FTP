@@ -343,7 +343,10 @@ pub(crate) fn missing_bidirectional_plan(
     let mut expected = local.clone();
     for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
         if !path.contains('/') {
-            anyhow::ensure!(names.insert(path.to_lowercase()), "Ambiguous filename alias");
+            anyhow::ensure!(
+                names.insert(path.to_lowercase()),
+                "Ambiguous filename alias"
+            );
         }
     }
     for (path, node) in remote {
@@ -363,7 +366,10 @@ pub(crate) fn missing_bidirectional_plan(
             }
             _ => false,
         };
-        anyhow::ensure!(allowed, "Only missing regular root files can be synchronized");
+        anyhow::ensure!(
+            allowed,
+            "Only missing regular root files can be synchronized"
+        );
     }
     validate_snapshot(&expected)?;
     Ok((decisions.keys().cloned().collect(), expected))

@@ -2993,7 +2993,10 @@ impl TransferManager {
         app: AppHandle,
     ) -> Result<String> {
         anyhow::ensure!(
-            matches!(&*session, Session::Ssh(_) | Session::Ftp(_) | Session::Object(_)),
+            matches!(
+                &*session,
+                Session::Ssh(_) | Session::Ftp(_) | Session::Object(_)
+            ),
             "Reviewed download requires a content-verified backend"
         );
         let local_dir = root
@@ -3384,7 +3387,10 @@ impl TransferManager {
         );
         root.verify()?;
         let local = root.path.join(name);
-        let local_path = local.to_str().context("Invalid local upload path")?.to_string();
+        let local_path = local
+            .to_str()
+            .context("Invalid local upload path")?
+            .to_string();
         self.start_upload_inner(
             session,
             local_path,
@@ -6874,7 +6880,10 @@ async fn run_reviewed_object_upload(
     let mut file = tokio::fs::File::open(local).await?;
     snapshot.verify(&file.metadata().await?)?;
     let mut bytes = Vec::with_capacity(reviewed.size as usize);
-    (&mut file).take(reviewed.size + 1).read_to_end(&mut bytes).await?;
+    (&mut file)
+        .take(reviewed.size + 1)
+        .read_to_end(&mut bytes)
+        .await?;
     snapshot.verify(&file.metadata().await?)?;
     verify_local_upload_snapshot(local, &snapshot).await?;
     anyhow::ensure!(
@@ -6882,7 +6891,8 @@ async fn run_reviewed_object_upload(
             && format!("{:x}", Sha256::digest(&bytes)) == reviewed.sha256,
         "Reviewed upload content changed"
     );
-    mgr.update(id, |t| t.status = TransferStatus::Transferring).await;
+    mgr.update(id, |t| t.status = TransferStatus::Transferring)
+        .await;
     mgr.checkpoint(id, reviewed.size).await?;
     ensure_upload_promotion_allowed(mgr, id).await?;
     reviewed.root.verify()?;
@@ -6911,7 +6921,8 @@ async fn run_upload_task(
         reviewed,
     } = source;
     if let Some(reviewed) = reviewed {
-        let result = run_reviewed_object_upload(&mgr, &id, &session, &local, &final_remote, &reviewed).await;
+        let result =
+            run_reviewed_object_upload(&mgr, &id, &session, &local, &final_remote, &reviewed).await;
         finalize(&mgr, &id, &app, result).await;
         mgr.bump_queue(&app).await;
         return;

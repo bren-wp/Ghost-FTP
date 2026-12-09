@@ -1388,8 +1388,7 @@ impl Db {
                     matches!(
                         reviewed.decisions.get(path),
                         Some(Decision::CopyRemoteToLocal | Decision::CopyLocalToRemote)
-                    )
-                        && matches!(expected.get(path), Some(Node::File { .. }))
+                    ) && matches!(expected.get(path), Some(Node::File { .. }))
                         && crate::transfer::safe_local_download_leaf(path)
                 }),
             "Invalid synchronization journal plan"
