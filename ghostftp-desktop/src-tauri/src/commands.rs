@@ -2753,6 +2753,11 @@ pub async fn start_edit(
 }
 
 #[tauri::command]
+pub async fn editor_open_recovery_folder(app: AppHandle) -> Result<(), String> {
+    crate::editor::open_recovery_folder(app).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn editor_read_text(
     edit_id: String,
     state: State<'_, AppState>,

@@ -457,6 +457,7 @@ export const ipc = {
     invoke<EditStartedEvent>("start_edit", { sessionId, remotePath, editor, builtin }),
 
   stopEdit: (editId: string) => invoke<void>("stop_edit", { editId }),
+  editorOpenRecoveryFolder: () => invoke<void>("editor_open_recovery_folder"),
   editorReadText: (editId: string) => invoke<string>("editor_read_text", { editId }),
   editorWriteText: (editId: string, content: string) =>
     invoke<void>("editor_write_text", { editId, content }),

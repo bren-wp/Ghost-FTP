@@ -107,33 +107,30 @@ fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Resul
     let staged = parent.join(format!(".ghostftp-edit-{}.tmp", Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    let result = (|| -> Result<()> {
-        let mut temp = options
-            .open(&staged)
-            .context("create editor staging copy")?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
-            .context("secure editor staging copy")?;
-        temp.write_all(content)
-            .context("write editor staging copy")?;
-        temp.sync_all().context("flush edited data to disk")?;
-        // Windows may forbid a rename while the staging handle is open.
-        // Close the handle before attempting the atomic promotion.
-        drop(temp);
-        // Fail closed if the original became a symlink while staging.
-        let current = std::fs::symlink_metadata(path).context("recheck edited target")?;
-        anyhow::ensure!(
-            current.file_type().is_file(),
-            "editor target changed file type"
-        );
-        std::fs::rename(&staged, path).context("commit edited copy")?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    // Never remove a pathname after failed exclusive creation or promotion:
+    // Never delete a pathname after failed exclusive creation or promotion:
     // ownership could be ambiguous, and staging may contain unsaved text.
-    result
+    let mut temp = options
+        .open(&staged)
+        .context("create editor staging copy")?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+        .context("secure editor staging copy")?;
+    temp.write_all(content)
+        .context("write editor staging copy")?;
+    temp.sync_all().context("flush edited data to disk")?;
+    // Windows may forbid a rename while the staging handle is open.
+    // Close the handle before attempting the atomic promotion.
+    drop(temp);
+    // Fail closed if the original became a symlink while staging.
+    let current = std::fs::symlink_metadata(path).context("recheck edited target")?;
+    anyhow::ensure!(
+        current.file_type().is_file(),
+        "editor target changed file type"
+    );
+    std::fs::rename(&staged, path).context("commit edited copy")?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 struct EditState {
@@ -172,19 +169,7 @@ impl EditManager {
         );
         let name = editor_local_leaf(&remote_path)?;
         let edit_id = Uuid::new_v4().to_string();
-        let parent = app.path().app_data_dir()?.join("editor-recovery");
-        std::fs::create_dir_all(&parent).context("create private editor directory")?;
-        let meta = std::fs::symlink_metadata(&parent).context("lstat editor directory")?;
-        anyhow::ensure!(
-            meta.file_type().is_dir(),
-            "editor directory is not a real directory"
-        );
-        // Editor temp copies may contain .env, configuration secrets or source
-        // code. The default Unix mkdir umask can allow other users to read
-        // them; ensure no group/other traversal before downloading any data.
-        #[cfg(unix)]
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
-            .context("secure editor parent directory")?;
+        let parent = editor_recovery_dir(&app.path().app_data_dir()?)?;
         let base = parent.join(&edit_id);
         std::fs::create_dir(&base).context("create unique editor workspace")?;
         #[cfg(unix)]
@@ -486,6 +471,46 @@ impl Default for EditManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Only a fixed application-owned directory is exposed for manual recovery.
+/// It is never accepted from the webview and does not authorize an upload.
+fn editor_recovery_dir(data_dir: &std::path::Path) -> Result<PathBuf> {
+    let parent = data_dir.join("editor-recovery");
+    std::fs::create_dir_all(&parent).context("create private editor directory")?;
+    let meta = std::fs::symlink_metadata(&parent).context("lstat editor directory")?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "editor directory is not a real directory"
+    );
+    let canonical = std::fs::canonicalize(&parent)?;
+    anyhow::ensure!(
+        canonical == std::fs::canonicalize(data_dir)?.join("editor-recovery"),
+        "Editor recovery directory was redirected"
+    );
+    #[cfg(unix)]
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .context("secure editor parent directory")?;
+    Ok(parent)
+}
+
+pub(crate) async fn open_recovery_folder(app: AppHandle) -> Result<()> {
+    let data_dir = app.path().app_data_dir()?;
+    tokio::task::spawn_blocking(move || {
+        let dir = editor_recovery_dir(&data_dir)?;
+        #[cfg(windows)]
+        crate::windows_process::open_with_shell(dir.as_os_str())?;
+        #[cfg(unix)]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .spawn()
+                .context("open editor recovery directory")?;
+        }
+        Ok(())
+    })
+    .await
+    .context("join editor recovery directory operation")?
 }
 
 /// Use the same portable name policy as ordinary downloads. Never resolve a
@@ -816,8 +841,7 @@ async fn read_object_editor_revision(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         anyhow::ensure!(
-            (bytes.len() as u64).saturating_add(chunk.len() as u64)
-                <= MAX_EDITOR_FINGERPRINT_BYTES,
+            (bytes.len() as u64).saturating_add(chunk.len() as u64) <= MAX_EDITOR_FINGERPRINT_BYTES,
             "Remote file exceeds the conditional editor size limit"
         );
         bytes.extend_from_slice(&chunk);
@@ -1198,6 +1222,32 @@ mod builtin_editor_integrity_tests {
                 .as_ref(),
             b"my draft"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editor_recovery_directory_preserves_drafts_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("ghostftp-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let recovery = editor_recovery_dir(&dir).unwrap();
+        let draft = recovery.join("draft.txt");
+        std::fs::write(&draft, b"unsaved text").unwrap();
+        assert_eq!(editor_recovery_dir(&dir).unwrap(), recovery);
+        assert_eq!(std::fs::read(&draft).unwrap(), b"unsaved text");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_recovery_directory_refuses_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ghostftp-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("other");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, dir.join("editor-recovery")).unwrap();
+        assert!(editor_recovery_dir(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
