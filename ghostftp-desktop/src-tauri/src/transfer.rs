@@ -5715,6 +5715,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         _app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use crate::session::gdrive::{basename, normalize, parent_of};
 
@@ -5729,6 +5730,7 @@ impl TransferManager {
         let name = basename(&norm).to_string();
         let parent_id = session.folder_id(&parent_of(&norm)).await?;
         let existing = session.find_child(&parent_id, &name).await?;
+        reject_unreviewed_cloud_replacement(allow_replace, existing.is_some())?;
         let bytes = read_cloud_upload_bounded(local_path, size).await?;
         let token = session.access_token().await?;
         self.checkpoint(id, size).await?;
@@ -5854,6 +5856,7 @@ impl TransferManager {
         local_path: &Path,
         remote_path: &str,
         _app: &AppHandle,
+        allow_replace: bool,
     ) -> Result<()> {
         use crate::session::boxdrive::{basename, normalize, parent_of};
 
@@ -5868,6 +5871,7 @@ impl TransferManager {
         let name = basename(&norm).to_string();
         let parent_id = session.folder_id(&parent_of(&norm)).await?;
         let existing = session.find_child(&parent_id, &name).await?;
+        reject_unreviewed_cloud_replacement(allow_replace, existing.is_some())?;
         // Box multipart supports a streaming body. Do not allocate the entire
         // local file (potentially >4 GiB) into process memory.
         let input = tokio::fs::File::open(local_path)
@@ -5963,6 +5967,16 @@ async fn webdav_head(session: &Arc<WebdavSession>, path: &str) -> Result<(u64, b
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((size, true))
+}
+
+/// The adapter must not upgrade a create request to a content replacement
+/// when a fresh lookup observes an occupied destination.
+fn reject_unreviewed_cloud_replacement(allow_replace: bool, occupied: bool) -> Result<()> {
+    anyhow::ensure!(
+        allow_replace || !occupied,
+        "File conflict: destination is occupied; replacement was not authorized"
+    );
+    Ok(())
 }
 
 /// Ask the WebDAV server to evaluate the absence condition at PUT time.
@@ -6830,6 +6844,10 @@ impl ReviewedDownloadRoot {
     pub(crate) fn verify(&self) -> Result<()> {
         self.guard.verify()
     }
+
+    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
+        self.guard.directory_identity()
+    }
 }
 
 struct ReviewedDownload {
@@ -7082,11 +7100,11 @@ async fn dispatch_upload(
                 .await
         }
         Session::GDrive(gd) => {
-            mgr.run_gdrive_upload(id, gd.clone(), local, final_remote, app)
+            mgr.run_gdrive_upload(id, gd.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Box(bx) => {
-            mgr.run_box_upload(id, bx.clone(), local, final_remote, app)
+            mgr.run_box_upload(id, bx.clone(), local, final_remote, app, allow_replace)
                 .await
         }
         Session::Shopify(sh) => {

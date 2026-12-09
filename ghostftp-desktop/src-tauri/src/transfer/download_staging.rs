@@ -2497,6 +2497,23 @@ impl DownloadParentGuard {
         Ok(Some(lock))
     }
 
+    /// Filesystem identity of the open directory, not of its mutable path.
+    pub(super) fn directory_identity(&self) -> Result<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.handle.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(windows)]
+        {
+            let (volume, index) = windows_file_identity(&*self.handle)?;
+            Ok((u64::from(volume), index))
+        }
+        #[cfg(not(any(unix, windows)))]
+        anyhow::bail!("Stable directory identity is unavailable on this platform")
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         let current = open_download_directory(&self.path)?;
         anyhow::ensure!(

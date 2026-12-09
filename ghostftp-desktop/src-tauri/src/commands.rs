@@ -2296,6 +2296,7 @@ async fn three_way_capture(
     let canonical_text = canonical
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Local folder path is not valid UTF-8"))?;
+    let pinned = crate::transfer::ReviewedDownloadRoot::new(canonical.clone(), state.db.clone())?;
     anyhow::ensure!(
         remote_path.starts_with('/')
             && !remote_path.contains('\\')
@@ -2311,6 +2312,8 @@ async fn three_way_capture(
     };
     // Only non-secret routing metadata enters the hashed namespace.
     let identity = serde_json::to_string(&(
+        "ghostftp-three-way-root-v2",
+        pinned.identity()?,
         &profile.id,
         &profile.protocol,
         &profile.host,
@@ -2330,6 +2333,7 @@ async fn three_way_capture(
         std::fs::canonicalize(root)? == canonical,
         "Local folder changed during comparison"
     );
+    pinned.verify()?;
     // Refuse to publish a preview for a disconnected or replaced session.
     let live = state
         .sessions

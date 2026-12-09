@@ -19,6 +19,34 @@ async fn reviewed_download_rejects_same_length_wrong_content_before_promotion() 
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn pinned_sync_root_detects_directory_replacement_at_same_path() {
+    let base = std::env::temp_dir().join(format!("ghostftp-root-{}", Uuid::new_v4()));
+    let root = base.join("root");
+    let moved = base.join("original");
+    std::fs::create_dir_all(&root).unwrap();
+    let first = DownloadParentGuard::open(&root.join("file")).unwrap();
+    let identity = first.directory_identity().unwrap();
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let second = DownloadParentGuard::open(&root.join("file")).unwrap();
+    assert_ne!(identity, second.directory_identity().unwrap());
+    assert!(first.verify().is_err());
+    assert!(second.verify().is_ok());
+    drop(first);
+    drop(second);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn cloud_lookup_never_grants_new_replacement_authority() {
+    assert!(reject_unreviewed_cloud_replacement(false, true).is_err());
+    assert!(reject_unreviewed_cloud_replacement(false, false).is_ok());
+    assert!(reject_unreviewed_cloud_replacement(true, true).is_ok());
+    assert!(reject_unreviewed_cloud_replacement(true, false).is_ok());
+}
+
 #[test]
 fn webdav_nonreplacement_put_carries_server_precondition() {
     let client = reqwest::Client::new();
