@@ -2377,6 +2377,93 @@ pub async fn sync_three_way_checkpoint(
     Ok(saved.revision)
 }
 
+/// Execute only the verified non-replacing download subset of a three-way
+/// comparison. Do not advance the baseline on partial success or if either
+/// inventory differs from the original reviewed remote snapshot.
+#[tauri::command]
+pub async fn sync_three_way_download_missing(
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    fingerprint: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let _maintenance = state.transfers.background_admission().map_err(err)?;
+    let session = state
+        .sessions
+        .get(&session_id)
+        .await
+        .ok_or_else(|| "Connection is no longer active".to_string())?;
+    let canonical = std::fs::canonicalize(&local_path).map_err(err)?;
+    let local_root = canonical
+        .to_str()
+        .ok_or_else(|| "Local folder path is not valid UTF-8".to_string())?;
+    let (scope, local, remote) =
+        three_way_capture(&session_id, &local_path, &remote_path, &state)
+            .await
+            .map_err(err)?;
+    let baseline = state.db.load_three_way_baseline(&scope).map_err(err)?;
+    let reviewed = sync::three_way::preview(&scope, &session_id, baseline.as_ref(), &local, &remote)
+        .map_err(err)?;
+    if reviewed.fingerprint != fingerprint {
+        return Err("Folder contents or baseline changed; compare again".into());
+    }
+    let paths = sync::three_way::missing_download_paths(&reviewed.decisions, &local, &remote)
+        .map_err(err)?;
+    for path in paths {
+        let live = state
+            .sessions
+            .get(&session_id)
+            .await
+            .ok_or_else(|| "Connection is no longer active".to_string())?;
+        if !Arc::ptr_eq(&session, &live)
+            || std::fs::canonicalize(&local_path).map_err(err)? != canonical
+        {
+            return Err("Connection or local folder changed; compare again".into());
+        }
+        let source = format!("{}/{}", remote_path.trim_end_matches('/'), path);
+        let id = state
+            .transfers
+            .start_download(
+                session.clone(),
+                source,
+                local_root.to_string(),
+                OverwritePolicy::Skip,
+                app.clone(),
+            )
+            .await
+            .map_err(err)?;
+        crate::foldersync::wait_for_transfers(&state.transfers, &[id])
+            .await
+            .map_err(err)?;
+    }
+    let (current_scope, observed_local, observed_remote) =
+        three_way_capture(&session_id, &local_path, &remote_path, &state)
+            .await
+            .map_err(err)?;
+    let live = state
+        .sessions
+        .get(&session_id)
+        .await
+        .ok_or_else(|| "Connection is no longer active".to_string())?;
+    if current_scope != scope || !Arc::ptr_eq(&session, &live) {
+        return Err("Connection or folder changed; compare again".into());
+    }
+    sync::three_way::verify_download_result(&remote, &observed_local, &observed_remote)
+        .map_err(err)?;
+    let saved = state
+        .db
+        .commit_three_way_baseline(
+            &scope,
+            reviewed.baseline_revision.as_deref(),
+            observed_local,
+            observed_remote,
+        )
+        .map_err(err)?;
+    Ok(saved.revision)
+}
+
 #[tauri::command]
 pub async fn sync_execute(
     session_id: String,

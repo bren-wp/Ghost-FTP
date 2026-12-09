@@ -1,7 +1,7 @@
-//! Read-only, content-based three-way comparison and durable checkpoints.
-//! No transfer or deletion is authorized by this module. The existing
-//! one-way execution engine remains separate until conditional writes and
-//! conflict resolution can be verified for every supported adapter.
+//! Content-based three-way comparison and durable checkpoints.
+//! The initial execution subset permits only new remote files to be copied
+//! into the selected local root. Replacement, deletion and remote mutation
+//! require independent conditional-write and recovery support.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,6 +237,7 @@ pub struct Preview {
     pub baseline_revision: Option<String>,
     pub fingerprint: String,
     pub decisions: BTreeMap<String, Decision>,
+    pub can_download_missing: bool,
 }
 
 pub fn preview(
@@ -268,11 +269,63 @@ pub fn preview(
         DigestWriter(&mut digest),
         &(scope, session_id, &baseline_revision, local, remote),
     )?;
+    let can_download_missing = missing_download_paths(&decisions, local, remote).is_ok();
     Ok(Preview {
         baseline_revision,
         fingerprint: format!("{:x}", digest.finalize()),
         decisions,
+        can_download_missing,
     })
+}
+
+/// Only a bounded, flat batch of genuinely absent local regular files is
+/// executable. A modification, deletion, directory, alias or conflict must
+/// not be silently treated as an addition.
+pub fn missing_download_paths(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !decisions.is_empty() && decisions.len() <= 32,
+        "Select a comparison with one to 32 missing local files"
+    );
+    let mut names = BTreeSet::new();
+    for path in remote.keys().chain(local.keys()) {
+        if !path.contains('/') {
+            names.insert((path.to_lowercase(), path));
+        }
+    }
+    let mut folded = BTreeSet::new();
+    for (name, _) in names {
+        anyhow::ensure!(folded.insert(name), "Ambiguous local filename alias");
+    }
+    let mut paths = Vec::with_capacity(decisions.len());
+    for (path, decision) in decisions {
+        anyhow::ensure!(
+            *decision == Decision::CopyRemoteToLocal
+                && !local.contains_key(path)
+                && matches!(remote.get(path), Some(Node::File { .. }))
+                && crate::transfer::safe_local_download_leaf(path),
+            "Only missing regular files in the local root can be downloaded"
+        );
+        paths.push(path.clone());
+    }
+    Ok(paths)
+}
+
+/// Never bless an unrelated concurrent edit, even if both trees happen to
+/// match after the operation.
+pub fn verify_download_result(
+    expected: &Snapshot,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<()> {
+    anyhow::ensure!(
+        local == expected && remote == expected,
+        "Folder contents changed or transfer verification failed; compare again"
+    );
+    Ok(())
 }
 
 pub fn verify_checkpoint_preview(current: &Preview, reviewed: &str) -> Result<()> {
@@ -349,6 +402,59 @@ mod tests {
             Checkpoint::new(uuid::Uuid::new_v4().to_string(), same.clone(), same.clone()).unwrap();
         let advanced = preview(&scope, "session", Some(&base), &same, &same).unwrap();
         assert!(verify_checkpoint_preview(&advanced, &reviewed.fingerprint).is_err());
+    }
+
+    #[test]
+    fn missing_downloads_reject_edits_deletes_aliases_and_nested_paths() {
+        let empty = Snapshot::new();
+        let remote = single(b"new");
+        let plan = compare(None, &empty, &remote).unwrap();
+        assert_eq!(
+            missing_download_paths(&plan, &empty, &remote).unwrap(),
+            vec!["data.txt".to_string()]
+        );
+        let old = single(b"old");
+        let base =
+            Checkpoint::new(uuid::Uuid::new_v4().to_string(), old.clone(), old.clone()).unwrap();
+        let edit = compare(Some(&base), &old, &remote).unwrap();
+        assert!(missing_download_paths(&edit, &old, &remote).is_err());
+        let deletion = compare(Some(&base), &empty, &old).unwrap();
+        assert!(missing_download_paths(&deletion, &empty, &old).is_err());
+        let alias = BTreeMap::from([("DATA.txt".into(), file(b"local"))]);
+        let alias_plan = compare(None, &alias, &remote).unwrap();
+        assert!(missing_download_paths(&alias_plan, &alias, &remote).is_err());
+        let nested = BTreeMap::from([
+            ("dir".into(), Node::Directory),
+            ("dir/data.txt".into(), file(b"new")),
+        ]);
+        let nested_plan = compare(None, &empty, &nested).unwrap();
+        assert!(missing_download_paths(&nested_plan, &empty, &nested).is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_download_result_refuses_same_size_concurrent_changes() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-sync-result-{}", uuid::Uuid::new_v4()));
+        let local = root.join("local");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("data.txt"), b"new").unwrap();
+        let expected = capture(&LocalFs, remote.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        std::fs::copy(remote.join("data.txt"), local.join("data.txt")).unwrap();
+        let observed = capture(&LocalFs, local.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(verify_download_result(&expected, &observed, &expected).is_ok());
+        std::fs::write(local.join("data.txt"), b"bad").unwrap();
+        let changed = capture(&LocalFs, local.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(verify_download_result(&expected, &changed, &expected).is_err());
+        assert!(verify_download_result(&expected, &changed, &changed).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

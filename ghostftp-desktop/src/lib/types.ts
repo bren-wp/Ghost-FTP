@@ -369,6 +369,7 @@ export interface ThreeWayPreview {
   baselineRevision: string | null;
   fingerprint: string;
   decisions: Record<string, ThreeWayDecision>;
+  canDownloadMissing: boolean;
 }
 
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----

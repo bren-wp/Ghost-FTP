@@ -555,6 +555,7 @@ original user data and staged restore were preserved for repair"
             commands::sync_plan,
             commands::sync_three_way_preview,
             commands::sync_three_way_checkpoint,
+            commands::sync_three_way_download_missing,
             commands::sync_execute,
             commands::start_edit,
             commands::stop_edit,

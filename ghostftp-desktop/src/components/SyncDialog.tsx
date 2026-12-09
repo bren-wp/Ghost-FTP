@@ -120,6 +120,24 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     }
   };
 
+  const downloadMissing = async () => {
+    if (!sessionId || !currentComparison?.canDownloadMissing || requestInFlight.current) return;
+    requestInFlight.current = true;
+    setExecuting(true);
+    setError(null);
+    setBaselineSaved(null);
+    try {
+      await ipc.syncThreeWayDownloadMissing(sessionId, localPath, remotePath, currentComparison.fingerprint);
+      setBaselineSaved({ sessionId, localPath, remotePath });
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setComparison(null);
+      setExecuting(false);
+      requestInFlight.current = false;
+    }
+  };
+
   const computePlan = async () => {
     if (!sessionId || requestInFlight.current) return;
     requestInFlight.current = true;
@@ -310,7 +328,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
         )}
 
         {currentComparison && (
-          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} busy={planning} />
+          <ThreeWaySummary key={currentComparison.fingerprint} preview={currentComparison} onSave={saveBaseline} onDownload={downloadMissing} busy={planning || executing} />
         )}
         {baselineSaved && !comparison &&
           baselineSaved.sessionId === sessionId &&
@@ -364,10 +382,12 @@ const comparisonLabels: Record<ThreeWayDecision, string> = {
 function ThreeWaySummary({
   preview,
   onSave,
+  onDownload,
   busy,
 }: {
   preview: ThreeWayPreview;
   onSave: () => void;
+  onDownload: () => void;
   busy: boolean;
 }) {
   const entries = Object.entries(preview.decisions);
@@ -379,7 +399,16 @@ function ThreeWaySummary({
     <div className="mx-4 mb-3 min-h-0 overflow-auto rounded-md border border-border bg-bg-subtle text-xs">
       <div className="space-y-2 border-b border-border p-3">
         <p>{preview.baselineRevision ? "Compared with saved baseline." : "No common baseline saved."}</p>
-        <p className="text-text-muted">Comparison only. No files are changed.</p>
+        <p className="text-text-muted">Files are not changed until you choose an action.</p>
+        {preview.canDownloadMissing && (
+          <button
+            onClick={onDownload}
+            disabled={busy}
+            className="rounded-md border border-border bg-bg-panel px-3 py-1.5 hover:bg-bg-hover disabled:opacity-40"
+          >
+            Download missing files without replacing existing files
+          </button>
+        )}
         {entries.length === 0 && (
           <>
             <p>Both folders match.</p>
