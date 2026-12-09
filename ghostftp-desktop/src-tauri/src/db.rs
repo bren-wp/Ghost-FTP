@@ -924,7 +924,8 @@ impl Db {
     // in the publication gap fails closed; never restore an old witness.
     fn publish_sync_witness(&self, conn: &Connection, scope: &str) -> Result<()> {
         let account = self.sync_witness_account(scope)?;
-        let digest = sync_journal_digest(conn, scope)?.context("Missing synchronization journal")?;
+        let digest =
+            sync_journal_digest(conn, scope)?.context("Missing synchronization journal")?;
         crate::credentials::vault_set(SYNC_WITNESS_SERVICE, &account, &digest)?;
         self.verify_sync_witness(conn, scope)
     }
@@ -1035,7 +1036,12 @@ impl Db {
         let proof = crate::transfer::seal_sync_journal(payload.as_bytes())?;
         let files = paths
             .iter()
-            .map(|path| Ok((path.clone(), expected.get(path).context("Missing reviewed file")?.clone())))
+            .map(|path| {
+                Ok((
+                    path.clone(),
+                    expected.get(path).context("Missing reviewed file")?.clone(),
+                ))
+            })
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
         anyhow::ensure!(files.len() == paths.len(), "Duplicate reviewed file");
         let mut conn = self.conn.lock().unwrap();
@@ -1148,14 +1154,20 @@ impl Db {
         Ok(())
     }
 
-    fn verify_sync_file_completion(&self, conn: &Connection, intent: &SyncDownloadIntent) -> Result<()> {
+    fn verify_sync_file_completion(
+        &self,
+        conn: &Connection,
+        intent: &SyncDownloadIntent,
+    ) -> Result<()> {
         for path in intent.files.keys() {
-            let (prepared, transfer_id, confirmed): (String, String, String) = conn.query_row(
-                "SELECT prepared_proof, transfer_id, confirmed_proof FROM sync_download_file
+            let (prepared, transfer_id, confirmed): (String, String, String) = conn
+                .query_row(
+                    "SELECT prepared_proof, transfer_id, confirmed_proof FROM sync_download_file
                  WHERE intent_id = ?1 AND path = ?2 AND transfer_id IS NOT NULL",
-                rusqlite::params![intent.id, path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ).context("Reviewed file completion is missing")?;
+                    rusqlite::params![intent.id, path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .context("Reviewed file completion is missing")?;
             crate::transfer::verify_sync_journal(
                 &self.sync_file_evidence(intent, path, None)?,
                 &prepared,
@@ -3232,10 +3244,16 @@ mod tests {
             .is_err());
         let transfer = uuid::Uuid::new_v4().to_string();
         for token in [&intent, &stale] {
-            db.record_sync_download_file(token, "data.txt", None).unwrap();
-            assert!(db.record_sync_download_file(token, "data.txt", None).is_err());
-            db.record_sync_download_file(token, "data.txt", Some(&transfer)).unwrap();
-            assert!(db.record_sync_download_file(token, "data.txt", Some(&transfer)).is_err());
+            db.record_sync_download_file(token, "data.txt", None)
+                .unwrap();
+            assert!(db
+                .record_sync_download_file(token, "data.txt", None)
+                .is_err());
+            db.record_sync_download_file(token, "data.txt", Some(&transfer))
+                .unwrap();
+            assert!(db
+                .record_sync_download_file(token, "data.txt", Some(&transfer))
+                .is_err());
         }
         let checkpoint = db
             .commit_sync_download(&intent, remote.clone(), remote.clone())
@@ -3294,8 +3312,16 @@ mod tests {
         assert!(db.verify_sync_download_journal(&scope).is_err());
         // Removing the entire independent SQLite history must not be accepted
         // as a new empty journal while the vault witness still exists.
-        db.conn.lock().unwrap().execute("DELETE FROM sync_download_file", []).unwrap();
-        db.conn.lock().unwrap().execute("DELETE FROM sync_download_journal", []).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM sync_download_file", [])
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM sync_download_journal", [])
+            .unwrap();
         assert!(db.verify_sync_download_journal(&scope).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
