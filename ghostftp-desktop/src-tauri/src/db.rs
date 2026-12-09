@@ -202,6 +202,13 @@ const MIGRATIONS: &[&str] = &[
         proof TEXT NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX sync_download_archive_scope_idx ON sync_download_archive(scope);",
+    // v16 — durable redo for a baseline transition. The vault authorizes
+    // the exact next digest, never an old digest or an unauthenticated redo.
+    "CREATE TABLE sync_baseline_redo (
+        scope TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -219,6 +226,16 @@ const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
 const MAX_SYNC_ACTIVE_ROWS: usize = 8192;
 const MAX_SYNC_ARCHIVE_ROWS: usize = 8192;
 const MAX_SYNC_ARCHIVE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncBaselineRedo {
+    old_digest: Option<String>,
+    next_digest: String,
+    expected_revision: Option<String>,
+    revision: String,
+    baseline: String,
+}
 
 /// Hash the complete ordered journal and baseline state, including revision
 /// and exact inventory payload. The digest lives outside SQLite, in the vault.
@@ -887,6 +904,7 @@ impl Db {
         use crate::sync::three_way::{validate_scope, Checkpoint, Snapshot, MAX_BASELINE_BYTES};
         use rusqlite::OptionalExtension;
         validate_scope(scope)?;
+        self.recover_sync_baseline(scope)?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         self.verify_sync_witness(&tx, scope)?;
@@ -927,9 +945,15 @@ impl Db {
             payload.len() <= MAX_BASELINE_BYTES,
             "three-way baseline exceeds size limit"
         );
+        self.recover_sync_baseline(scope)?;
+        // Persist the authenticated redo before touching the independent
+        // witness. A competing operation may abandon the unarmed redo,
+        // but cannot authorize a different baseline.
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         self.verify_sync_witness(&tx, scope)?;
+        let old_digest = sync_journal_digest(&tx, scope)?;
+        tx.execute_batch("SAVEPOINT sync_baseline_preview")?;
         Self::write_three_way_baseline(
             &tx,
             scope,
@@ -937,7 +961,43 @@ impl Db {
             &checkpoint.revision,
             &payload,
         )?;
-        self.publish_sync_witness(&tx, scope)?;
+        let next_digest =
+            sync_journal_digest(&tx, scope)?.context("Missing next synchronization digest")?;
+        tx.execute_batch("ROLLBACK TO sync_baseline_preview; RELEASE sync_baseline_preview")?;
+        let redo = SyncBaselineRedo {
+            old_digest,
+            next_digest,
+            expected_revision: expected_revision.map(str::to_string),
+            revision: checkpoint.revision.clone(),
+            baseline: payload,
+        };
+        let encoded = serde_json::to_string(&redo)?;
+        let proof = crate::transfer::seal_sync_journal(&self.sync_redo_evidence(scope, &encoded)?)?;
+        tx.execute(
+            "INSERT INTO sync_baseline_redo (scope, payload, proof) VALUES (?1, ?2, ?3)",
+            rusqlite::params![scope, encoded, proof],
+        )?;
+        tx.commit()?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("sync-redo-before-witness");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (stored, stored_proof) = Self::read_sync_redo(&tx, scope)?
+            .context("Synchronization redo was abandoned; compare again")?;
+        anyhow::ensure!(
+            stored == encoded && stored_proof == proof,
+            "Synchronization redo changed"
+        );
+        let account = self.sync_witness_account(scope)?;
+        anyhow::ensure!(
+            crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?
+                == redo.old_digest
+                && sync_journal_digest(&tx, scope)? == redo.old_digest,
+            "Synchronization baseline changed before witness publication"
+        );
+        self.write_sync_witness(&account, &redo.next_digest)?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("sync-witness-before-sqlite-commit");
+        self.apply_sync_baseline_redo(&tx, scope, &redo)?;
         tx.commit()?;
         Ok(checkpoint)
     }
@@ -976,7 +1036,107 @@ impl Db {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
+    fn sync_redo_evidence(&self, scope: &str, payload: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "ghostftp-sync-baseline-redo-v1",
+            self.recovery_scope()?,
+            scope,
+            payload,
+        ))?)
+    }
+
+    fn read_sync_redo(conn: &Connection, scope: &str) -> Result<Option<(String, String)>> {
+        use rusqlite::OptionalExtension;
+
+        Ok(conn
+            .query_row(
+                "SELECT payload, proof FROM sync_baseline_redo WHERE scope = ?1",
+                [scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    fn write_sync_witness(&self, account: &str, digest: &str) -> Result<()> {
+        crate::credentials::vault_set(SYNC_WITNESS_SERVICE, account, digest)?;
+        anyhow::ensure!(
+            crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, account)?.as_deref()
+                == Some(digest),
+            "Synchronization witness publication readback failed"
+        );
+        Ok(())
+    }
+
+    fn apply_sync_baseline_redo(
+        &self,
+        conn: &Connection,
+        scope: &str,
+        redo: &SyncBaselineRedo,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            sync_journal_digest(conn, scope)? == redo.old_digest,
+            "Synchronization redo predecessor mismatch"
+        );
+        Self::write_three_way_baseline(
+            conn,
+            scope,
+            redo.expected_revision.as_deref(),
+            &redo.revision,
+            &redo.baseline,
+        )?;
+        anyhow::ensure!(
+            sync_journal_digest(conn, scope)?.as_deref() == Some(redo.next_digest.as_str()),
+            "Synchronization redo target mismatch"
+        );
+        let removed = conn.execute("DELETE FROM sync_baseline_redo WHERE scope = ?1", [scope])?;
+        anyhow::ensure!(removed == 1, "Synchronization redo disappeared");
+        self.verify_sync_witness(conn, scope)
+    }
+
+    // Only metadata is replayed. A prepared-but-unarmed redo may be
+    // abandoned when the old state still matches the vault. An armed redo
+    // can only move forward to the exact independently witnessed digest.
+    fn recover_sync_baseline(&self, scope: &str) -> Result<()> {
+        crate::sync::three_way::validate_scope(scope)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some((payload, proof)) = Self::read_sync_redo(&tx, scope)? else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            payload.len() <= crate::sync::three_way::MAX_BASELINE_BYTES.saturating_mul(2) + 4096
+                && proof.len() <= 4096,
+            "Oversized synchronization redo"
+        );
+        crate::transfer::verify_sync_journal(&self.sync_redo_evidence(scope, &payload)?, &proof)?;
+        let redo: SyncBaselineRedo = serde_json::from_str(&payload)?;
+        crate::sync::three_way::validate_scope(&redo.next_digest)?;
+        anyhow::ensure!(
+            redo.old_digest.as_deref() != Some(redo.next_digest.as_str())
+                && uuid::Uuid::parse_str(&redo.revision).is_ok()
+                && redo.baseline.len() <= crate::sync::three_way::MAX_BASELINE_BYTES,
+            "Invalid synchronization redo"
+        );
+        let account = self.sync_witness_account(scope)?;
+        let witnessed = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        if witnessed == redo.old_digest && sync_journal_digest(&tx, scope)? == redo.old_digest {
+            tx.execute("DELETE FROM sync_baseline_redo WHERE scope = ?1", [scope])?;
+        } else {
+            anyhow::ensure!(
+                witnessed.as_deref() == Some(redo.next_digest.as_str()),
+                "Synchronization redo does not match the independent witness"
+            );
+            self.apply_sync_baseline_redo(&tx, scope, &redo)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn verify_sync_witness(&self, conn: &Connection, scope: &str) -> Result<()> {
+        anyhow::ensure!(
+            Self::read_sync_redo(conn, scope)?.is_none(),
+            "Synchronization baseline transaction pending; compare again"
+        );
         let account = self.sync_witness_account(scope)?;
         let witnessed = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
         let actual = sync_journal_digest(conn, scope)?;
@@ -993,7 +1153,7 @@ impl Db {
         let account = self.sync_witness_account(scope)?;
         let digest =
             sync_journal_digest(conn, scope)?.context("Missing synchronization journal")?;
-        crate::credentials::vault_set(SYNC_WITNESS_SERVICE, &account, &digest)?;
+        self.write_sync_witness(&account, &digest)?;
         self.verify_sync_witness(conn, scope)?;
         #[cfg(test)]
         crate::credentials::recovery_test_checkpoint("sync-witness-before-sqlite-commit");
@@ -1007,6 +1167,7 @@ impl Db {
         use crate::sync::three_way::validate_scope;
 
         validate_scope(scope)?;
+        self.recover_sync_baseline(scope)?;
         let db_scope = self.recovery_scope()?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1293,6 +1454,7 @@ impl Db {
     ) -> Result<()> {
         use rusqlite::OptionalExtension;
 
+        self.recover_sync_baseline(&intent.scope)?;
         crate::transfer::verify_sync_journal(intent.payload.as_bytes(), &intent.proof)?;
         let evidence = self.sync_file_evidence(intent, path, transfer_id)?;
         if let Some(id) = transfer_id {
@@ -1378,6 +1540,7 @@ impl Db {
     ) -> Result<crate::sync::three_way::Checkpoint> {
         use crate::sync::three_way::{Checkpoint, MAX_BASELINE_BYTES};
 
+        self.recover_sync_baseline(&intent.scope)?;
         crate::transfer::verify_sync_journal(intent.payload.as_bytes(), &intent.proof)?;
         anyhow::ensure!(
             sync_snapshot_digest(&local)? == intent.expected_digest && local == remote,
@@ -3603,7 +3766,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn sync_witness_process_kill_preserves_prior_baseline_and_fails_closed() {
+    fn sync_witness_process_kill_recovers_exact_authorized_baseline() {
         use crate::sync::three_way::Snapshot;
 
         const CHILD_ROOT: &str = "GHOSTFTP_SYNC_WITNESS_KILL_TEST_ROOT";
@@ -3636,7 +3799,7 @@ mod tests {
             .unwrap();
         drop(db);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("sync_witness_process_kill_preserves_prior_baseline_and_fails_closed")
+            .arg("sync_witness_process_kill_recovers_exact_authorized_baseline")
             .env(CHILD_ROOT, &root)
             .spawn()
             .unwrap();
@@ -3666,7 +3829,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revision, old.revision);
-        assert!(db.load_three_way_baseline(&scope).is_err());
+        let recovered = db.load_three_way_baseline(&scope).unwrap().unwrap();
+        assert_ne!(recovered.revision, old.revision);
         assert!(db
             .commit_three_way_baseline(
                 &scope,
@@ -3675,6 +3839,10 @@ mod tests {
                 Snapshot::new(),
             )
             .is_err());
+        assert_eq!(
+            db.load_three_way_baseline(&scope).unwrap().unwrap(),
+            recovered
+        );
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
