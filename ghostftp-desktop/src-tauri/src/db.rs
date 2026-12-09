@@ -1116,7 +1116,9 @@ impl Db {
             anyhow::ensure!(
                 !files.is_empty()
                     && files.len() <= 32
-                    && files.iter().all(|file| file.2.is_some() && file.3.is_some()),
+                    && files
+                        .iter()
+                        .all(|file| file.2.is_some() && file.3.is_some()),
                 "Completed synchronization batch lacks file evidence"
             );
             let payload = serde_json::to_string(&(
