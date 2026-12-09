@@ -56,7 +56,8 @@ test("real Windows FTP roundtrip cannot be bypassed by the protocol security gat
     "parallel Windows FTP roundtrip must be repeated to catch intermittent failures");
   assert.ok(workflow.includes("needs: [real-protocol-roundtrip, windows-real-ftp-roundtrip, windows-file-integrity]"));
   assert.ok(workflow.includes('test "$WINDOWS_NETWORK_RESULT" = success'));
-  assert.ok(fixture.includes('FTPServer(("127.0.0.1", port), LoopbackFTPHandler)'));
+  assert.ok(fixture.includes('FTPServer(("127.0.0.1", port), LoopbackFTPHandler, backlog=256)'),
+    "the real loopback-only FTP fixture must retain its explicit burst capacity");
   assert.ok(fixture.includes('authorizer.override_perm(username, str(readonly), perm="elr")'));
   assert.ok(rust.includes('async fn real_windows_ftp_roundtrip() -> Result<()>'));
   assert.ok(rust.includes('async fn real_windows_concurrent_ftp_roundtrips() -> Result<()>'),
