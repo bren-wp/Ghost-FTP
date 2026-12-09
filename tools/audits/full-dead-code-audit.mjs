@@ -98,12 +98,16 @@ export function rustTestModuleRanges(source) {
  * selectors are deliberate blind spots. Preserve platform entrypoints.
  */
 function hasRustTestAttribute(source, offset) {
-  // Attribute stacks are adjacent to the declaration; a prior function
-  // body terminates the stack. Multi-line attributes remain advisory.
-  const prefix = source.slice(0, offset);
-  const stack = prefix.match(/(?:^[ \t]*#\[[^\]\n]*\][ \t]*\r?\n[ \t\r\n]*)+$/m);
-  return Boolean(stack && stack.index + stack[0].length === prefix.length &&
-    /#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test(?:\s*\([^\]\n]*\))?)\s*\]/.test(stack[0]));
+  // Walk backwards through the adjacent attribute stack. Stop at any
+  // production statement, so an earlier test cannot hide a later function.
+  const lines = source.slice(0, offset).trimEnd().split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    if (!/^#\[[^\]\n]*\]$/.test(line)) break;
+    if (/^#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test(?:\s*\([^\]\n]*\))?)\s*\]$/.test(line)) return true;
+  }
+  return false;
 }
 
 export function privateSymbolCandidates(entries, language, external = []) {
@@ -182,7 +186,7 @@ export function audit(directory = root) {
   const discoveredTestDirs = new Set(refs
     .filter(([file]) => /^\.github\/workflows\/.*\.ya?ml$/.test(file))
     .flatMap(([, text]) => [...text.matchAll(
-      /^\s*(?:run:\s*)?python3?\s+-m\s+unittest\s+discover\s+-s\s+([A-Za-z0-9_./-]+)\s+-p\s+['"]test_\*\.py['"]\s*$/gm
+      /^\s*(?:(?:-\s*)?run:\s*)?python3?\s+-m\s+unittest\s+discover\s+-s\s+([A-Za-z0-9_./-]+)\s+-p\s+['"]test_\*\.py['"]\s*$/gm
     )].map(match => match[1].replace(/^\.\//, "").replace(/\/$/, ""))));
   const discoveredTests = scripts.map(file => posix(path.relative(directory, file)))
     .filter(file => /^test_.*\.py$/.test(path.posix.basename(file)) &&
