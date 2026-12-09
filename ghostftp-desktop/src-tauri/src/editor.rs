@@ -523,19 +523,17 @@ impl EditManager {
         .context("join atomic editor write")?
     }
 
-    pub async fn write_draft(
-        &self,
-        edit_id: &str,
-        generation: u64,
-        content: String,
-    ) -> Result<()> {
+    pub async fn write_draft(&self, edit_id: &str, generation: u64, content: String) -> Result<()> {
         let (draft, maintenance) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(edit_id)
                 .context("editing session is no longer active")?;
             (
-                session.draft.clone().context("No built-in recovery draft")?,
+                session
+                    .draft
+                    .clone()
+                    .context("No built-in recovery draft")?,
                 Arc::clone(&session._maintenance),
             )
         };
