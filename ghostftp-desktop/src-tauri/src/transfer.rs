@@ -6854,22 +6854,18 @@ struct UploadSource {
     reviewed: Option<ReviewedObjectUpload>,
 }
 
-/// Send the exact bytes that were content-reviewed, rather than reopening
-/// the source after hashing. No staging name or generic retry authorization
-/// is needed for an atomic create-only object PUT.
-async fn run_reviewed_object_upload(
-    mgr: &Arc<TransferManager>,
-    id: &str,
-    session: &Arc<Session>,
+/// Read one bounded, immutable, content-verified payload. Never reopen the
+/// local source for the network operation after validating this buffer.
+async fn read_reviewed_object_payload(
     local: &Path,
-    final_remote: &str,
     reviewed: &ReviewedObjectUpload,
-) -> Result<()> {
+) -> Result<bytes::Bytes> {
     use sha2::{Digest, Sha256};
 
-    let Session::Object(obj) = &**session else {
-        anyhow::bail!("Reviewed upload backend changed");
-    };
+    anyhow::ensure!(
+        reviewed.size <= crate::sync::three_way::MAX_REVIEWED_OBJECT_UPLOAD,
+        "Reviewed upload exceeds conditional single-put limit"
+    );
     reviewed.root.verify()?;
     let metadata = tokio::fs::symlink_metadata(local).await?;
     anyhow::ensure!(
@@ -6891,13 +6887,31 @@ async fn run_reviewed_object_upload(
             && format!("{:x}", Sha256::digest(&bytes)) == reviewed.sha256,
         "Reviewed upload content changed"
     );
+    reviewed.root.verify()?;
+    Ok(bytes::Bytes::from(bytes))
+}
+
+/// Send exactly the reviewed payload with the provider's atomic create-only
+/// condition. Never replay a mutation with an ambiguous acknowledgement.
+async fn run_reviewed_object_upload(
+    mgr: &Arc<TransferManager>,
+    id: &str,
+    session: &Arc<Session>,
+    local: &Path,
+    final_remote: &str,
+    reviewed: &ReviewedObjectUpload,
+) -> Result<()> {
+    let Session::Object(obj) = &**session else {
+        anyhow::bail!("Reviewed upload backend changed");
+    };
+    let bytes = read_reviewed_object_payload(local, reviewed).await?;
     mgr.update(id, |t| t.status = TransferStatus::Transferring)
         .await;
     mgr.checkpoint(id, reviewed.size).await?;
     ensure_upload_promotion_allowed(mgr, id).await?;
     reviewed.root.verify()?;
     let path = object_store::path::Path::from(final_remote.trim_start_matches('/'));
-    put_object_with_policy(obj.store.as_ref(), &path, bytes::Bytes::from(bytes), false).await?;
+    put_object_with_policy(obj.store.as_ref(), &path, bytes, false).await?;
     mgr.update(id, |t| t.transferred = reviewed.size).await;
     Ok(())
 }

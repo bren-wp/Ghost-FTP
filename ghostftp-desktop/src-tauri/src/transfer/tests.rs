@@ -101,6 +101,72 @@ fn dropbox_nonreplacement_upload_requests_strict_conflict() {
 }
 
 #[tokio::test]
+async fn reviewed_object_payload_is_immutable_and_preserves_concurrent_destination() {
+    use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStore};
+    use sha2::{Digest, Sha256};
+
+    let base = std::env::temp_dir().join(format!("ghostftp-reviewed-put-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let local_root = base.join("local");
+    std::fs::create_dir(&local_root).unwrap();
+    let local = local_root.join("data.txt");
+    std::fs::write(&local, b"old").unwrap();
+    let db = Arc::new(crate::db::Db::open(&base.join("ghostftp.db")).unwrap());
+    let root = ReviewedDownloadRoot::new(local_root, db).unwrap();
+    let reviewed = ReviewedObjectUpload {
+        root,
+        size: 3,
+        sha256: format!("{:x}", Sha256::digest(b"old")),
+    };
+    let bytes = read_reviewed_object_payload(&local, &reviewed)
+        .await
+        .unwrap();
+    std::fs::write(&local, b"new").unwrap();
+    assert!(read_reviewed_object_payload(&local, &reviewed)
+        .await
+        .is_err());
+    let store = InMemory::new();
+    let destination = ObjectPath::from("data.txt");
+    put_object_with_policy(&store, &destination, bytes.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&destination)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        bytes
+    );
+    let occupied = ObjectPath::from("occupied.txt");
+    store
+        .put(&occupied, bytes::Bytes::from_static(b"concurrent").into())
+        .await
+        .unwrap();
+    assert!(
+        put_object_with_policy(&store, &occupied, bytes, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get(&occupied)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"concurrent"
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    drop(reviewed);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
 async fn conditional_object_upload_preserves_a_concurrent_destination() {
     use object_store::{memory::InMemory, path::Path, ObjectStore};
 

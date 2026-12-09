@@ -534,6 +534,24 @@ mod tests {
         let decisions = compare(None, &local, &alias).unwrap();
         assert!(missing_bidirectional_plan(&decisions, &local, &alias).is_err());
         assert!(!safe_reviewed_object_leaf("unsafe%2Fname"));
+        let baseline = Checkpoint::new(
+            uuid::Uuid::new_v4().to_string(),
+            local.clone(),
+            local.clone(),
+        )
+        .unwrap();
+        let deleted = Snapshot::new();
+        let decisions = compare(Some(&baseline), &local, &deleted).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &deleted).is_err());
+        let oversized = Snapshot::from([(
+            "large.txt".into(),
+            Node::File {
+                size: MAX_REVIEWED_OBJECT_UPLOAD + 1,
+                sha256: "a".repeat(64),
+            },
+        )]);
+        let decisions = compare(None, &oversized, &deleted).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &oversized, &deleted).is_err());
     }
 
     #[test]
