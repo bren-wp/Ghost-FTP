@@ -25,6 +25,7 @@ var bundle embed.FS
 
 var srv *http.Server
 var once sync.Once
+var installMu sync.Mutex
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--silent" {
@@ -169,6 +170,10 @@ type installOptions struct {
 }
 
 func install(opts installOptions) error {
+	if !installMu.TryLock() {
+		return fmt.Errorf("another installation is already in progress")
+	}
+	defer installMu.Unlock()
 	local := os.Getenv("LOCALAPPDATA")
 	appdata := os.Getenv("APPDATA")
 	user := os.Getenv("USERPROFILE")
@@ -204,18 +209,25 @@ func install(opts installOptions) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	probe := filepath.Join(dir, ".ghostftp-write-test")
-	if err := os.WriteFile(probe, []byte("ok"), 0600); err != nil {
+	probe, err := stageInstallerFile(dir, ".ghostftp-write-test-*", []byte("ok"), 0600)
+	if err != nil {
 		return fmt.Errorf("installation folder is not writable: %w", err)
 	}
-	_ = os.Remove(probe)
+	if err := os.Remove(probe); err != nil {
+		return fmt.Errorf("cleaning installation probe: %w", err)
+	}
 	exe := filepath.Join(dir, "GhostFTP.exe")
-	tmp := exe + ".new"
 	backup := exe + ".previous"
-	if err := os.WriteFile(tmp, payload, 0755); err != nil {
+	if _, err := os.Lstat(backup); err == nil {
+		return fmt.Errorf("previous installation recovery file exists; preserve it before retrying")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking previous installation recovery file: %w", err)
+	}
+	tmp, err := stageInstallerFile(dir, "GhostFTP.exe.new-*", payload, 0755)
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(backup)
+	defer os.Remove(tmp)
 	if _, err := os.Stat(exe); err == nil {
 		if err := os.Rename(exe, backup); err != nil {
 			_ = os.Remove(tmp)
