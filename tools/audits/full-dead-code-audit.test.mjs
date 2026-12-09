@@ -98,3 +98,13 @@ test("obsolete mock server automation remains prohibited", () => {
   const old = walk(scriptsDir).filter(p => /\.(?:mjs|js)$/.test(p) && /npm[^\n]*dev:mock/.test(fs.readFileSync(p, "utf8")));
   assert.deepEqual(old, []);
 });
+
+test("PHP and native source references protect operational scripts from false positives", () => temporary((root, put) => {
+  put("tools/helper.sh", "#!/bin/sh\nexit 0\n");
+  put("tools/native-only.py", "print(1)");
+  put("update.ghostftp.com/catalog.php", "<?php /* tools/helper.sh */");
+  put("tools/native.c", "/* tools/native-only.py */");
+  const report = audit(root);
+  assert.equal(report.counts.php, 1);
+  assert.deepEqual(report.candidateFiles.operationalScripts, []);
+}));

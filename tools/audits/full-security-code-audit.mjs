@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const IGNORED = new Set([".git", "node_modules", "target", "build", ".build", ".gradle", "dist", "coverage", ".idea"]);
-const SOURCE_EXT = new Set([".rs", ".c", ".h", ".ts", ".tsx", ".go", ".js", ".mjs", ".sh", ".yml", ".yaml", ".py"]);
+const SOURCE_EXT = new Set([".rs", ".c", ".h", ".ts", ".tsx", ".go", ".js", ".mjs", ".sh", ".yml", ".yaml", ".py", ".php"]);
 const isSource = (p) => SOURCE_EXT.has(path.extname(p).toLowerCase());
 const toPosix = (p) => p.split(path.sep).join("/");
 
@@ -38,6 +38,7 @@ export const dangerousPatterns = [
   { id: "password-logging", pattern: /(?:console\.log|println!|print|Log\.[diwe]|NSLog)\s*\(\s*(?:password|secret|accessToken|privateKey)(?:\b|[)\s,])/i },
   { id: "unsafe-local-cors", pattern: /Access-Control-Allow-Origin:\s*\*/i },
   { id: "private-key-literal", pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\r?\n(?:[A-Za-z0-9+/=]{32,}\r?\n)+-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i },
+  { id: "php-tls-verification-bypass", pattern: /\bCURLOPT_SSL_VERIFYPEER\s*(?:=>|,)\s*(?:false|0)\b|\bCURLOPT_SSL_VERIFYHOST\s*(?:=>|,)\s*(?:false|0|1)\b/i },
   { id: "curl-pipe-shell", pattern: /\bcurl\b[^\n|]{0,300}\|\s*(?:ba)?sh\b/i },
 ];
 export function isRuntimeCode(file) {
@@ -50,7 +51,8 @@ export function isRuntimeCode(file) {
     "ghostftp-desktop/src/lib/",
     "ghostftp-desktop/src/components/", "ghostftp-desktop/src/stores/",
     "ghostftp-desktop/src/hooks/",
-    "tools/ghostftp-runtime/", "tools/ghostftp-installer/"
+    "tools/ghostftp-runtime/", "tools/ghostftp-installer/",
+    "update.ghostftp.com/"
   ];
   return production.some(p => file.startsWith(p)) &&
     !/\/(?:test|tests|__tests__)\//i.test(file) &&
@@ -577,7 +579,7 @@ export function audit(root = ROOT) {
     return [file, fs.existsSync(absolute) ? fs.readFileSync(absolute, "utf8") : ""];
   }));
   const windowsShellBlockers = inspectWindowsShellSecurity(windowsSources);
-  const counts = Object.fromEntries(["rs","c","h","ts","tsx","kt","go","js","mjs","sh","yml","yaml","kts","py"]
+  const counts = Object.fromEntries(["rs","c","h","ts","tsx","kt","go","js","mjs","sh","yml","yaml","kts","py","php"]
     .map(ext=>[ext, sourceFiles.filter(file=>file.endsWith("."+ext)).length]));
   const findings = [
     { severity:"blocking-production", surface:"desktop signing", state:"not-verified", reason:"Windows Authenticode and signed in-place upgrade proofs remain acceptance blockers." },
@@ -587,7 +589,7 @@ export function audit(root = ROOT) {
   ];
   return {
     kind:"full repository static security code review",
-    scope:"Source inventory includes native C and headers; dangerous-pattern scanning is scoped to runtime paths. Static guards are not a complete native-code or release-automation security review. Dynamic security proof requires independently executed tests.",
+    scope:"Source inventory includes native C, headers and PHP; dangerous-pattern scanning covers runtime paths including the update portal. Static guards are not a complete native-code or release-automation security review. Dynamic security proof requires independently executed tests.",
     inventory:{sourceFileCount:sourceFiles.length,byExtension:counts},
     blockingPatterns:offenders,
     missingSecurityGuards:missingGuards,

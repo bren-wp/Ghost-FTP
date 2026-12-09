@@ -288,3 +288,18 @@ test("manual update discovery has no install authority and rejects unbounded or 
   for (const guard of [".https_only(true)", "Policy::none()", "MAX_RESPONSE - body.len()", "offered > installed", "deny_unknown_fields"]) assert.ok(source.includes(guard), guard);
   for (const forbidden of ["Command::new(", "download_and_install(", "danger_accept_invalid_certs(true)"]) assert.ok(!source.includes(forbidden), forbidden);
 });
+
+test("update portal PHP belongs to the shipping security scan", () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const files = trackedSourceFiles(root);
+  for (const file of [
+    "update.ghostftp.com/catalog.php", "update.ghostftp.com/index.php",
+    "update.ghostftp.com/manual-version.php", "update.ghostftp.com/updates/index.php",
+  ]) {
+    assert.ok(files.includes(file), file);
+    for (const source of ["curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false)", "CURLOPT_SSL_VERIFYHOST => 0"]) {
+      assert.equal(scanDangerous(file, source)[0]?.id, "php-tls-verification-bypass");
+    }
+    assert.deepEqual(scanDangerous(file, "CURLOPT_SSL_VERIFYHOST => 2"), []);
+  }
+});

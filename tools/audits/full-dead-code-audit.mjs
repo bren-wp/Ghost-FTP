@@ -160,7 +160,7 @@ export function audit(directory = root) {
   const scripts = files.filter((p) => /\.(?:sh|mjs|py)$/.test(p) &&
     [".github/scripts/", "ghostftp-desktop/scripts/", "updates/scripts/", "tools/"]
       .some((prefix) => p.startsWith(inside(prefix))));
-  const refs = files.filter((p) => /\.(?:md|mjs|js|json|yaml|yml|sh|py|kts|rs|kt|ts|tsx)$/.test(p))
+  const refs = files.filter((p) => /\.(?:md|mjs|js|json|yaml|yml|sh|py|kts|rs|kt|ts|tsx|php|html|css|go|c|h|toml)$/.test(p))
     .map((p) => [posix(path.relative(directory, p)), fs.readFileSync(p, "utf8")]);
   const possibleUnreferencedScripts = scripts.filter((file) => {
     const relative = posix(path.relative(directory, file));
@@ -181,6 +181,7 @@ export function audit(directory = root) {
       rust: rust.length,
       go: go.length,
       operationalScripts: scripts.length,
+      php: files.filter((p) => p.endsWith(".php")).length,
     },
     candidateFiles: {
       operationalScripts: possibleUnreferencedScripts,
@@ -211,6 +212,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log("Unreferenced nonpublic function candidates by platform: " +
       Object.entries(result.advisoryPrivateSymbols).map(([name, items]) =>
         name + "=" + items.length).join(", "));
+    for (const file of result.candidateFiles.operationalScripts) console.log("Review script: " + file);
+    for (const candidates of Object.values(result.advisoryPrivateSymbols)) {
+      for (const item of candidates) console.log("Review symbol: " + item.file + ":" + item.line + " " + item.name);
+    }
     if (result.entrypointBlockers.length) console.error(result.entrypointBlockers.join("\n"));
   }
   if (result.entrypointBlockers.length) process.exitCode = 1;

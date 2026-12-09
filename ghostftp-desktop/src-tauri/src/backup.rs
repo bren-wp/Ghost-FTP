@@ -1457,12 +1457,14 @@ fn prepare_update_backup_with_vault(
     };
     manifest.validate()?;
     let root = dir.join(format!("pre-update-{generation}"));
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     builder
         .create(&root)
         .context("create new recovery generation")?;
