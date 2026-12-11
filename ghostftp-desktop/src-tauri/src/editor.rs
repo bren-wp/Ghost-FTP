@@ -200,6 +200,53 @@ struct BuiltinSaveRequest {
     reply: tokio::sync::oneshot::Sender<Result<EditorSaveReceipt>>,
 }
 
+/// Execute admitted Save requests in order. The worker, not the caller,
+/// owns the local copy and remote mutation until a final outcome is known.
+async fn run_builtin_save_worker(
+    mut requests: tokio::sync::mpsc::Receiver<BuiltinSaveRequest>,
+    store: Option<&dyn object_store::ObjectStore>,
+    remote_path: &str,
+    local_path: PathBuf,
+    gate: Arc<Mutex<()>>,
+    closing: Arc<AtomicBool>,
+    mut revision: Option<object_store::UpdateVersion>,
+) {
+    let mut remote_error = None;
+    while let Some(request) = requests.recv().await {
+        if closing.load(Ordering::Acquire) {
+            let _ = request
+                .reply
+                .send(Err(anyhow::anyhow!("editing session is closing")));
+            continue;
+        }
+        let payload = request.content.into_bytes();
+        let local = local_path.clone();
+        let local_bytes = payload.clone();
+        let write_closing = Arc::clone(&closing);
+        let local_result = run_serialized_editor_write(Arc::clone(&gate), move || {
+            anyhow::ensure!(
+                !write_closing.load(Ordering::Acquire),
+                "editing session is closing"
+            );
+            write_editor_copy_atomically(&local, &local_bytes)
+        })
+        .await;
+        if let Err(error) = local_result {
+            let _ = request.reply.send(Err(error));
+            continue;
+        }
+        let receipt = confirm_builtin_remote_save(
+            store,
+            remote_path,
+            payload,
+            &mut revision,
+            &mut remote_error,
+        )
+        .await;
+        let _ = request.reply.send(Ok(receipt));
+    }
+}
+
 type EditorWorker = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 
 // Await by reference, not by taking ownership out of the slot. A canceled
@@ -404,51 +451,26 @@ impl EditManager {
         let worker_closing = Arc::clone(&closing);
         let write_gate = Arc::new(Mutex::new(()));
         let worker_gate = Arc::clone(&write_gate);
-        let (save_tx, mut save_rx) = tokio::sync::mpsc::channel::<BuiltinSaveRequest>(1);
+        let (save_tx, save_rx) = tokio::sync::mpsc::channel::<BuiltinSaveRequest>(1);
         let worker = tokio::spawn(async move {
             let _maintenance = task_maintenance;
             let mut last_uploaded = initial_fingerprint;
             let mut revision = revision;
             if builtin {
-                let mut remote_error = None;
-                while let Some(request) = save_rx.recv().await {
-                    if worker_closing.load(Ordering::Acquire) {
-                        let _ = request
-                            .reply
-                            .send(Err(anyhow::anyhow!("editing session is closing")));
-                        continue;
-                    }
-                    let payload = request.content.into_bytes();
-                    let local = upload_local.clone();
-                    let local_bytes = payload.clone();
-                    let closing = Arc::clone(&worker_closing);
-                    let local_result =
-                        run_serialized_editor_write(Arc::clone(&worker_gate), move || {
-                            anyhow::ensure!(
-                                !closing.load(Ordering::Acquire),
-                                "editing session is closing"
-                            );
-                            write_editor_copy_atomically(&local, &local_bytes)
-                        })
-                        .await;
-                    if let Err(error) = local_result {
-                        let _ = request.reply.send(Err(error));
-                        continue;
-                    }
-                    let store: Option<&dyn object_store::ObjectStore> = match &*upload_session {
-                        Session::Object(obj) => Some(obj.store.as_ref()),
-                        _ => None,
-                    };
-                    let receipt = confirm_builtin_remote_save(
-                        store,
-                        &upload_remote,
-                        payload,
-                        &mut revision,
-                        &mut remote_error,
-                    )
-                    .await;
-                    let _ = request.reply.send(Ok(receipt));
-                }
+                let store: Option<&dyn object_store::ObjectStore> = match &*upload_session {
+                    Session::Object(obj) => Some(obj.store.as_ref()),
+                    _ => None,
+                };
+                run_builtin_save_worker(
+                    save_rx,
+                    store,
+                    &upload_remote,
+                    upload_local,
+                    worker_gate,
+                    worker_closing,
+                    revision,
+                )
+                .await;
                 return;
             }
             let debounce = Duration::from_millis(500);
@@ -1434,6 +1456,97 @@ pub(crate) async fn upload_from(
 #[cfg(test)]
 mod builtin_editor_integrity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn builtin_worker_preserves_admitted_save_after_reply_cancellation() {
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+        let store = Arc::new(InMemory::new());
+        let path = Path::from("index.txt");
+        store
+            .put(&path, bytes::Bytes::from_static(b"original").into())
+            .await
+            .unwrap();
+        let (_, revision) = read_object_editor_revision(store.as_ref(), "index.txt")
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ghostftp-save-worker-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("index.txt");
+        std::fs::write(&local, b"original").unwrap();
+
+        let gate = Arc::new(Mutex::new(()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let worker_store = Arc::clone(&store);
+        let worker_local = local.clone();
+        let worker_gate = Arc::clone(&gate);
+        let worker_closing = Arc::clone(&closing);
+        let worker = tokio::spawn(async move {
+            run_builtin_save_worker(
+                receiver,
+                Some(worker_store.as_ref()),
+                "index.txt",
+                worker_local,
+                worker_gate,
+                worker_closing,
+                Some(revision),
+            )
+            .await;
+        });
+
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(sender
+            .send(BuiltinSaveRequest {
+                content: "first".into(),
+                reply,
+            })
+            .await
+            .is_ok());
+        drop(result);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(sender
+            .send(BuiltinSaveRequest {
+                content: "second".into(),
+                reply,
+            })
+            .await
+            .is_ok());
+        let receipt = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(receipt.remote_confirmed);
+        assert!(receipt.remote_error.is_none());
+        assert_eq!(std::fs::read(&local).unwrap(), b"second");
+        let (remote, _) = read_object_editor_revision(store.as_ref(), "index.txt")
+            .await
+            .unwrap();
+        assert_eq!(remote.as_ref(), b"second");
+
+        closing.store(true, Ordering::Release);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(sender
+            .send(BuiltinSaveRequest {
+                content: "rejected".into(),
+                reply,
+            })
+            .await
+            .is_ok());
+        assert!(result.await.unwrap().is_err());
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"second");
+        let (remote, _) = read_object_editor_revision(store.as_ref(), "index.txt")
+            .await
+            .unwrap();
+        assert_eq!(remote.as_ref(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn builtin_remote_receipt_is_bound_to_payload_and_conflict_stops_writes() {
