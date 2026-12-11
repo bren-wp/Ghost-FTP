@@ -133,6 +133,21 @@ fn write_editor_copy_atomically(path: &std::path::Path, content: &[u8]) -> Resul
     Ok(())
 }
 
+/// Keep the owned gate in the blocking worker: cancellation of the IPC
+/// future must not admit another write while the first write is still running.
+async fn run_serialized_editor_write(
+    gate: Arc<Mutex<()>>,
+    write: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let guard = gate.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        write()
+    })
+    .await
+    .context("join atomic editor write")?
+}
+
 struct EditorDraft {
     path: PathBuf,
     // This state is live-session-only; disk contents are recovery data,
@@ -514,13 +529,11 @@ impl EditManager {
                 Arc::clone(&session._maintenance),
             )
         };
-        let _guard = gate.lock().await;
-        tokio::task::spawn_blocking(move || {
+        run_serialized_editor_write(gate, move || {
             let _maintenance = maintenance;
             write_editor_copy_atomically(&path, content.as_bytes())
         })
         .await
-        .context("join atomic editor write")?
     }
 
     pub async fn write_draft(&self, edit_id: &str, generation: u64, content: String) -> Result<()> {
@@ -1306,6 +1319,34 @@ mod builtin_editor_integrity_tests {
             b"my draft"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_editor_write_keeps_gate_until_blocking_worker_finishes() {
+        let gate = Arc::new(Mutex::new(()));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_gate = Arc::clone(&gate);
+        let task = tokio::spawn(run_serialized_editor_write(worker_gate, move || {
+            started_tx.send(()).expect("signal worker start");
+            release_rx.recv().context("release test worker")?;
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("worker starts")
+            .expect("start signal");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            gate.try_lock().is_err(),
+            "canceled IPC must not release an active disk write"
+        );
+        release_tx.send(()).unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(5), gate.lock())
+            .await
+            .expect("worker releases gate after completion");
+        drop(guard);
     }
 
     #[tokio::test]
