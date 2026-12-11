@@ -1137,24 +1137,18 @@ mod tests {
             .unwrap();
 
         write(&root, "file.txt", "changed length");
-        assert!(
-            super::validate_source_checkpoint(&fs, path, &initial)
-                .await
-                .is_err()
-        );
+        assert!(super::validate_source_checkpoint(&fs, path, &initial)
+            .await
+            .is_err());
         let updated = crate::scan::walk_tree_strict(&fs, path).await.unwrap();
         write(&root, "another.txt", "new");
-        assert!(
-            super::validate_source_checkpoint(&fs, path, &updated)
-                .await
-                .is_err()
-        );
+        assert!(super::validate_source_checkpoint(&fs, path, &updated)
+            .await
+            .is_err());
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(
-            super::validate_source_checkpoint(&fs, path, &updated)
-                .await
-                .is_err()
-        );
+        assert!(super::validate_source_checkpoint(&fs, path, &updated)
+            .await
+            .is_err());
     }
 
     #[test]
