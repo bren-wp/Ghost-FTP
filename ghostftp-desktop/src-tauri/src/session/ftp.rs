@@ -578,7 +578,7 @@ fn into_anyhow(e: suppaftp::FtpError) -> anyhow::Error {
 /// parser or TLS failure is not an explicit rejection of an FTP command.
 pub(crate) fn ftp_reply_code(error: &anyhow::Error) -> Option<u32> {
     match error.downcast_ref::<FtpError>() {
-        Some(FtpError::UnexpectedResponse(response)) => Some(response.status.code() as u32),
+        Some(FtpError::UnexpectedResponse(response)) => Some(response.status.code()),
         _ => None,
     }
 }

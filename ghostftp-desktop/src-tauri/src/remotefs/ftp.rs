@@ -643,6 +643,22 @@ mod ftp_command_fallback_tests {
             assert!(!list_option_rejected(ftp_reply_code(&error)));
             assert!(!file_delete_rejected(ftp_reply_code(&error)));
         }
+        // Real typed protocol replies survive context and remain distinct
+        // from arbitrary error strings which happen to contain a status.
+        for code in [500, 550, 421, 426, 530] {
+            let response = suppaftp::types::Response::new(
+                suppaftp::Status::from(code),
+                format!("{code} test reply").into_bytes(),
+            );
+            let error = anyhow::Error::new(suppaftp::FtpError::UnexpectedResponse(response))
+                .context("FTP command rejected");
+            assert_eq!(ftp_reply_code(&error), Some(code));
+            assert_eq!(
+                list_option_rejected(ftp_reply_code(&error)),
+                matches!(code, 500 | 550)
+            );
+            assert_eq!(file_delete_rejected(ftp_reply_code(&error)), code == 550);
+        }
         let forged_text = anyhow::anyhow!("550 File unavailable");
         assert_eq!(ftp_reply_code(&forged_text), None);
         assert!(!file_delete_rejected(ftp_reply_code(&forged_text)));
