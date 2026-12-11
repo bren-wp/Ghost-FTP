@@ -20,6 +20,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
@@ -181,11 +182,26 @@ impl EditorDraft {
     }
 }
 
+type EditorWorker = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
+// Await by reference, not by taking ownership out of the slot. A canceled
+// stop request leaves the original worker available for a later stop call.
+async fn join_editor_worker(worker: &EditorWorker) -> Result<()> {
+    let mut slot = worker.lock().await;
+    if let Some(task) = slot.as_mut() {
+        let result = task.await;
+        *slot = None;
+        result.context("join editor upload worker")?;
+    }
+    Ok(())
+}
+
 struct EditState {
     // Shared with the upload task and atomic writes until their actual completion.
     _maintenance: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
-    /// Held only to keep the watcher alive. Dropping it stops the watcher.
-    _watcher: RecommendedWatcher,
+    watcher: Option<RecommendedWatcher>,
+    closing: Arc<AtomicBool>,
+    worker: EditorWorker,
     local_path: PathBuf,
     draft: Option<Arc<EditorDraft>>,
     write_gate: Arc<Mutex<()>>,
@@ -360,7 +376,9 @@ impl EditManager {
         let edit_id_for_task = edit_id.clone();
         let app_for_task = app.clone();
         let task_maintenance = Arc::clone(&maintenance);
-        tokio::spawn(async move {
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = Arc::clone(&closing);
+        let worker = tokio::spawn(async move {
             let _maintenance = task_maintenance;
             let mut last_uploaded = initial_fingerprint;
             let mut revision = revision;
@@ -387,6 +405,9 @@ impl EditManager {
                     Err(_) => {} // idle retry/reconciliation
                 }
 
+                if worker_closing.load(Ordering::Acquire) {
+                    return;
+                }
                 // Never auto-upload symbolic links, special nodes or missing
                 // targets. A digest catches a same-size edit with unchanged
                 // timestamp; a failed remote upload retains the old baseline.
@@ -401,6 +422,11 @@ impl EditManager {
                     continue;
                 }
 
+                // A close request may arrive during fingerprinting. Do not
+                // admit a fresh remote save after observing that request.
+                if worker_closing.load(Ordering::Acquire) {
+                    return;
+                }
                 let result = match (&*upload_session, revision.as_ref()) {
                     (Session::Object(obj), Some(expected)) => {
                         save_object_editor_revision(
@@ -453,7 +479,13 @@ impl EditManager {
         // Never remove data merely because a process launch failed.
         if !builtin {
             if let Err(error) = spawn_editor(&local_path, editor.as_deref()) {
+                closing.store(true, Ordering::Release);
                 drop(watcher);
+                // The workspace remains on disk; wait for any admitted
+                // operation rather than canceling a potentially committed PUT.
+                if let Err(join_error) = worker.await {
+                    tracing::warn!("editor worker shutdown failed: {join_error}");
+                }
                 return Err(error.context(format!(
                     "Recovery copy retained at {}",
                     local_path.display()
@@ -473,7 +505,9 @@ impl EditManager {
             edit_id,
             EditState {
                 _maintenance: maintenance,
-                _watcher: watcher,
+                watcher: Some(watcher),
+                closing,
+                worker: Arc::new(Mutex::new(Some(worker))),
                 local_path,
                 draft,
                 write_gate: Arc::new(Mutex::new(())),
@@ -518,7 +552,7 @@ impl EditManager {
             content.len() <= MAX_BUILTIN_EDITOR_BYTES,
             "edited content exceeds the 2 MiB built-in editor limit"
         );
-        let (path, gate, maintenance) = {
+        let (path, gate, maintenance, closing) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(edit_id)
@@ -527,10 +561,15 @@ impl EditManager {
                 session.local_path.clone(),
                 session.write_gate.clone(),
                 Arc::clone(&session._maintenance),
+                Arc::clone(&session.closing),
             )
         };
         run_serialized_editor_write(gate, move || {
             let _maintenance = maintenance;
+            anyhow::ensure!(
+                !closing.load(Ordering::Acquire),
+                "editing session is closing"
+            );
             write_editor_copy_atomically(&path, content.as_bytes())
         })
         .await
@@ -555,11 +594,23 @@ impl EditManager {
     }
 
     pub async fn stop(&self, edit_id: &str) -> Result<()> {
-        // External editors can still write after closing this session.
-        // Never delete the only recovery copy, even after an acknowledgement.
-        // Retention is intentionally conservative pending explicit safe cleanup.
+        let (worker, gate) = {
+            let mut sessions = self.sessions.lock().await;
+            let Some(session) = sessions.get_mut(edit_id) else {
+                return Ok(());
+            };
+            session.closing.store(true, Ordering::Release);
+            // Dropping the producer wakes the idle/debouncing worker.
+            drop(session.watcher.take());
+            (Arc::clone(&session.worker), Arc::clone(&session.write_gate))
+        };
+        // Do not hold the global sessions lock while waiting for the network
+        // or disk. Closing remains recorded if this IPC request is canceled.
+        let result = join_editor_worker(&worker).await;
+        let _guard = gate.lock().await;
+        // External editors may keep writing locally. Never delete recovery.
         self.sessions.lock().await.remove(edit_id);
-        Ok(())
+        result
     }
 }
 
@@ -1319,6 +1370,25 @@ mod builtin_editor_integrity_tests {
             b"my draft"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_stop_can_join_the_same_worker_again() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let worker: EditorWorker = Arc::new(Mutex::new(Some(tokio::spawn(async move {
+            release_rx.await.expect("release worker");
+        }))));
+        let first =
+            tokio::time::timeout(Duration::from_millis(20), join_editor_worker(&worker)).await;
+        assert!(first.is_err(), "unfinished upload must not report stopped");
+        assert!(worker.lock().await.is_some());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), join_editor_worker(&worker))
+            .await
+            .expect("worker finishes")
+            .unwrap();
+        assert!(worker.lock().await.is_none());
+        join_editor_worker(&worker).await.unwrap();
     }
 
     #[tokio::test]
