@@ -29,6 +29,7 @@ export function BuiltinCodeEditor(){
   const [pending,setPending]=useState<{content:string;at:number}|null>(null);
   const [writing,setWriting]=useState(false);
   const saveInFlight=useRef(false);
+  const closeInFlight=useRef(false);
   const draftGeneration=useRef(0);
   const draftSession=useRef<string|null>(null);
   const [draftError,setDraftError]=useState<string|null>(null);
@@ -44,6 +45,7 @@ export function BuiltinCodeEditor(){
     if(!id)return;
     let canceled=false;
     saveInFlight.current=false;
+    closeInFlight.current=false;
     draftGeneration.current=0;
     draftSession.current=null;
     setDraftError(null);
@@ -87,20 +89,25 @@ export function BuiltinCodeEditor(){
   },[id,loaded,content]);
 
   const close=useCallback(()=>{
-    if(!id||writing||(saveInFlight.current&&!pending))return;
-    if((dirty||pending)&&!window.confirm("Close this editor? The latest text will be retained in the local recovery copy."))return;
-    if(!dirty){void stop(id);return;}
-    saveInFlight.current=true;
-    setWriting(true);
-    const generation=++draftGeneration.current;
-    void ipc.editorWriteDraft(id,generation,content).then(()=>ipc.editorWriteText(id,content)).then(()=>stop(id))
+    if(!id||closeInFlight.current||writing||(saveInFlight.current&&!pending))return;
+    if((dirty||pending)&&!window.confirm(pending
+      ?"Close this editor? A previous remote save may still be in progress. The latest text will be retained locally."
+      :"Close this editor? Unsaved text will be retained in the local recovery draft, not uploaded."))return;
+    closeInFlight.current=true;
+    setWriting(true);setError(null);
+    // Flush even a clean loaded buffer: undoing changes may have left an older
+    // debounced draft on disk. Never touch the watched remote-save copy here.
+    const persist=loaded
+      ?ipc.editorWriteDraft(id,++draftGeneration.current,content)
+      :Promise.resolve();
+    void persist.then(()=>stop(id))
       .catch(err=>setError(messageOf(err)))
-      .finally(()=>{saveInFlight.current=false;setWriting(false);});
-  },[id,dirty,pending,writing,stop,content]);
+      .finally(()=>{closeInFlight.current=false;setWriting(false);});
+  },[id,dirty,pending,writing,loaded,stop,content]);
   useDialog(panel,{onClose:close});
 
   const save=useCallback(async()=>{
-    if(!id||saveInFlight.current||pending||writing||loading||!loaded||!dirty)return;
+    if(!id||closeInFlight.current||saveInFlight.current||pending||writing||loading||!loaded||!dirty)return;
     if(new TextEncoder().encode(content).length>MAX_EDIT_BYTES){setError("2 MiB maximum for built-in editing.");return;}
     saveInFlight.current=true;
     setWriting(true);setError(null);
