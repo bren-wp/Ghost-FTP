@@ -37,3 +37,58 @@ assert.ok(closeSource.indexOf("closeInFlight.current=true") < closeSource.indexO
 assert.ok(closeSource.includes("closeInFlight.current=false;setWriting(false)"), "release close lock on failure");
 assert.ok(editorSource.includes("closeInFlight.current||saveInFlight.current||writing"), "save must not overlap close");
 console.log("Editor close recovery source contracts verified.");
+
+/* Exercise the actual close callback with controlled IPC outcomes, rather
+ * than duplicating its implementation in a test. No native UI is claimed. */
+const closeModule = [
+  "export function makeClose(deps) {",
+  "const {id,dirty,writing,loaded,stop,content,closeInFlight,saveInFlight,closeCheckpoint,draftGeneration,setWriting,setError,setClosePrepared,ipc,window,messageOf}=deps;",
+  "const useCallback = callback => callback;",
+  closeSource,
+  "return close;",
+  "}",
+].join("\n");
+const {makeClose}=await import("data:text/javascript;base64,"+Buffer.from(closeModule).toString("base64"));
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+const calls=[];
+let failDraft=true,stopOK=false,prepared=false,error=null;
+const deps={
+  id:"edit-1",dirty:true,writing:false,loaded:true,content:"latest text",
+  closeInFlight:{current:false},saveInFlight:{current:false},
+  closeCheckpoint:{current:null},draftGeneration:{current:0},
+  setWriting:()=>{},setError:value=>{error=value;},
+  setClosePrepared:value=>{prepared=value;},
+  messageOf:e=>e.message,
+  window:{confirm:()=>{calls.push("confirm");return true;}},
+  ipc:{editorWriteDraft:async(id,generation,content)=>{
+    calls.push(["draft",id,generation,content]);
+    if(failDraft)throw new Error("disk full");
+  }},
+  stop:async id=>{calls.push(["stop",id]);return stopOK;},
+};
+const close=makeClose(deps);
+close();close();
+await settle();
+assert.deepEqual(calls,["confirm",["draft","edit-1",1,"latest text"]]);
+assert.equal(error,"disk full");
+assert.equal(prepared,false);
+assert.equal(deps.closeCheckpoint.current,null);
+assert.equal(deps.closeInFlight.current,false);
+
+failDraft=false;
+calls.length=0;
+close();close();
+await settle();
+assert.deepEqual(calls,["confirm",["draft","edit-1",2,"latest text"],["stop","edit-1"]]);
+assert.equal(prepared,true);
+assert.equal(deps.closeCheckpoint.current,"edit-1");
+assert.match(error,/Retry Close/);
+
+stopOK=true;
+calls.length=0;
+close();close();
+await settle();
+assert.deepEqual(calls,[["stop","edit-1"]],"retry must not touch the closing native session's draft");
+assert.equal(error,null);
+assert.equal(deps.closeInFlight.current,false);
+console.log("Editor close failure, checkpoint and stop retry callback verified.");
