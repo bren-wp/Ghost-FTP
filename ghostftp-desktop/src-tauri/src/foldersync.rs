@@ -818,16 +818,7 @@ async fn validate_source_checkpoint(
         .await
         .context("rechecking sync source before checkpoint")?;
     anyhow::ensure!(
-        planned.directories == current.directories
-            && planned.files.len() == current.files.len()
-            && planned.files.iter().all(|(path, entry)| {
-                current.files.get(path).is_some_and(|observed| {
-                    entry.absolute == observed.absolute
-                        && entry.size == observed.size
-                        && entry.modified == observed.modified
-                        && entry.etag == observed.etag
-                })
-            }),
+        planned == &current,
         "Sync source changed during reconciliation; source index was not advanced"
     );
     Ok(())
