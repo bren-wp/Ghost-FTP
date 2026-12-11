@@ -435,31 +435,19 @@ impl EditManager {
                         let _ = request.reply.send(Err(error));
                         continue;
                     }
-                    // Consume the prior revision before a network mutation.
-                    // An uncertain outcome must never authorize another PUT.
-                    let mut remote_confirmed = false;
-                    if let (Session::Object(obj), Some(expected)) =
-                        (&*upload_session, revision.take())
-                    {
-                        match save_object_editor_bytes(
-                            obj.store.as_ref(),
-                            &upload_remote,
-                            payload,
-                            &expected,
-                        )
-                        .await
-                        {
-                            Ok((_, next)) => {
-                                revision = Some(next);
-                                remote_confirmed = true;
-                            }
-                            Err(error) => remote_error = Some(error.to_string()),
-                        }
-                    }
-                    let _ = request.reply.send(Ok(EditorSaveReceipt {
-                        remote_confirmed,
-                        remote_error: remote_error.clone(),
-                    }));
+                    let store: Option<&dyn object_store::ObjectStore> = match &*upload_session {
+                        Session::Object(obj) => Some(obj.store.as_ref()),
+                        _ => None,
+                    };
+                    let receipt = confirm_builtin_remote_save(
+                        store,
+                        &upload_remote,
+                        payload,
+                        &mut revision,
+                        &mut remote_error,
+                    )
+                    .await;
+                    let _ = request.reply.send(Ok(receipt));
                 }
                 return;
             }
@@ -649,10 +637,11 @@ impl EditManager {
                 .context("Not a built-in editor session")?
         };
         let (reply, result) = tokio::sync::oneshot::channel();
+        // Never allow an unbounded number of waiting IPC payloads to
+        // accumulate behind the single active and single queued request.
         sender
-            .send(BuiltinSaveRequest { content, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("editor save worker unavailable"))?;
+            .try_send(BuiltinSaveRequest { content, reply })
+            .map_err(|_| anyhow::anyhow!("editor save worker busy or unavailable"))?;
         drop(sender);
         result.await.context("editor save outcome unavailable")?
     }
@@ -1118,6 +1107,31 @@ async fn save_object_editor_revision(
     save_object_editor_bytes(store, remote_path, buffer, revision).await
 }
 
+async fn confirm_builtin_remote_save(
+    store: Option<&dyn object_store::ObjectStore>,
+    remote_path: &str,
+    payload: Vec<u8>,
+    revision: &mut Option<object_store::UpdateVersion>,
+    remote_error: &mut Option<String>,
+) -> EditorSaveReceipt {
+    // Consume the prior revision before a network mutation. An uncertain
+    // outcome must never authorize another PUT, even with new local text.
+    let mut remote_confirmed = false;
+    if let (Some(store), Some(expected)) = (store, revision.take()) {
+        match save_object_editor_bytes(store, remote_path, payload, &expected).await {
+            Ok((_, next)) => {
+                *revision = Some(next);
+                remote_confirmed = true;
+            }
+            Err(error) => *remote_error = Some(error.to_string()),
+        }
+    }
+    EditorSaveReceipt {
+        remote_confirmed,
+        remote_error: remote_error.clone(),
+    }
+}
+
 async fn save_object_editor_bytes(
     store: &dyn object_store::ObjectStore,
     remote_path: &str,
@@ -1420,6 +1434,67 @@ pub(crate) async fn upload_from(
 #[cfg(test)]
 mod builtin_editor_integrity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn builtin_remote_receipt_is_bound_to_payload_and_conflict_stops_writes() {
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+        let store = InMemory::new();
+        let path = Path::from("index.txt");
+        store
+            .put(&path, bytes::Bytes::from_static(b"original").into())
+            .await
+            .unwrap();
+        let (_, initial) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        let mut revision = Some(initial);
+        let mut error = None;
+        let receipt = confirm_builtin_remote_save(
+            Some(&store),
+            "index.txt",
+            b"exact".to_vec(),
+            &mut revision,
+            &mut error,
+        )
+        .await;
+        assert!(receipt.remote_confirmed);
+        assert!(receipt.remote_error.is_none());
+        let (observed, _) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        assert_eq!(observed.as_ref(), b"exact");
+
+        store
+            .put(&path, bytes::Bytes::from_static(b"other").into())
+            .await
+            .unwrap();
+        let rejected = confirm_builtin_remote_save(
+            Some(&store),
+            "index.txt",
+            b"draft".to_vec(),
+            &mut revision,
+            &mut error,
+        )
+        .await;
+        assert!(!rejected.remote_confirmed);
+        assert!(rejected.remote_error.is_some());
+        assert!(revision.is_none());
+        let subsequent = confirm_builtin_remote_save(
+            Some(&store),
+            "index.txt",
+            b"newer".to_vec(),
+            &mut revision,
+            &mut error,
+        )
+        .await;
+        assert!(!subsequent.remote_confirmed);
+        assert_eq!(subsequent.remote_error, rejected.remote_error);
+        let (observed, _) = read_object_editor_revision(&store, "index.txt")
+            .await
+            .unwrap();
+        assert_eq!(observed.as_ref(), b"other");
+    }
 
     #[tokio::test]
     async fn conditional_editor_conflict_retains_both_versions() {
