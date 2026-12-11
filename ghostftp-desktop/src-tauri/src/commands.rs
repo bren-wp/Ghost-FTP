@@ -2784,7 +2784,7 @@ pub async fn editor_write_text(
     edit_id: String,
     content: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<crate::editor::EditorSaveReceipt, String> {
     state
         .editors
         .write_text(&edit_id, content)

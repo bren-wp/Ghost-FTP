@@ -15,10 +15,12 @@ console.log("PHP, JS, HTML and CSS highlighting preserves untrusted source text.
 
 // Git checkout may use CRLF on Windows. Keep source-contract checks platform-independent.
 const editorSource = fs.readFileSync(new URL("../src/components/BuiltinCodeEditor.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-assert.ok(editorSource.includes("saveInFlight.current||pending||writing"), "no overlapping unacknowledged writes");
+assert.ok(editorSource.includes("saveInFlight.current||writing"), "no overlapping unacknowledged writes");
 assert.ok(editorSource.includes("saveInFlight.current=true;"), "lock before IPC");
-assert.ok(editorSource.includes("setSaved(pending.content);setPending(null);\n      saveInFlight.current=false;"), "release on remote acknowledgement");
-assert.ok(editorSource.includes("catch(err){saveInFlight.current=false;"), "failed local write remains retryable");
+assert.ok(editorSource.includes("const receipt=await ipc.editorWriteText(id,content);"), "await the operation-specific native receipt");
+assert.ok(editorSource.includes("setRemoteConfirmed(receipt.remoteConfirmed)"), "only native verified receipt confirms remote save");
+assert.ok(!editorSource.includes("lastSavedAt"), "timestamp events cannot acknowledge a built-in save");
+assert.ok(editorSource.includes("finally{saveInFlight.current=false;setWriting(false);}"), "failed local write remains retryable");
 assert.ok(editorSource.includes('!loaded?"Not loaded"'), "failed read cannot show Saved");
 
 const closeStart = editorSource.indexOf("  const close=useCallback");
@@ -30,5 +32,5 @@ assert.ok(closeSource.includes("loaded\n      ?ipc.editorWriteDraft"), "flush lo
 assert.ok(closeSource.includes("persist.then(()=>stop(id))"), "close only after draft persistence succeeds");
 assert.ok(closeSource.indexOf("closeInFlight.current=true") < closeSource.indexOf("ipc.editorWriteDraft"), "reserve close synchronously");
 assert.ok(closeSource.includes("closeInFlight.current=false;setWriting(false)"), "release close lock on failure");
-assert.ok(editorSource.includes("closeInFlight.current||saveInFlight.current||pending"), "save must not overlap close");
+assert.ok(editorSource.includes("closeInFlight.current||saveInFlight.current||writing"), "save must not overlap close");
 console.log("Editor close recovery source contracts verified.");

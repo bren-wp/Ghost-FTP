@@ -188,6 +188,18 @@ impl EditorDraft {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSaveReceipt {
+    remote_confirmed: bool,
+    remote_error: Option<String>,
+}
+
+struct BuiltinSaveRequest {
+    content: String,
+    reply: tokio::sync::oneshot::Sender<Result<EditorSaveReceipt>>,
+}
+
 type EditorWorker = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 
 // Await by reference, not by taking ownership out of the slot. A canceled
@@ -206,6 +218,7 @@ struct EditState {
     // Shared with the upload task and atomic writes until their actual completion.
     _maintenance: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     watcher: Option<RecommendedWatcher>,
+    builtin_saves: Option<tokio::sync::mpsc::Sender<BuiltinSaveRequest>>,
     closing: Arc<AtomicBool>,
     worker: EditorWorker,
     local_path: PathBuf,
@@ -348,31 +361,36 @@ impl EditManager {
             .map(|s| s.to_owned())
             .unwrap_or_default();
         let watched_name = target_file.clone();
-        let mut watcher: RecommendedWatcher = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| match res {
-                Ok(event)
-                    if is_write_event(&event)
-                        && event
-                            .paths
-                            .iter()
-                            .any(|p| p.file_name() == Some(&watched_name)) =>
-                {
-                    let _ = tx.try_send(());
-                }
-                Err(error) => {
-                    tracing::warn!("remote edit watcher error, scheduling rescan: {error}");
-                    let _ = tx.try_send(());
-                }
-                _ => {}
-            },
-            notify::Config::default(),
-        )
-        .context("creating notify watcher")?;
-        // Watch the parent dir so atomic-rename saves (write to .swp, rename
-        // over) still trigger us.
-        watcher
-            .watch(&content_dir, RecursiveMode::NonRecursive)
-            .context("watching tempdir")?;
+        let watcher = if builtin {
+            None
+        } else {
+            let mut watcher: RecommendedWatcher = RecommendedWatcher::new(
+                move |res: notify::Result<Event>| match res {
+                    Ok(event)
+                        if is_write_event(&event)
+                            && event
+                                .paths
+                                .iter()
+                                .any(|p| p.file_name() == Some(&watched_name)) =>
+                    {
+                        let _ = tx.try_send(());
+                    }
+                    Err(error) => {
+                        tracing::warn!("remote edit watcher error, scheduling rescan: {error}");
+                        let _ = tx.try_send(());
+                    }
+                    _ => {}
+                },
+                notify::Config::default(),
+            )
+            .context("creating notify watcher")?;
+            // Watch the parent dir so atomic-rename saves (write to .swp, rename
+            // over) still trigger us.
+            watcher
+                .watch(&content_dir, RecursiveMode::NonRecursive)
+                .context("watching tempdir")?;
+            Some(watcher)
+        };
 
         // Spawn the debounce + upload task. Lives as long as the watcher
         // sends events; exits cleanly when the watcher is dropped.
@@ -384,10 +402,67 @@ impl EditManager {
         let task_maintenance = Arc::clone(&maintenance);
         let closing = Arc::new(AtomicBool::new(false));
         let worker_closing = Arc::clone(&closing);
+        let write_gate = Arc::new(Mutex::new(()));
+        let worker_gate = Arc::clone(&write_gate);
+        let (save_tx, mut save_rx) = tokio::sync::mpsc::channel::<BuiltinSaveRequest>(1);
         let worker = tokio::spawn(async move {
             let _maintenance = task_maintenance;
             let mut last_uploaded = initial_fingerprint;
             let mut revision = revision;
+            if builtin {
+                let mut remote_error = None;
+                while let Some(request) = save_rx.recv().await {
+                    if worker_closing.load(Ordering::Acquire) {
+                        let _ = request
+                            .reply
+                            .send(Err(anyhow::anyhow!("editing session is closing")));
+                        continue;
+                    }
+                    let payload = request.content.into_bytes();
+                    let local = upload_local.clone();
+                    let local_bytes = payload.clone();
+                    let closing = Arc::clone(&worker_closing);
+                    let local_result =
+                        run_serialized_editor_write(Arc::clone(&worker_gate), move || {
+                            anyhow::ensure!(
+                                !closing.load(Ordering::Acquire),
+                                "editing session is closing"
+                            );
+                            write_editor_copy_atomically(&local, &local_bytes)
+                        })
+                        .await;
+                    if let Err(error) = local_result {
+                        let _ = request.reply.send(Err(error));
+                        continue;
+                    }
+                    // Consume the prior revision before a network mutation.
+                    // An uncertain outcome must never authorize another PUT.
+                    let mut remote_confirmed = false;
+                    if let (Session::Object(obj), Some(expected)) =
+                        (&*upload_session, revision.take())
+                    {
+                        match save_object_editor_bytes(
+                            obj.store.as_ref(),
+                            &upload_remote,
+                            payload,
+                            &expected,
+                        )
+                        .await
+                        {
+                            Ok((_, next)) => {
+                                revision = Some(next);
+                                remote_confirmed = true;
+                            }
+                            Err(error) => remote_error = Some(error.to_string()),
+                        }
+                    }
+                    let _ = request.reply.send(Ok(EditorSaveReceipt {
+                        remote_confirmed,
+                        remote_error: remote_error.clone(),
+                    }));
+                }
+                return;
+            }
             let debounce = Duration::from_millis(500);
 
             loop {
@@ -511,12 +586,13 @@ impl EditManager {
             edit_id,
             EditState {
                 _maintenance: maintenance,
-                watcher: Some(watcher),
+                watcher,
+                builtin_saves: builtin.then_some(save_tx),
                 closing,
                 worker: Arc::new(Mutex::new(Some(worker))),
                 local_path,
                 draft,
-                write_gate: Arc::new(Mutex::new(())),
+                write_gate,
             },
         );
         Ok(started)
@@ -551,34 +627,34 @@ impl EditManager {
         String::from_utf8(bytes).context("file is not UTF-8 text; use an external editor")
     }
 
-    /// Local write only. The existing watcher publishes remote saved/error
-    /// events; never present successful IPC completion as remote-save success.
-    pub async fn write_text(&self, edit_id: &str, content: String) -> Result<()> {
+    /// One request, one native receipt. The worker owns an admitted save
+    /// even if the caller drops the IPC future before receiving its result.
+    pub async fn write_text(&self, edit_id: &str, content: String) -> Result<EditorSaveReceipt> {
         anyhow::ensure!(
             content.len() <= MAX_BUILTIN_EDITOR_BYTES,
             "edited content exceeds the 2 MiB built-in editor limit"
         );
-        let (path, gate, maintenance, closing) = {
+        let sender = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(edit_id)
                 .context("editing session is no longer active")?;
-            (
-                session.local_path.clone(),
-                session.write_gate.clone(),
-                Arc::clone(&session._maintenance),
-                Arc::clone(&session.closing),
-            )
-        };
-        run_serialized_editor_write(gate, move || {
-            let _maintenance = maintenance;
             anyhow::ensure!(
-                !closing.load(Ordering::Acquire),
+                !session.closing.load(Ordering::Acquire),
                 "editing session is closing"
             );
-            write_editor_copy_atomically(&path, content.as_bytes())
-        })
-        .await
+            session
+                .builtin_saves
+                .clone()
+                .context("Not a built-in editor session")?
+        };
+        let (reply, result) = tokio::sync::oneshot::channel();
+        sender
+            .send(BuiltinSaveRequest { content, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("editor save worker unavailable"))?;
+        drop(sender);
+        result.await.context("editor save outcome unavailable")?
     }
 
     pub async fn write_draft(&self, edit_id: &str, generation: u64, content: String) -> Result<()> {
@@ -618,6 +694,7 @@ impl EditManager {
             session.closing.store(true, Ordering::Release);
             // Dropping the producer wakes the idle/debouncing worker.
             drop(session.watcher.take());
+            drop(session.builtin_saves.take());
             (Arc::clone(&session.worker), Arc::clone(&session.write_gate))
         };
         // Do not hold the global sessions lock while waiting for the network
@@ -1038,6 +1115,21 @@ async fn save_object_editor_revision(
         buffer.len() as u64 == fingerprint.size && digest == expected,
         "Local editor content changed during save"
     );
+    save_object_editor_bytes(store, remote_path, buffer, revision).await
+}
+
+async fn save_object_editor_bytes(
+    store: &dyn object_store::ObjectStore,
+    remote_path: &str,
+    buffer: Vec<u8>,
+    revision: &object_store::UpdateVersion,
+) -> Result<(u64, object_store::UpdateVersion)> {
+    anyhow::ensure!(
+        buffer.len() as u64 <= MAX_EDITOR_FINGERPRINT_BYTES,
+        "Edited file exceeds the conditional save limit"
+    );
+    let size = buffer.len() as u64;
+    let expected: [u8; 32] = Sha256::digest(&buffer).into();
     anyhow::ensure!(
         revision.e_tag.is_some(),
         "Remote editor revision unavailable"
@@ -1063,7 +1155,7 @@ async fn save_object_editor_revision(
             && actual == expected,
         "Remote save acknowledgement or content could not be verified"
     );
-    Ok((fingerprint.size, next))
+    Ok((size, next))
 }
 
 /// Upload a local file back to `remote_path`, returning the byte count. Writes
