@@ -481,12 +481,19 @@ impl RemoteFs for FtpFs {
         let path = path.to_string();
         self.session
             .with_stream(move |stream| {
-                stream
+                let result = stream
                     .mkdir(&path)
-                    .with_context(|| format!("FTP MKD {path}"))?;
-                Ok(())
+                    .with_context(|| format!("FTP MKD {path}"));
+                // MKD is a single control command. A consumed, explicit 550
+                // rejection leaves no pending data-channel or REST state.
+                // Return that rejection to the caller without retiring the
+                // session. Other failures still retire under the control lock.
+                match result {
+                    Err(error) if ftp_reply_code(&error) == Some(550) => Ok(Err(error)),
+                    other => other.map(Ok),
+                }
             })
-            .await
+            .await?
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {

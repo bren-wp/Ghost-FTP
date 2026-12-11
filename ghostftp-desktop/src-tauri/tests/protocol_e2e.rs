@@ -233,12 +233,19 @@ async fn ftp_roundtrip(
         "ghostftp-e2e-readonly/should-fail-{}",
         Uuid::new_v4().simple()
     );
-    if fs.create_dir(&denied_child).await.is_ok() {
-        return Err(anyhow!(
-            "{protocol} unexpectedly created a directory inside the read-only fixture"
-        ));
+    let denied = fs
+        .create_dir(&denied_child)
+        .await
+        .expect_err("read-only FTP fixture must reject MKD");
+    if !matches!(
+        denied.downcast_ref::<suppaftp::FtpError>(),
+        Some(suppaftp::FtpError::UnexpectedResponse(response)) if response.status.code() == 550
+    ) {
+        return Err(denied).context("read-only FTP fixture must return a typed 550 reply");
     }
 
+    // Do not reconnect here: an explicit MKD rejection must leave the
+    // authenticated control session available for the next legitimate upload.
     let upload_path = upload.clone();
     let upload_payload = payload.clone();
     ftp.with_stream(move |stream| {
