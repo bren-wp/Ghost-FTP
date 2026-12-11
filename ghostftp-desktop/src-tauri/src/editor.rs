@@ -1503,8 +1503,11 @@ mod builtin_editor_integrity_tests {
             })
             .await
             .is_ok());
-        drop(result);
+        let receipt = result.await.unwrap().unwrap();
+        assert!(receipt.remote_confirmed);
+        assert_eq!(std::fs::read(&local).unwrap(), b"first");
         let (reply, result) = tokio::sync::oneshot::channel();
+        drop(result);
         assert!(sender
             .send(BuiltinSaveRequest {
                 content: "second".into(),
@@ -1512,34 +1515,38 @@ mod builtin_editor_integrity_tests {
             })
             .await
             .is_ok());
-        let receipt = tokio::time::timeout(Duration::from_secs(5), result)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(receipt.remote_confirmed);
-        assert!(receipt.remote_error.is_none());
-        assert_eq!(std::fs::read(&local).unwrap(), b"second");
-        let (remote, _) = read_object_editor_revision(store.as_ref(), "index.txt")
-            .await
-            .unwrap();
-        assert_eq!(remote.as_ref(), b"second");
-
-        closing.store(true, Ordering::Release);
-        let (reply, result) = tokio::sync::oneshot::channel();
-        assert!(sender
-            .send(BuiltinSaveRequest {
-                content: "rejected".into(),
-                reply,
-            })
-            .await
-            .is_ok());
-        assert!(result.await.unwrap().is_err());
         drop(sender);
         tokio::time::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"second");
+        let (remote, revision) = read_object_editor_revision(store.as_ref(), "index.txt")
+            .await
+            .unwrap();
+        assert_eq!(remote.as_ref(), b"second");
+
+        closing.store(true, Ordering::Release);
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(sender
+            .try_send(BuiltinSaveRequest {
+                content: "rejected".into(),
+                reply,
+            })
+            .is_ok());
+        drop(sender);
+        run_builtin_save_worker(
+            receiver,
+            Some(store.as_ref()),
+            "index.txt",
+            local.clone(),
+            gate,
+            closing,
+            Some(revision),
+        )
+        .await;
+        assert!(result.await.unwrap().is_err());
         assert_eq!(std::fs::read(&local).unwrap(), b"second");
         let (remote, _) = read_object_editor_revision(store.as_ref(), "index.txt")
             .await
