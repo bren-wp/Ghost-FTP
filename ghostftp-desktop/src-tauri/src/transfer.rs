@@ -1,5 +1,5 @@
 // Ghost FTP by Brendigo
-use crate::session::ftp::{ftp_reply_code, FtpTransferControl};
+use crate::session::ftp::{ftp_reply_code, FtpTransferControl, FtpTransferOutcome};
 use crate::session::{
     BoxSession, DropboxSession, DynamicsSession, FtpSession, GDriveSession, HttpSession,
     HubSpotSession, ObjectSession, OneDriveSession, Session, ShopifySession, SshSession,
@@ -1073,6 +1073,18 @@ fn join_remote(dir: &str, name: &str) -> String {
 
 fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+fn ftp_interrupted(outcome: &FtpTransferOutcome) -> bool {
+    outcome.control != FtpTransferControl::Continue
+}
+
+fn ftp_download_requires_reconnect(result: &(FtpTransferOutcome, std::fs::File)) -> bool {
+    ftp_interrupted(&result.0)
+}
+
+fn ftp_upload_requires_reconnect(result: &(FtpTransferOutcome, bool)) -> bool {
+    ftp_interrupted(&result.0) || result.1
 }
 
 /// SIZE is optional only when the server explicitly rejects the command as
@@ -4570,7 +4582,7 @@ impl TransferManager {
             session.profile.id.clone(),
         );
         let (outcome, file) = match session
-            .with_stream(move |stream| {
+            .with_stream_retire_if(ftp_download_requires_reconnect, move |stream| {
                 let remote_len = optional_ftp_size(stream.size(&path))?;
                 let offset = if candidate_offset > 0
                     && remote_len.is_some_and(|len| len >= candidate_offset)
@@ -4731,7 +4743,7 @@ impl TransferManager {
         let retry_source_snapshot = source_snapshot.clone();
 
         let attempt = session
-            .with_stream(move |stream| {
+            .with_stream_retire_if(ftp_upload_requires_reconnect, move |stream| {
                 // Resume only when the remote file is exactly the committed
                 // prefix. Otherwise overwrite from zero.
                 let remote_len = if candidate_offset > 0 {
@@ -4801,7 +4813,7 @@ impl TransferManager {
                 .context("reconnect FTP session before safe upload restart")?;
 
             let restart = session
-                .with_stream(move |stream| {
+                .with_stream_retire_if(ftp_interrupted, move |stream| {
                     if retry_canceled.load(Ordering::Acquire) {
                         return Ok(crate::session::ftp::FtpTransferOutcome {
                             transferred: 0,
