@@ -31,6 +31,8 @@ export function BuiltinCodeEditor(){
   const [writing,setWriting]=useState(false);
   const saveInFlight=useRef(false);
   const closeInFlight=useRef(false);
+  const closeCheckpoint=useRef<string|null>(null);
+  const [closePrepared,setClosePrepared]=useState(false);
   const draftGeneration=useRef(0);
   const draftSession=useRef<string|null>(null);
   const [draftError,setDraftError]=useState<string|null>(null);
@@ -47,6 +49,8 @@ export function BuiltinCodeEditor(){
     let canceled=false;
     saveInFlight.current=false;
     closeInFlight.current=false;
+    closeCheckpoint.current=null;
+    setClosePrepared(false);
     draftGeneration.current=0;
     draftSession.current=null;
     setDraftError(null);
@@ -62,7 +66,7 @@ export function BuiltinCodeEditor(){
   // A separate recovery file is persisted without touching the watched
   // remote-save copy. Generations prevent late IPC from restoring old text.
   useEffect(()=>{
-    if(!id||!loaded||draftSession.current!==id||new TextEncoder().encode(content).length>MAX_EDIT_BYTES)return;
+    if(!id||!loaded||closePrepared||draftSession.current!==id||new TextEncoder().encode(content).length>MAX_EDIT_BYTES)return;
     const generation=++draftGeneration.current;
     const timer=window.setTimeout(()=>{
       void ipc.editorWriteDraft(id,generation,content).then(()=>{
@@ -72,26 +76,31 @@ export function BuiltinCodeEditor(){
       });
     },350);
     return ()=>window.clearTimeout(timer);
-  },[id,loaded,content]);
+  },[id,loaded,content,closePrepared]);
 
   const close=useCallback(()=>{
     if(!id||closeInFlight.current||writing||saveInFlight.current)return;
-    if(dirty&&!window.confirm("Close this editor? Unsaved text will be retained in the local recovery draft, not uploaded."))return;
+    const retry=closeCheckpoint.current===id;
+    if(!retry&&dirty&&!window.confirm("Close this editor? Unsaved text will be retained in the local recovery draft, not uploaded."))return;
     closeInFlight.current=true;
     setWriting(true);setError(null);
-    // Flush even a clean loaded buffer: undoing changes may have left an older
-    // debounced draft on disk. Never touch the watched remote-save copy here.
-    const persist=loaded
+    // Persist once before stop. A lost stop response can mean the native
+    // session is already closing or gone; retry stop without another write.
+    const persist=!retry&&loaded
       ?ipc.editorWriteDraft(id,++draftGeneration.current,content)
       :Promise.resolve();
-    void persist.then(()=>stop(id))
+    void persist.then(async()=>{
+      closeCheckpoint.current=id;
+      setClosePrepared(true);
+      if(!await stop(id))setError("Could not finish closing. Recovery draft retained. Retry Close.");
+    })
       .catch(err=>setError(messageOf(err)))
       .finally(()=>{closeInFlight.current=false;setWriting(false);});
   },[id,dirty,writing,loaded,stop,content]);
   useDialog(panel,{onClose:close});
 
   const save=useCallback(async()=>{
-    if(!id||closeInFlight.current||saveInFlight.current||writing||loading||!loaded||!dirty)return;
+    if(!id||closeInFlight.current||saveInFlight.current||writing||closePrepared||loading||!loaded||!dirty)return;
     if(new TextEncoder().encode(content).length>MAX_EDIT_BYTES){setError("2 MiB maximum for built-in editing.");return;}
     saveInFlight.current=true;
     setWriting(true);setError(null);
@@ -104,7 +113,7 @@ export function BuiltinCodeEditor(){
       setRemoteError(receipt.remoteError);
     }catch(err){setRemoteConfirmed(false);setError(messageOf(err));}
     finally{saveInFlight.current=false;setWriting(false);}
-  },[id,writing,loading,loaded,dirty,content]);
+  },[id,writing,closePrepared,loading,loaded,dirty,content]);
 
   const find=useCallback((reverse:boolean)=>{
     const el=area.current;if(!el||!query)return;
@@ -117,19 +126,19 @@ export function BuiltinCodeEditor(){
 
   const replaceNext=useCallback(()=>{
     const el=area.current;
-    if(!el||!loaded||!query||writing)return;
+    if(!el||!loaded||!query||writing||closePrepared||closeInFlight.current||saveInFlight.current)return;
     const result=replaceNextLiteral(content,query,replacement,el.selectionStart,el.selectionEnd);
     if(!result.count){setReplaceNotice("No match found");return;}
     setContent(result.content);setReplaceNotice("Replaced 1 match");
     requestAnimationFrame(()=>{el.focus();el.setSelectionRange(result.cursor,result.cursor);});
-  },[content,loaded,query,replacement,writing]);
+  },[content,loaded,query,replacement,writing,closePrepared]);
 
   const replaceAll=useCallback(()=>{
-    if(!loaded||!query||writing)return;
+    if(!loaded||!query||writing||closePrepared||closeInFlight.current||saveInFlight.current)return;
     const result=replaceAllLiteral(content,query,replacement);
     if(result.count)setContent(result.content);
     setReplaceNotice(result.count===0?"No match found":`Replaced ${result.count.toLocaleString()} match${result.count===1?"":"es"}`);
-  },[content,loaded,query,replacement,writing]);
+  },[content,loaded,query,replacement,writing,closePrepared]);
 
   const keydown=useCallback((e:KeyboardEvent<HTMLTextAreaElement>)=>{
     if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){
@@ -138,6 +147,7 @@ export function BuiltinCodeEditor(){
     if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="f"){
       e.preventDefault();e.stopPropagation();finder.current?.focus();return;
     }
+    if(closePrepared||closeInFlight.current||saveInFlight.current||writing){e.preventDefault();return;}
     if(e.ctrlKey||e.metaKey||e.altKey||e.nativeEvent.isComposing)return;
     const el=e.currentTarget,start=el.selectionStart,end=el.selectionEnd;
     const pairs:Record<string,string>={"(":")","[":"]","{":"}",'"':'"',"'":"'"};let insert:string|null=null,offset=0;
@@ -151,7 +161,7 @@ export function BuiltinCodeEditor(){
     if(insert===null)return;
     e.preventDefault();setContent(content.slice(0,start)+insert+content.slice(end));
     requestAnimationFrame(()=>{el.focus();el.setSelectionRange(start+offset,start+offset);});
-  },[content,save]);
+  },[content,save,closePrepared,writing]);
 
   const scroll=(e:UIEvent<HTMLTextAreaElement>)=>{
     if(backdrop.current){
@@ -171,7 +181,7 @@ export function BuiltinCodeEditor(){
             <div className="truncate text-xs text-[#92abc5]">{active?.remotePath}</div>
           </div>
           <span className="rounded bg-[#1c3b59] px-2 py-1 font-mono text-xs text-[#8ed7ff]">{lang.toUpperCase()}</span>
-          <button type="button" onClick={()=>void save()} disabled={!loaded||!dirty||writing||loading}
+          <button type="button" onClick={()=>void save()} disabled={!loaded||!dirty||writing||closePrepared||loading}
             className="flex items-center gap-1.5 rounded-md bg-[#237bbb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3290d5] disabled:opacity-40">
             {writing?<Loader2 size={14} className="animate-spin"/>:<Save size={14}/>} Save
           </button>
@@ -186,9 +196,9 @@ export function BuiltinCodeEditor(){
           <input value={replacement} onChange={e=>setReplacement(e.target.value)}
             placeholder="Replace with…" aria-label="Replacement text"
             className="min-w-[120px] max-w-[200px] flex-1 rounded border border-[#345475] bg-[#152b45] px-2 py-1 text-xs text-[#e6f4ff] focus:border-[#53baff]"/>
-          <button type="button" onClick={replaceNext} disabled={!loaded||!query||writing}
+          <button type="button" onClick={replaceNext} disabled={!loaded||!query||writing||closePrepared}
             aria-label="Replace next match" className="rounded border border-[#345475] px-2 py-1 text-xs text-[#b8d2e5] hover:bg-[#1c3b59] disabled:opacity-40">Replace next</button>
-          <button type="button" onClick={replaceAll} disabled={!loaded||!query||writing}
+          <button type="button" onClick={replaceAll} disabled={!loaded||!query||writing||closePrepared}
             aria-label="Replace all matches" className="rounded border border-[#345475] px-2 py-1 text-xs text-[#b8d2e5] hover:bg-[#1c3b59] disabled:opacity-40">Replace all</button>
           <button type="button" onClick={()=>find(true)} aria-label="Find previous" className="rounded p-1 text-[#b8d2e5] hover:bg-[#1c3b59]"><ChevronUp size={16}/></button>
           <button type="button" onClick={()=>find(false)} aria-label="Find next" className="rounded p-1 text-[#b8d2e5] hover:bg-[#1c3b59]"><ChevronDown size={16}/></button>
@@ -206,8 +216,8 @@ export function BuiltinCodeEditor(){
               className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre p-4 font-mono text-[13px] leading-[22px] text-[#dbeafe]">
               {tokens.length ? tokens.map((token,i)=><span className={colors[token.kind]} key={i}>{token.text}</span>):content}{"\n"}
             </pre>
-            <textarea ref={area} value={content} wrap="off" spellCheck={false} disabled={!loaded||writing}
-              onChange={e=>{setContent(e.target.value);setReplaceNotice(null);}} onKeyDown={keydown} onScroll={scroll}
+            <textarea ref={area} value={content} wrap="off" spellCheck={false} disabled={!loaded||writing||closePrepared}
+              onChange={e=>{if(closePrepared||closeInFlight.current||saveInFlight.current)return;setContent(e.target.value);setReplaceNotice(null);}} onKeyDown={keydown} onScroll={scroll}
               aria-label="Code text editor"
               className="absolute inset-0 h-full w-full resize-none overflow-auto whitespace-pre bg-transparent p-4 font-mono text-[13px] leading-[22px] text-transparent caret-[#f6fbff] outline-none selection:bg-[#41698b]/70"
               style={{tabSize:2}}/>
@@ -215,7 +225,7 @@ export function BuiltinCodeEditor(){
         </div>
         <div className="flex items-center justify-between gap-2 border-t border-[#274162] bg-[#102440] px-4 py-2 text-[11px] text-[#9fb9d0]">
           <span>{content.split("\n").length.toLocaleString()} lines · {new TextEncoder().encode(content).length.toLocaleString()} bytes {content.length>MAX_HIGHLIGHT?"· highlight disabled for large files":""}</span>
-          <span aria-live="polite">{loading?"Loading…":!loaded?"Not loaded":writing?"Working…":dirty?"Unsaved local changes":remoteConfirmed?"Saved to server":remoteError||!active?.conditionalRemoteSave?"Saved locally · remote not confirmed":"No unsaved local changes"}</span>
+          <span aria-live="polite">{loading?"Loading…":!loaded?"Not loaded":writing?"Working…":closePrepared?"Recovery draft retained · retry Close":dirty?"Unsaved local changes":remoteConfirmed?"Saved to server":remoteError||!active?.conditionalRemoteSave?"Saved locally · remote not confirmed":"No unsaved local changes"}</span>
         </div>
       </div>
     </div>,document.body
