@@ -1,5 +1,5 @@
 // Ghost FTP by Brendigo
-use crate::session::ftp::FtpTransferControl;
+use crate::session::ftp::{ftp_reply_code, FtpTransferControl};
 use crate::session::{
     BoxSession, DropboxSession, DynamicsSession, FtpSession, GDriveSession, HttpSession,
     HubSpotSession, ObjectSession, OneDriveSession, Session, ShopifySession, SshSession,
@@ -1073,6 +1073,17 @@ fn join_remote(dir: &str, name: &str) -> String {
 
 fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// SIZE is optional only when the server explicitly rejects the command as
+/// unsupported. A missing file, stale transfer reply or transport failure is
+/// not a capability signal and cannot establish successful transfer completion.
+fn optional_ftp_size(result: Result<usize>) -> Result<Option<u64>> {
+    match result {
+        Ok(size) => Ok(Some(size as u64)),
+        Err(error) if matches!(ftp_reply_code(&error), Some(500 | 501 | 502 | 504)) => Ok(None),
+        Err(error) => Err(error).context("FTP SIZE result could not be verified"),
+    }
 }
 
 /// A completed transfer is not proven by EOF or a success response alone.
@@ -4560,7 +4571,7 @@ impl TransferManager {
         );
         let (outcome, file) = match session
             .with_stream(move |stream| {
-                let remote_len = stream.size(&path).ok().map(|size| size as u64);
+                let remote_len = optional_ftp_size(stream.size(&path))?;
                 let offset = if candidate_offset > 0
                     && remote_len.is_some_and(|len| len >= candidate_offset)
                 {
@@ -4604,10 +4615,15 @@ impl TransferManager {
                     }
                     // When SIZE is supported, also reject a source that was
                     // replaced/truncated or extended during RETR.
-                    if let Ok(after) = stream.size(&path) {
+                    let after = optional_ftp_size(stream.size(&path))?;
+                    anyhow::ensure!(
+                        remote_len.is_none() || after.is_some(),
+                        "FTP download lost source size verification after RETR"
+                    );
+                    if let Some(after) = after {
                         verify_committed_length(
                             "FTP download",
-                            after as u64,
+                            after,
                             outcome.transferred,
                             persisted,
                         )?;
@@ -4719,7 +4735,7 @@ impl TransferManager {
                 // Resume only when the remote file is exactly the committed
                 // prefix. Otherwise overwrite from zero.
                 let remote_len = if candidate_offset > 0 {
-                    stream.size(&remote).ok().map(|size| size as u64)
+                    optional_ftp_size(stream.size(&remote))?
                 } else {
                     None
                 };
@@ -4754,7 +4770,7 @@ impl TransferManager {
                 // If SIZE itself becomes unavailable after a resumed attempt,
                 // also distrust the session and retry on a fresh connection.
                 let needs_fresh_restart = if outcome.control == FtpTransferControl::Continue {
-                    match stream.size(&remote).ok().map(|size| size as u64) {
+                    match optional_ftp_size(stream.size(&remote))? {
                         Some(size) => size != local_len,
                         None => offset > 0,
                     }
@@ -4840,8 +4856,8 @@ impl TransferManager {
                             local_len
                         );
                     }
-                    if let Ok(size) = stream.size(&retry_remote) {
-                        if size as u64 != local_len {
+                    if let Some(size) = optional_ftp_size(stream.size(&retry_remote))? {
+                        if size != local_len {
                             anyhow::bail!(
                                 "FTP upload verification failed after reconnect: remote size {} != local size {}",
                                 size,
@@ -7355,6 +7371,45 @@ async fn finalize(mgr: &Arc<TransferManager>, id: &str, app: &AppHandle, result:
         }
     }
     mgr.tasks.lock().await.remove(id);
+}
+
+#[cfg(test)]
+mod ftp_size_verification_tests {
+    use super::optional_ftp_size;
+    use suppaftp::{types::Response, FtpError, Status};
+
+    fn reply(code: u32) -> anyhow::Error {
+        anyhow::Error::new(FtpError::UnexpectedResponse(Response::new(
+            Status::from(code),
+            format!("{code} test reply").into_bytes(),
+        )))
+        .context("FTP SIZE")
+    }
+
+    #[test]
+    fn only_explicit_unsupported_size_replies_are_optional() {
+        assert_eq!(optional_ftp_size(Ok(0)).unwrap(), Some(0));
+        assert_eq!(optional_ftp_size(Ok(123)).unwrap(), Some(123));
+        for code in [500, 501, 502, 504] {
+            assert_eq!(optional_ftp_size(Err(reply(code))).unwrap(), None);
+        }
+        for code in [225, 226, 421, 425, 426, 450, 451, 522, 530, 550, 553] {
+            assert!(optional_ftp_size(Err(reply(code))).is_err());
+        }
+    }
+
+    #[test]
+    fn transport_failures_and_untyped_messages_never_become_unknown_sizes() {
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = anyhow::Error::new(FtpError::ConnectionError(kind.into()));
+            assert!(optional_ftp_size(Err(error)).is_err());
+        }
+        assert!(optional_ftp_size(Err(anyhow::anyhow!("502 unsupported"))).is_err());
+    }
 }
 
 #[cfg(test)]
