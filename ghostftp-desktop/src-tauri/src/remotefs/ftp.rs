@@ -1,5 +1,5 @@
 use super::{Capabilities, ChangeSignal, DirEntry, FileKind, RemoteFs};
-use crate::session::ftp::validate_ftp_command_path;
+use crate::session::ftp::{ftp_reply_code, validate_ftp_command_path};
 use crate::session::FtpSession;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -307,6 +307,16 @@ fn entry_from_listing(parent: &str, line: &str) -> Option<DirEntry> {
 /// So ask for `LIST -a` and fall back to a bare `LIST` when the server rejects
 /// the flag (IIS and a few others take the argument as a literal path). Servers
 /// that already include dotfiles are unaffected — `-a` is a no-op there.
+fn list_option_rejected(code: Option<u32>) -> bool {
+    matches!(code, Some(500 | 501 | 502 | 504 | 550))
+}
+
+fn file_delete_rejected(code: Option<u32>) -> bool {
+    // Only an explicit file-unavailable response permits the directory
+    // fallback. In particular 421/425/426 and I/O errors are ambiguous.
+    code == Some(550)
+}
+
 fn list_lines_with_dot_visibility(
     stream: &mut crate::session::ftp::FtpStreamKind,
     target: &str,
@@ -322,10 +332,11 @@ fn list_lines_with_dot_visibility(
         }
         // Retain compatibility with FTP servers that interpret -a as a
         // literal path or reject that non-standard listing option.
-        Err(_) => stream
+        Err(error) if list_option_rejected(ftp_reply_code(&error)) => stream
             .list(Some(target))
             .with_context(|| format!("FTP LIST {target}"))
             .map(|lines| (lines, false)),
+        Err(error) => Err(error).with_context(|| format!("FTP LIST -a {target}")),
     }
 }
 
@@ -454,9 +465,10 @@ impl RemoteFs for FtpFs {
                     // fall back to RMD. Many servers return distinct codes.
                     match stream.rm(&path) {
                         Ok(()) => Ok(()),
-                        Err(_) => stream
+                        Err(error) if file_delete_rejected(ftp_reply_code(&error)) => stream
                             .rmdir(&path)
                             .with_context(|| format!("FTP RMD/DELE {path}")),
+                        Err(error) => Err(error).with_context(|| format!("FTP DELE {path}")),
                     }
                 })
                 .await
@@ -604,6 +616,37 @@ async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> 
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod ftp_command_fallback_tests {
+    use super::{file_delete_rejected, ftp_reply_code, list_option_rejected};
+
+    #[test]
+    fn only_explicit_negative_replies_allow_compatibility_fallbacks() {
+        for code in [500, 501, 502, 504, 550] {
+            assert!(list_option_rejected(Some(code)));
+            assert_eq!(file_delete_rejected(Some(code)), code == 550);
+        }
+        for code in [200, 225, 226, 421, 425, 426, 450, 451, 452, 522, 530, 553] {
+            assert!(!list_option_rejected(Some(code)));
+            assert!(!file_delete_rejected(Some(code)));
+        }
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = anyhow::Error::new(suppaftp::FtpError::ConnectionError(kind.into()))
+                .context("FTP command outcome unavailable");
+            assert_eq!(ftp_reply_code(&error), None);
+            assert!(!list_option_rejected(ftp_reply_code(&error)));
+            assert!(!file_delete_rejected(ftp_reply_code(&error)));
+        }
+        let forged_text = anyhow::anyhow!("550 File unavailable");
+        assert_eq!(ftp_reply_code(&forged_text), None);
+        assert!(!file_delete_rejected(ftp_reply_code(&forged_text)));
+    }
 }
 
 #[cfg(test)]

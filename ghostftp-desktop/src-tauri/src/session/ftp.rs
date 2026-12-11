@@ -571,7 +571,16 @@ impl FtpStreamKind {
 }
 
 fn into_anyhow(e: suppaftp::FtpError) -> anyhow::Error {
-    anyhow!(e.to_string())
+    anyhow::Error::new(e)
+}
+
+/// Preserve the actual server response through contextual errors. A network,
+/// parser or TLS failure is not an explicit rejection of an FTP command.
+pub(crate) fn ftp_reply_code(error: &anyhow::Error) -> Option<u32> {
+    match error.downcast_ref::<FtpError>() {
+        Some(FtpError::UnexpectedResponse(response)) => Some(response.status.code() as u32),
+        _ => None,
+    }
 }
 
 const FTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
