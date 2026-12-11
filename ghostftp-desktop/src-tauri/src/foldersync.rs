@@ -740,10 +740,11 @@ async fn reconcile_inner(
 
     // The index tracks the *source* side (authoritative for one-way sync); its
     // change signal comes from that backend's capabilities.
-    let source_signal = match pair.direction {
-        SyncDirection::LocalToRemote => local_fs.capabilities().change_signal,
-        SyncDirection::RemoteToLocal => remote_fs.capabilities().change_signal,
+    let (source_fs, source_root): (&dyn crate::remotefs::RemoteFs, &str) = match pair.direction {
+        SyncDirection::LocalToRemote => (local_fs.as_ref(), pair.local_root.as_str()),
+        SyncDirection::RemoteToLocal => (remote_fs.as_ref(), pair.remote_root.as_str()),
     };
+    let source_signal = source_fs.capabilities().change_signal;
     // Refuse to plan against an invented empty index when SQLite is locked,
     // damaged, or inaccessible. Especially important in Mirror mode: a false
     // empty history can convert a temporary I/O fault into destructive work.
@@ -769,11 +770,7 @@ async fn reconcile_inner(
     // *before* trusting the diff's delete set (see `apply_safety`). Skip the
     // extra listing for Additive, which never deletes.
     let source_available = if matches!(pair.strategy, SyncStrategy::Mirror) {
-        let (src_fs, src_root): (&dyn crate::remotefs::RemoteFs, &str) = match pair.direction {
-            SyncDirection::LocalToRemote => (local_fs.as_ref(), pair.local_root.as_str()),
-            SyncDirection::RemoteToLocal => (remote_fs.as_ref(), pair.remote_root.as_str()),
-        };
-        matches!(src_fs.list_dir(src_root).await, Ok(e) if !e.is_empty())
+        matches!(source_fs.list_dir(source_root).await, Ok(e) if !e.is_empty())
     } else {
         true
     };
@@ -785,6 +782,7 @@ async fn reconcile_inner(
         // seeds the index (later same-size edits become detectable) and a delete
         // prunes its row.
         if warning.is_none() {
+            validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
             snapshot_index(&state.db, &pair.id, &source_tree)?;
         }
         return Ok(warning);
@@ -798,13 +796,41 @@ async fn reconcile_inner(
     // index, when any queued transfer failed, was canceled or timed out.
     wait_for_transfers(&state.transfers, &ids).await?;
 
-    // Record what the source looks like now, so the next reconcile compares
-    // against reality rather than re-uploading (resume) and catches in-place
-    // edits the live size/mtime diff would miss.
+    // The planned source inventory is not evidence that the source stayed
+    // unchanged while copies were queued or running. Recheck before advancing
+    // history, and retain the previous checkpoint if the source drifted.
     if warning.is_none() {
+        validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
         snapshot_index(&state.db, &pair.id, &source_tree)?;
     }
     Ok(warning)
+}
+
+/// Re-scan strictly: partial listings, source additions/removals and changed
+/// metadata cannot advance the one-way source checkpoint. This is a freshness
+/// guard, not a byte-level destination acknowledgement.
+async fn validate_source_checkpoint(
+    source: &dyn crate::remotefs::RemoteFs,
+    root: &str,
+    planned: &crate::scan::ScanTree,
+) -> Result<()> {
+    let current = crate::scan::walk_tree_strict(source, root)
+        .await
+        .context("rechecking sync source before checkpoint")?;
+    anyhow::ensure!(
+        planned.directories == current.directories
+            && planned.files.len() == current.files.len()
+            && planned.files.iter().all(|(path, entry)| {
+                current.files.get(path).is_some_and(|observed| {
+                    entry.absolute == observed.absolute
+                        && entry.size == observed.size
+                        && entry.modified == observed.modified
+                        && entry.etag == observed.etag
+                })
+            }),
+        "Sync source changed during reconciliation; source index was not advanced"
+    );
+    Ok(())
 }
 
 /// Store one consistent per-pair snapshot, or leave the previous SQLite rows
@@ -1106,6 +1132,38 @@ mod tests {
     fn ex(rel: &str, pats: &[&str]) -> bool {
         let pats: Vec<String> = pats.iter().map(|s| s.to_string()).collect();
         is_excluded(rel, &pats)
+    }
+
+    #[tokio::test]
+    async fn source_checkpoint_rejects_drift_and_missing_root() {
+        let root = scratch("source-checkpoint");
+        write(&root, "file.txt", "original");
+        let fs = crate::remotefs::local::LocalFs;
+        let path = root.to_str().unwrap();
+        let initial = crate::scan::walk_tree_strict(&fs, path).await.unwrap();
+        super::validate_source_checkpoint(&fs, path, &initial)
+            .await
+            .unwrap();
+
+        write(&root, "file.txt", "changed length");
+        assert!(
+            super::validate_source_checkpoint(&fs, path, &initial)
+                .await
+                .is_err()
+        );
+        let updated = crate::scan::walk_tree_strict(&fs, path).await.unwrap();
+        write(&root, "another.txt", "new");
+        assert!(
+            super::validate_source_checkpoint(&fs, path, &updated)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            super::validate_source_checkpoint(&fs, path, &updated)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
