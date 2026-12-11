@@ -1,6 +1,12 @@
 <!-- Ghost FTP by Brendigo -->
 
-## 1.0.2 — 9 December 2026 (development candidate)
+## 1.0.3 — 11 December 2026 (unpublished development candidate)
+
+- Persist the latest loaded editor recovery draft on close, including after undo to a clean buffer. Keep the editor open on persistence failure and serialize close with save.
+- Retain the native asynchronous write gate inside the blocking disk worker across caller cancellation; add a deterministic cancellation regression.
+- Reconcile the sequential version metadata after the published v1.0.2 release. No dependency, branding, user-data or CI gate changes. Exact-head native acceptance remains pending.
+
+## 1.0.2 — 9 December 2026 (development notes; published 10 December 2026 with 19 assets)
 
 - Apply the exact CI rustfmt patch for guarded missing-file downloads; preserve reviewed SHA-256, session/root checks and fresh-review requirements. Native acceptance remains pending.
 
