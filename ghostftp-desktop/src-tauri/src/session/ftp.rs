@@ -712,12 +712,27 @@ fn configure_tls_data_channel(
     stream
 }
 
+/// USER and PASS are line-oriented FTP commands. Preserve ordinary spaces
+/// and Unicode credentials, but reject control bytes before opening a socket.
+/// An empty password remains legal; no secret is included in validation errors.
+fn validate_ftp_auth(user: &str, password: &str) -> Result<()> {
+    anyhow::ensure!(
+        !user.trim().is_empty() && !user.chars().any(|ch| ch.is_ascii_control()),
+        "FTP username is empty or contains a forbidden control character"
+    );
+    anyhow::ensure!(
+        !password.chars().any(|ch| ch.is_ascii_control()),
+        "FTP password contains a forbidden control character"
+    );
+    Ok(())
+}
+
 fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> {
     let host = profile.host.clone();
     let port = profile.port;
-    let username = profile.username.clone();
+    let username = profile.username.as_str();
     let password = match &profile.auth {
-        AuthMethod::Password { password } => password.clone(),
+        AuthMethod::Password { password } => password.as_str(),
         AuthMethod::Key { .. } => {
             return Err(anyhow!(
                 "FTP does not support private-key auth; switch to password"
@@ -734,6 +749,7 @@ fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> 
             ))
         }
     };
+    validate_ftp_auth(username, password)?;
     let want_tls = profile.protocol.eq_ignore_ascii_case("ftps");
     let addr = format!("{host}:{port}");
     let tcp = connect_control_socket(&host, port)?;
@@ -755,14 +771,14 @@ fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> 
             .into_secure(NativeTlsConnector::from(tls_connector), &host)
             .map_err(|e| anyhow!("FTPS AUTH TLS: {e}"))?;
         let mut tls = FtpStreamKind::Tls(secured);
-        login(&mut tls, &username, &password)?;
+        login(&mut tls, username, password)?;
         Ok(tls)
     } else {
         let s =
             FtpStream::connect_with_stream(tcp).with_context(|| format!("FTP connect {addr}"))?;
         let s = configure_plain_data_channel(s, peer_is_ipv6);
         let mut plain = FtpStreamKind::Plain(s);
-        login(&mut plain, &username, &password)?;
+        login(&mut plain, username, password)?;
         Ok(plain)
     }
 }
@@ -874,7 +890,22 @@ fn login(stream: &mut FtpStreamKind, user: &str, password: &str) -> Result<()> {
 
 #[cfg(test)]
 mod ftp_path_validation_regressions {
-    use super::validate_ftp_command_path;
+    use super::{validate_ftp_auth, validate_ftp_command_path};
+
+    #[test]
+    fn authentication_arguments_cannot_add_control_commands_or_leak_secrets() {
+        for control in ['\r', '\n', '\0', '\t', '\u{7f}'] {
+            let user = format!("user{control}NOOP");
+            let password = format!("private-test-value{control}NOOP");
+            assert!(validate_ftp_auth(&user, "valid").is_err());
+            let error = validate_ftp_auth("valid", &password).unwrap_err();
+            assert!(!error.to_string().contains("private-test-value"));
+        }
+        assert!(validate_ftp_auth("", "valid").is_err());
+        assert!(validate_ftp_auth("   ", "valid").is_err());
+        assert!(validate_ftp_auth("anonymous", "").is_ok());
+        assert!(validate_ftp_auth("račun name", "čćž password with spaces").is_ok());
+    }
 
     #[test]
     fn control_characters_cannot_be_file_operands() {
