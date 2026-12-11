@@ -157,7 +157,12 @@ struct EditorDraft {
 }
 
 impl EditorDraft {
-    async fn persist(&self, generation: u64, content: String) -> Result<()> {
+    async fn persist(
+        &self,
+        generation: u64,
+        content: String,
+        hold: impl Send + 'static,
+    ) -> Result<()> {
         anyhow::ensure!(
             generation > 0 && content.len() <= MAX_BUILTIN_EDITOR_BYTES,
             "Invalid editor recovery draft"
@@ -167,6 +172,7 @@ impl EditorDraft {
         // Keep the ordering lock inside the blocking operation. Dropping
         // the IPC future must not unlock an unfinished filesystem write.
         tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             let mut current = state
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Editor draft ordering lock unavailable"))?;
@@ -576,7 +582,7 @@ impl EditManager {
     }
 
     pub async fn write_draft(&self, edit_id: &str, generation: u64, content: String) -> Result<()> {
-        let (draft, maintenance) = {
+        let (draft, maintenance, gate, closing) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(edit_id)
@@ -587,10 +593,20 @@ impl EditManager {
                     .clone()
                     .context("No built-in recovery draft")?,
                 Arc::clone(&session._maintenance),
+                Arc::clone(&session.write_gate),
+                Arc::clone(&session.closing),
             )
         };
-        let _maintenance = maintenance;
-        draft.persist(generation, content).await
+        let guard = gate.lock_owned().await;
+        anyhow::ensure!(
+            !closing.load(Ordering::Acquire),
+            "editing session is closing"
+        );
+        // Keep both the maintenance admission and the session write gate in
+        // the disk worker until the recovery transaction actually completes.
+        draft
+            .persist(generation, content, (maintenance, guard))
+            .await
     }
 
     pub async fn stop(&self, edit_id: &str) -> Result<()> {
@@ -1429,9 +1445,9 @@ mod builtin_editor_integrity_tests {
             path: path.clone(),
             generation: Arc::new(std::sync::Mutex::new(0)),
         };
-        draft.persist(2, "latest".into()).await.unwrap();
-        draft.persist(1, "stale".into()).await.unwrap();
-        assert!(draft.persist(0, "invalid".into()).await.is_err());
+        draft.persist(2, "latest".into(), ()).await.unwrap();
+        draft.persist(1, "stale".into(), ()).await.unwrap();
+        assert!(draft.persist(0, "invalid".into(), ()).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"latest");
         drop(draft);
         assert_eq!(std::fs::read(&path).unwrap(), b"latest");
