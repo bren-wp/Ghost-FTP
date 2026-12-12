@@ -426,7 +426,10 @@ mod ftp_existence_collision_tests {
 
     #[test]
     fn mlsd_hidden_target_requires_a_valid_complete_inventory() {
-        let lines = vec!["type=file; .ENV".to_string(), "type=dir; folder".to_string()];
+        let lines = vec![
+            "type=file; .ENV".to_string(),
+            "type=dir; folder".to_string(),
+        ];
         assert!(mlsd_target_exists("/root", ".env", lines.clone()).unwrap());
         assert!(!mlsd_target_exists("/root", ".other", lines).unwrap());
         for rows in [
