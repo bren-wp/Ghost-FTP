@@ -7337,9 +7337,15 @@ async fn dispatch_upload(
             // A successful RNTO is not sufficient completion evidence. Any
             // failure after entering promotion is uncertain and must not be
             // automatically replayed against the now-visible destination.
-            promote_remote_upload(session, &staging, final_remote, allow_replace, Some(expected))
-                .await
-                .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
+            promote_remote_upload(
+                session,
+                &staging,
+                final_remote,
+                allow_replace,
+                Some(expected),
+            )
+            .await
+            .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
         Session::Object(obj) => {
             mgr.run_object_upload(id, obj.clone(), local, final_remote, app, allow_replace)
