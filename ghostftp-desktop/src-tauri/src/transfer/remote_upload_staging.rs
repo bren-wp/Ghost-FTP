@@ -257,10 +257,7 @@ pub(super) async fn verify_ftp_upload_staging_content(
     verify_ftp_staging_identity(expected, (stored, digest))
 }
 
-fn verify_ftp_staging_identity(
-    expected: (u64, [u8; 32]),
-    observed: (u64, [u8; 32]),
-) -> Result<()> {
+fn verify_ftp_staging_identity(expected: (u64, [u8; 32]), observed: (u64, [u8; 32])) -> Result<()> {
     anyhow::ensure!(
         expected == observed,
         "FTP staged upload SHA-256 or length mismatch; promotion refused"
