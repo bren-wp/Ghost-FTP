@@ -296,7 +296,8 @@ impl ContinuousSyncRecord {
                 (results.copies == 0 || results.copies == copies)
                     && results.deletes <= deletes
                     && (results.deletes == 0 || results.copies == copies)
-                    && (!self.completed || (results.copies == copies && results.deletes == deletes)),
+                    && (!self.completed
+                        || (results.copies == copies && results.deletes == deletes)),
                 "Invalid continuous sync operation acknowledgements"
             );
         }
@@ -1268,9 +1269,7 @@ impl Db {
                 && self
                     .read_continuous_sync_redo(conn, &intent.pair_id)?
                     .is_none()
-                && self
-                    .read_continuous_sync(conn, &intent.pair_id)?
-                    .as_ref()
+                && self.read_continuous_sync(conn, &intent.pair_id)?.as_ref()
                     == Some(&intent.record),
             "Continuous sync live intent no longer matches durable evidence"
         );
@@ -1473,12 +1472,7 @@ impl Db {
             intent.record.results == Some(ContinuousSyncResults { copies, deletes }),
             "Continuous sync operation acknowledgements are incomplete"
         );
-        self.replace_sync_state_snapshot_inner(
-            &intent.pair_id,
-            files,
-            last_synced_ms,
-            Some(intent),
-        )
+        self.replace_sync_state_snapshot_inner(&intent.pair_id, files, last_synced_ms, Some(intent))
     }
 
     fn replace_sync_state_snapshot_inner(
