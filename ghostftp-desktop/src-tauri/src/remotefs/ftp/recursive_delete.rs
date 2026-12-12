@@ -59,7 +59,9 @@ fn parse_recursive_mlsd(parent: &str, lines: Vec<String>) -> Result<Vec<(String,
             .context("FTP MLSD missing fact separator")?;
         anyhow::ensure!(
             !name.is_empty()
-                && !name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\')),
+                && !name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\')),
             "FTP MLSD refused: unsafe entry name"
         );
         let facts = facts
@@ -71,7 +73,9 @@ fn parse_recursive_mlsd(parent: &str, lines: Vec<String>) -> Result<Vec<(String,
             let (key, value) = fact.split_once('=').context("FTP MLSD malformed fact")?;
             anyhow::ensure!(
                 !key.is_empty()
-                    && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
                     && !value.is_empty()
                     && !value.chars().any(|ch| ch.is_control())
                     && seen.insert(key.to_ascii_lowercase()),
@@ -92,7 +96,10 @@ fn parse_recursive_mlsd(parent: &str, lines: Vec<String>) -> Result<Vec<(String,
             !matches!(name, "." | ".."),
             "FTP MLSD refused: ambiguous dot entry"
         );
-        entries.push((format!("{}/{name}", parent.trim_end_matches('/')), is_directory));
+        entries.push((
+            format!("{}/{name}", parent.trim_end_matches('/')),
+            is_directory,
+        ));
     }
     Ok(entries)
 }
@@ -168,8 +175,8 @@ fn collect_recursive_delete_targets(
     mut list_directory: impl FnMut(&str) -> Result<(Vec<String>, bool)>,
 ) -> Result<Vec<(String, bool)>> {
     collect_recursive_delete_entries(root, |directory| {
-        let (lines, includes_dotfiles) = list_directory(directory)
-            .with_context(|| format!("FTP recursive LIST {directory}"))?;
+        let (lines, includes_dotfiles) =
+            list_directory(directory).with_context(|| format!("FTP recursive LIST {directory}"))?;
         parse_complete_list(directory, lines, includes_dotfiles)
     })
 }
@@ -207,7 +214,9 @@ pub(super) async fn delete_recursive(session: Arc<FtpSession>, root: String) -> 
                     Err(error) if matches!(ftp_reply_code(&error), Some(500 | 501 | 502 | 504)) => {
                         Err(IncompleteRecursiveListing.into())
                     }
-                    Err(error) => Err(error).with_context(|| format!("FTP recursive MLSD {directory}")),
+                    Err(error) => {
+                        Err(error).with_context(|| format!("FTP recursive MLSD {directory}"))
+                    }
                 }
             });
             let targets = match inventory {
@@ -250,7 +259,9 @@ mod ftp_recursive_delete_safety_tests {
         let planned = collect_recursive_delete_entries("/root", |path| {
             let lines = match path {
                 "/root" => vec!["type=dir; nested", "type=file;size=1; visible"],
-                "/root/nested" => vec!["type=cdir; .", "type=pdir; ..", "type=file;size=2; .hidden"],
+                "/root/nested" => {
+                    vec!["type=cdir; .", "type=pdir; ..", "type=file;size=2; .hidden"]
+                }
                 _ => panic!("unexpected traversal: {path}"),
             };
             parse_recursive_mlsd(path, lines.into_iter().map(str::to_string).collect())
