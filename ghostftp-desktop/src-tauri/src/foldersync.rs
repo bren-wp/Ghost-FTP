@@ -40,9 +40,8 @@ use crate::AppState;
 const DEFAULT_POLL_SECS: u64 = 60;
 /// Coalesce a burst of local FS events into one reconcile.
 const DEBOUNCE: Duration = Duration::from_millis(700);
-/// Give up waiting on a single reconcile's transfers after this long (they keep
-/// running in the TransferManager; we just stop blocking the pair's status on
-/// them so the next tick can proceed).
+/// Bound each wait. The continuous reconciler retains the admitted IDs on
+/// timeout and refuses to plan again until their completion is verified.
 const TRANSFER_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
 
 fn now_ms() -> i64 {
@@ -593,6 +592,7 @@ impl FolderSync {
         let task = tauri::async_runtime::spawn(async move {
             // A live session for this pair, connected lazily and rebuilt on error.
             let mut session_id = task_session_id.lock().await.take();
+            let mut pending_batch = Vec::new();
             // Reconcile once immediately on start.
             let mut pending = true;
             loop {
@@ -624,7 +624,14 @@ impl FolderSync {
                     }
                 }
                 pending = false;
-                reconcile(&task_app, &task_pair, &task_status, &mut session_id).await;
+                reconcile(
+                    &task_app,
+                    &task_pair,
+                    &task_status,
+                    &mut session_id,
+                    &mut pending_batch,
+                )
+                .await;
                 *task_session_id.lock().await = session_id.clone();
             }
         });
@@ -675,11 +682,12 @@ async fn reconcile(
     pair: &SyncPair,
     status: &Arc<Mutex<RuntimeStatus>>,
     session_id: &mut Option<String>,
+    pending_batch: &mut Vec<String>,
 ) {
     let state = app.state::<AppState>();
     set_state(app, status, PairState::Scanning, |_| {}).await;
 
-    let result = reconcile_inner(app, &state, pair, session_id).await;
+    let result = reconcile_inner(app, &state, pair, session_id, pending_batch).await;
     match result {
         // `Some(warning)` = the reconcile completed, but the Mirror-delete guard
         // held some deletes back. Uploads still happened, so we report success
@@ -698,8 +706,15 @@ async fn reconcile(
             .await;
         }
         Err(e) => {
-            // Drop the session so the next tick reconnects from scratch.
-            *session_id = None;
+            // Keep the session while an admitted batch may still use it.
+            // Otherwise retire it through the manager, not just its ID.
+            if pending_batch.is_empty() {
+                if let Some(id) = session_id.take() {
+                    if let Err(error) = state.sessions.disconnect(&id).await {
+                        tracing::debug!("folder sync session cleanup failed: {error:#}");
+                    }
+                }
+            }
             let msg = format!("{e:#}");
             tracing::warn!("folder sync '{}': {msg}", pair.name);
             set_state(app, status, PairState::Error, move |s| {
@@ -719,7 +734,14 @@ async fn reconcile_inner(
     state: &AppState,
     pair: &SyncPair,
     session_id: &mut Option<String>,
+    pending_batch: &mut Vec<String>,
 ) -> Result<Option<String>> {
+    // A previous enqueue error or timeout may have left live transfers.
+    // Never plan new mutations over an unverified batch.
+    if !pending_batch.is_empty() {
+        let completion = wait_for_transfers(&state.transfers, pending_batch).await;
+        release_verified_batch(pending_batch, completion)?;
+    }
     // Recheck at execution time: a previously configured directory can turn
     // into a symlink or vanish before the next polling/watch reconcile.
     // Never plan Mirror deletions against a redirected or missing local root.
@@ -788,13 +810,20 @@ async fn reconcile_inner(
         return Ok(warning);
     }
 
-    let ids = crate::commands::execute_sync_plan(session, plan, &state.transfers, app)
-        .await
-        .context("executing sync")?;
+    crate::commands::execute_sync_plan_tracked(
+        session,
+        plan,
+        &state.transfers,
+        app,
+        pending_batch,
+    )
+    .await
+    .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
-    wait_for_transfers(&state.transfers, &ids).await?;
+    let completion = wait_for_transfers(&state.transfers, pending_batch).await;
+    release_verified_batch(pending_batch, completion)?;
 
     // The planned source inventory is not evidence that the source stayed
     // unchanged while copies were queued or running. Recheck before advancing
@@ -869,9 +898,17 @@ async fn ensure_session(
     Ok(session)
 }
 
-/// True only if every transfer actually completed (or was deliberately
-/// skipped under the active overwrite policy). A missing ledger record is NOT
-/// success: otherwise the indexed sync claims unchanged data was uploaded.
+/// Keep every admitted ID after failure, including timeouts and missing
+/// evidence. Explicit transfer review/retry may resolve the batch; a later
+/// polling tick must not silently replay its mutations.
+fn release_verified_batch(ids: &mut Vec<String>, completion: Result<()>) -> Result<()> {
+    completion?;
+    ids.clear();
+    Ok(())
+}
+
+/// True only if every transfer actually completed. A missing ledger record
+/// or skipped copy is not evidence that the destination matches the source.
 fn transfer_batch_complete(statuses: &[Option<TransferStatus>]) -> Result<bool> {
     let mut pending = false;
     for status in statuses {
@@ -899,8 +936,8 @@ fn transfer_batch_complete(statuses: &[Option<TransferStatus>]) -> Result<bool> 
 }
 
 /// Wait for all queued work to succeed. Timeout and missing rows are errors,
-/// not successful reconciliations; preserve old index so the next watcher or
-/// poll retries instead of silently losing changed files.
+/// not successful reconciliations. Continuous sync keeps its admitted IDs
+/// until this verification succeeds.
 pub(crate) async fn wait_for_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
@@ -1174,6 +1211,26 @@ mod tests {
         ] {
             assert!(transfer_batch_complete(&[Some(TransferStatus::Done), bad]).is_err());
         }
+    }
+
+    #[test]
+    fn continuous_sync_retains_admitted_batch_until_verified() {
+        let mut ids = vec!["first".to_string(), "second".to_string()];
+        for statuses in [
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Error)],
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Canceled)],
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Skipped)],
+            vec![Some(TransferStatus::Done), None],
+        ] {
+            let completion = transfer_batch_complete(&statuses).map(|_| ());
+            assert!(super::release_verified_batch(&mut ids, completion).is_err());
+            assert_eq!(ids, ["first", "second"]);
+        }
+        let timeout = Err(anyhow::anyhow!("sync transfer wait timed out"));
+        assert!(super::release_verified_batch(&mut ids, timeout).is_err());
+        assert_eq!(ids, ["first", "second"]);
+        super::release_verified_batch(&mut ids, Ok(())).unwrap();
+        assert!(ids.is_empty());
     }
 
     #[test]

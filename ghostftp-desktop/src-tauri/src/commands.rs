@@ -2647,15 +2647,28 @@ pub(crate) async fn execute_sync_plan(
     transfers: &Arc<crate::transfer::TransferManager>,
     app: &AppHandle,
 ) -> anyhow::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    execute_sync_plan_tracked(session, plan, transfers, app, &mut ids).await?;
+    Ok(ids)
+}
+
+/// Retain every admitted transfer even if a later admission or Mirror
+/// operation fails. The continuous reconciler owns this list across polls.
+pub(crate) async fn execute_sync_plan_tracked(
+    session: Arc<Session>,
+    plan: SyncPlan,
+    transfers: &Arc<crate::transfer::TransferManager>,
+    app: &AppHandle,
+    ids: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let _maintenance = transfers.background_admission()?;
+    anyhow::ensure!(ids.is_empty(), "Previous sync batch has not been verified");
     anyhow::ensure!(
         plan.deletes.is_empty() || matches!(plan.strategy, SyncStrategy::Mirror),
         "Only a Mirror plan can delete destination files"
     );
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for_session(&session);
-
-    let mut ids = Vec::new();
 
     for copy in plan.copies {
         let policy = sync_copy_policy(copy.reason);
@@ -2691,7 +2704,7 @@ pub(crate) async fn execute_sync_plan(
     // missing or still-running copy. The same completion predicate is used
     // by the background reconciler before advancing its source index.
     if !plan.deletes.is_empty() {
-        crate::foldersync::wait_for_transfers(transfers, &ids).await?;
+        crate::foldersync::wait_for_transfers(transfers, ids).await?;
         sync::validate_pending_deletes(
             local_fs.as_ref(),
             remote_fs.as_ref(),
@@ -2710,7 +2723,7 @@ pub(crate) async fn execute_sync_plan(
         fs.delete(&d.path, false).await?;
     }
 
-    Ok(ids)
+    Ok(())
 }
 
 fn parent_of(p: &str) -> String {
