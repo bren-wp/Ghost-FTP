@@ -2660,11 +2660,11 @@ pub(crate) async fn execute_sync_plan_tracked(
     transfers: &Arc<crate::transfer::TransferManager>,
     app: &AppHandle,
     ids: &mut Vec<String>,
-    intent: Option<&crate::db::ContinuousSyncIntent>,
+    mut intent: Option<(&crate::db::Db, &mut crate::db::ContinuousSyncIntent)>,
 ) -> anyhow::Result<()> {
     let _maintenance = transfers.background_admission()?;
     anyhow::ensure!(ids.is_empty(), "Previous sync batch has not been verified");
-    if let Some(intent) = intent {
+    if let Some((_, intent)) = intent.as_ref() {
         intent.validate_plan(&session.profile().id, &plan)?;
     }
     anyhow::ensure!(
@@ -2677,8 +2677,8 @@ pub(crate) async fn execute_sync_plan_tracked(
     for (index, copy) in plan.copies.into_iter().enumerate() {
         let policy = sync_copy_policy(copy.reason);
         let dest_parent = parent_of(&copy.destination_path);
-        let id = match intent {
-            Some(intent) => intent.transfer_id(index)?,
+        let id = match intent.as_ref() {
+            Some((_, intent)) => intent.transfer_id(index)?,
             None => Uuid::new_v4().to_string(),
         };
         // Retain the identity before admission can publish or start a worker.
@@ -2721,6 +2721,9 @@ pub(crate) async fn execute_sync_plan_tracked(
     // by the background reconciler before advancing its source index.
     if !plan.deletes.is_empty() {
         crate::foldersync::wait_for_transfers(transfers, ids).await?;
+        if let Some((db, intent)) = intent.as_mut() {
+            db.acknowledge_continuous_sync_copies(intent, ids)?;
+        }
         sync::validate_pending_deletes(
             local_fs.as_ref(),
             remote_fs.as_ref(),
@@ -2731,12 +2734,15 @@ pub(crate) async fn execute_sync_plan_tracked(
         )
         .await?;
     }
-    for d in plan.deletes {
+    for (index, d) in plan.deletes.into_iter().enumerate() {
         let fs: &dyn RemoteFs = match plan.direction {
             SyncDirection::LocalToRemote => remote_fs.as_ref(),
             SyncDirection::RemoteToLocal => local_fs.as_ref(),
         };
         fs.delete(&d.path, false).await?;
+        if let Some((db, intent)) = intent.as_mut() {
+            db.acknowledge_continuous_sync_delete(intent, index)?;
+        }
     }
 
     Ok(())

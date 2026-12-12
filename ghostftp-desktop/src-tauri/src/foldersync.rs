@@ -851,7 +851,7 @@ async fn reconcile_inner(
     }
 
     let digest = continuous_plan_digest(pair, &plan)?;
-    let intent = state
+    let mut intent = state
         .db
         .begin_continuous_sync(&pair.id, &digest, &pair.profile_id, &plan)?;
     crate::commands::execute_sync_plan_tracked(
@@ -860,15 +860,18 @@ async fn reconcile_inner(
         &state.transfers,
         app,
         pending_batch,
-        Some(&intent),
+        Some((&state.db, &mut intent)),
     )
     .await
     .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
-    let completion = wait_for_transfers(&state.transfers, pending_batch).await;
-    release_verified_batch(pending_batch, completion)?;
+    wait_for_transfers(&state.transfers, pending_batch).await?;
+    state
+        .db
+        .acknowledge_continuous_sync_copies(&mut intent, pending_batch)?;
+    pending_batch.clear();
 
     // The planned source inventory is not evidence that the source stayed
     // unchanged while copies were queued or running. Recheck before advancing

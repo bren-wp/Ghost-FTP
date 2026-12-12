@@ -254,6 +254,18 @@ struct ContinuousSyncRecord {
     // Legacy records omit this field and retain their original witness bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<ContinuousSyncManifest>,
+    // Omit for earlier journal formats, including manifest-only generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    results: Option<ContinuousSyncResults>,
+}
+
+/// Acknowledgements refer to the exact authenticated manifest order.
+/// They describe live executor observations, not independent content proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncResults {
+    copies: u64,
+    deletes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,7 +290,28 @@ impl ContinuousSyncRecord {
                 "Invalid continuous sync operation manifest"
             );
         }
+        if let Some(results) = self.results {
+            let (copies, deletes) = self.operation_counts()?;
+            anyhow::ensure!(
+                (results.copies == 0 || results.copies == copies)
+                    && results.deletes <= deletes
+                    && (results.deletes == 0 || results.copies == copies)
+                    && (!self.completed || (results.copies == copies && results.deletes == deletes)),
+                "Invalid continuous sync operation acknowledgements"
+            );
+        }
         Ok(())
+    }
+
+    fn operation_counts(&self) -> Result<(u64, u64)> {
+        let manifest = self
+            .manifest
+            .as_ref()
+            .context("Continuous sync operation manifest is missing")?;
+        Ok((
+            u64::try_from(manifest.plan.copies.len())?,
+            u64::try_from(manifest.plan.deletes.len())?,
+        ))
     }
 
     fn validate_plan(&self, profile_id: &str, plan: &crate::sync::SyncPlan) -> Result<()> {
@@ -1043,6 +1076,8 @@ impl Db {
         // for its completion redo, which must include that digest.
         let limit = if next.completed {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES
+        } else if next.results == Some(ContinuousSyncResults::default()) {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES - 256
         } else {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
@@ -1213,6 +1248,7 @@ impl Db {
             plan_digest: plan_digest.to_string(),
             completed: false,
             copy_count: Some(copy_count),
+            results: manifest.as_ref().map(|_| ContinuousSyncResults::default()),
             manifest,
         };
         self.persist_continuous_sync(pair_id, previous.as_ref(), &record)?;
@@ -1222,8 +1258,83 @@ impl Db {
         })
     }
 
+    /// Called only after the live transfer manager reports Done for every ID.
+    /// Require the entire ordered identity set, not just a successful count.
+    pub(crate) fn acknowledge_continuous_sync_copies(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        ids: &[String],
+    ) -> Result<()> {
+        let (copies, _) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            !intent.record.completed && u64::try_from(ids.len())? == copies,
+            "Incomplete continuous sync copy acknowledgements"
+        );
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(
+                intent.transfer_id(index)? == *id,
+                "Continuous sync copy acknowledgement identity mismatch"
+            );
+        }
+        let mut results = intent
+            .record
+            .results
+            .context("Continuous sync acknowledgement state is missing")?;
+        if results.copies == copies {
+            return Ok(());
+        }
+        results.copies = copies;
+        self.persist_continuous_sync_results(intent, results)
+    }
+
+    /// The caller has just received a successful delete response. Record
+    /// only the next manifest index; an interrupted response remains unknown.
+    pub(crate) fn acknowledge_continuous_sync_delete(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        index: usize,
+    ) -> Result<()> {
+        let (copies, deletes) = intent.record.operation_counts()?;
+        let mut results = intent
+            .record
+            .results
+            .context("Continuous sync acknowledgement state is missing")?;
+        let index = u64::try_from(index)?;
+        anyhow::ensure!(
+            !intent.record.completed
+                && results.copies == copies
+                && results.deletes == index
+                && index < deletes,
+            "Unexpected continuous sync delete acknowledgement"
+        );
+        results.deletes += 1;
+        self.persist_continuous_sync_results(intent, results)
+    }
+
+    fn persist_continuous_sync_results(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        results: ContinuousSyncResults,
+    ) -> Result<()> {
+        self.recover_continuous_sync(&intent.pair_id)?;
+        let record = ContinuousSyncRecord {
+            results: Some(results),
+            ..intent.record.clone()
+        };
+        self.persist_continuous_sync(&intent.pair_id, Some(&intent.record), &record)?;
+        intent.record = record;
+        Ok(())
+    }
+
     pub(crate) fn complete_continuous_sync(&self, intent: ContinuousSyncIntent) -> Result<()> {
         self.recover_continuous_sync(&intent.pair_id)?;
+        if intent.record.manifest.is_some() {
+            let (copies, deletes) = intent.record.operation_counts()?;
+            anyhow::ensure!(
+                intent.record.results == Some(ContinuousSyncResults { copies, deletes }),
+                "Continuous sync operation acknowledgements are incomplete"
+            );
+        }
         let record = ContinuousSyncRecord {
             completed: true,
             ..intent.record.clone()
@@ -4066,7 +4177,7 @@ mod tests {
             preview_session_id: None,
         };
         let db = Db::open(&path).unwrap();
-        let intent = db
+        let mut intent = db
             .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
             .unwrap();
         intent.validate_plan("profile", &plan).unwrap();
@@ -4090,6 +4201,39 @@ mod tests {
             assert_eq!(record.transfer_id(0).unwrap(), id);
             assert!(record.validate_plan("profile", &changed_delete).is_err());
         }
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 0)
+            .is_err());
+        assert!(db
+            .acknowledge_continuous_sync_copies(&mut intent, &[])
+            .is_err());
+        assert!(db
+            .acknowledge_continuous_sync_copies(&mut intent, &["wrong".into()])
+            .is_err());
+        db.acknowledge_continuous_sync_copies(&mut intent, std::slice::from_ref(&id))
+            .unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let record = db.read_continuous_sync(&conn, "pair").unwrap().unwrap();
+            assert_eq!(
+                record.results,
+                Some(ContinuousSyncResults {
+                    copies: 1,
+                    deletes: 0,
+                })
+            );
+        }
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 1)
+            .is_err());
+        db.acknowledge_continuous_sync_delete(&mut intent, 0)
+            .unwrap();
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 0)
+            .is_err());
         db.complete_continuous_sync(intent).unwrap();
         drop(db);
 
@@ -4099,6 +4243,9 @@ mod tests {
             .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
             .unwrap();
         assert_ne!(pending.transfer_id(0).unwrap(), id);
+        // No acknowledgement can be synthesized from a live token alone.
+        assert!(db.complete_continuous_sync(pending).is_err());
+        assert!(db.ensure_continuous_sync_idle("pair").is_err());
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
@@ -4109,7 +4256,6 @@ mod tests {
             .unwrap();
             assert!(db.read_continuous_sync(&conn, "pair").is_err());
         }
-        assert!(db.complete_continuous_sync(pending).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
@@ -4145,6 +4291,7 @@ mod tests {
             completed: false,
             copy_count: None,
             manifest: None,
+            results: None,
         };
         {
             let conn = db.conn.lock().unwrap();
