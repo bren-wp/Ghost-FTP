@@ -1,6 +1,6 @@
 //! Bounded, fail-closed FTP recursive deletion planning and execution.
 
-use super::{list_lines_with_dot_visibility, parse_directory_listing};
+use super::{ftp_reply_code, list_lines_with_dot_visibility, parse_directory_listing};
 use crate::remotefs::FileKind;
 use crate::session::FtpSession;
 use anyhow::{Context, Result};
@@ -14,7 +14,7 @@ struct IncompleteRecursiveListing;
 impl std::fmt::Display for IncompleteRecursiveListing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted",
+            "FTP recursive delete refused: LIST -a and MLSD unsupported; hidden entries may be omitted",
         )
     }
 }
@@ -37,13 +37,89 @@ const FTP_RECURSIVE_DELETE_MAX_ENTRIES: usize = 25_000;
 const FTP_RECURSIVE_DELETE_MAX_DEPTH: usize = 64;
 const FTP_RECURSIVE_DELETE_MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Decode only unambiguous RFC 3659 directory entries. An unknown type,
+/// malformed fact or unsafe basename must abort the complete inventory.
+fn parse_recursive_mlsd(parent: &str, lines: Vec<String>) -> Result<Vec<(String, bool)>> {
+    anyhow::ensure!(
+        lines.len() <= FTP_RECURSIVE_DELETE_MAX_ENTRIES,
+        "FTP MLSD refused: maximum entry count exceeded"
+    );
+    let mut bytes = 0usize;
+    let mut entries = Vec::new();
+    for line in lines {
+        bytes = bytes
+            .checked_add(line.len())
+            .context("FTP MLSD byte count overflow")?;
+        anyhow::ensure!(
+            bytes <= FTP_RECURSIVE_DELETE_MAX_PATH_BYTES,
+            "FTP MLSD refused: response byte limit exceeded"
+        );
+        let (facts, name) = line
+            .split_once(' ')
+            .context("FTP MLSD missing fact separator")?;
+        anyhow::ensure!(
+            !name.is_empty()
+                && !name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\')),
+            "FTP MLSD refused: unsafe entry name"
+        );
+        let facts = facts
+            .strip_suffix(';')
+            .context("FTP MLSD missing fact terminator")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut kind = None;
+        for fact in facts.split(';') {
+            let (key, value) = fact.split_once('=').context("FTP MLSD malformed fact")?;
+            anyhow::ensure!(
+                !key.is_empty()
+                    && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                    && !value.is_empty()
+                    && !value.chars().any(|ch| ch.is_control())
+                    && seen.insert(key.to_ascii_lowercase()),
+                "FTP MLSD refused: invalid or duplicate fact"
+            );
+            if key.eq_ignore_ascii_case("type") {
+                kind = Some(value.to_ascii_lowercase());
+            }
+        }
+        let is_directory = match kind.as_deref() {
+            Some("cdir") if name == "." => continue,
+            Some("pdir") if name == ".." => continue,
+            Some("dir") => true,
+            Some("file") => false,
+            _ => anyhow::bail!("FTP MLSD refused: unsupported entry type"),
+        };
+        anyhow::ensure!(
+            !matches!(name, "." | ".."),
+            "FTP MLSD refused: ambiguous dot entry"
+        );
+        entries.push((format!("{}/{name}", parent.trim_end_matches('/')), is_directory));
+    }
+    Ok(entries)
+}
+
+fn parse_complete_list(
+    parent: &str,
+    lines: Vec<String>,
+    includes_dotfiles: bool,
+) -> Result<Vec<(String, bool)>> {
+    require_complete_listing_for_recursive_delete(includes_dotfiles)?;
+    anyhow::ensure!(
+        lines.len() <= FTP_RECURSIVE_DELETE_MAX_ENTRIES,
+        "FTP recursive delete refused: maximum entry count exceeded"
+    );
+    Ok(parse_directory_listing(parent, lines)?
+        .into_iter()
+        .map(|entry| (entry.path, entry.kind == FileKind::Directory))
+        .collect())
+}
+
 /// Inventory every child before issuing a destructive command. Reuse the
 /// strict LIST parser, reject duplicate paths, and bound traversal resources.
 /// The callback makes the safety gate independently testable without an FTP
 /// daemon; the live adapter supplies protected FTP/FTPS LIST responses.
-fn collect_recursive_delete_targets(
+fn collect_recursive_delete_entries(
     root: &str,
-    mut list_directory: impl FnMut(&str) -> Result<(Vec<String>, bool)>,
+    mut list_directory: impl FnMut(&str) -> Result<Vec<(String, bool)>>,
 ) -> Result<Vec<(String, bool)>> {
     let mut stack = vec![(root.to_string(), 0usize)];
     let mut visited = std::collections::HashSet::new();
@@ -52,41 +128,50 @@ fn collect_recursive_delete_targets(
     let mut total_path_bytes = root.len();
 
     while let Some((directory, depth)) = stack.pop() {
-        let (listing, includes_dotfiles) = list_directory(&directory)
-            .with_context(|| format!("FTP recursive LIST {directory}"))?;
-        require_complete_listing_for_recursive_delete(includes_dotfiles)?;
+        let listing = list_directory(&directory)?;
         anyhow::ensure!(
             listing.len() <= FTP_RECURSIVE_DELETE_MAX_ENTRIES - out.len(),
             "FTP recursive delete refused: maximum entry count exceeded"
         );
-        for entry in parse_directory_listing(&directory, listing)? {
+        for (path, is_directory) in listing {
             anyhow::ensure!(
                 out.len() < FTP_RECURSIVE_DELETE_MAX_ENTRIES,
                 "FTP recursive delete refused: maximum entry count exceeded"
             );
             anyhow::ensure!(
-                visited.insert(entry.path.clone()),
+                visited.insert(path.clone()),
                 "FTP recursive delete refused: duplicate directory entry path"
             );
             total_path_bytes = total_path_bytes
-                .checked_add(entry.path.len())
+                .checked_add(path.len())
                 .context("FTP recursive delete path size overflow")?;
             anyhow::ensure!(
                 total_path_bytes <= FTP_RECURSIVE_DELETE_MAX_PATH_BYTES,
                 "FTP recursive delete refused: path inventory byte limit exceeded"
             );
-            let is_directory = entry.kind == FileKind::Directory;
             if is_directory {
                 anyhow::ensure!(
                     depth < FTP_RECURSIVE_DELETE_MAX_DEPTH,
                     "FTP recursive delete refused: maximum directory depth exceeded"
                 );
-                stack.push((entry.path.clone(), depth + 1));
+                stack.push((path.clone(), depth + 1));
             }
-            out.push((entry.path, is_directory));
+            out.push((path, is_directory));
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+fn collect_recursive_delete_targets(
+    root: &str,
+    mut list_directory: impl FnMut(&str) -> Result<(Vec<String>, bool)>,
+) -> Result<Vec<(String, bool)>> {
+    collect_recursive_delete_entries(root, |directory| {
+        let (lines, includes_dotfiles) = list_directory(directory)
+            .with_context(|| format!("FTP recursive LIST {directory}"))?;
+        parse_complete_list(directory, lines, includes_dotfiles)
+    })
 }
 
 /// Execute only a completed inventory, stopping on the first failure.
@@ -109,8 +194,21 @@ fn execute_recursive_delete_targets(
 pub(super) async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> {
     session
         .with_stream(move |stream| {
-            let inventory = collect_recursive_delete_targets(&root, |directory| {
-                list_lines_with_dot_visibility(stream, directory)
+            let inventory = collect_recursive_delete_entries(&root, |directory| {
+                let (lines, includes_dotfiles) = list_lines_with_dot_visibility(stream, directory)
+                    .with_context(|| format!("FTP recursive LIST {directory}"))?;
+                if includes_dotfiles {
+                    return parse_complete_list(directory, lines, true);
+                }
+                // Bare LIST is never sufficient. MLSD provides a structured
+                // directory inventory on servers that reject LIST -a.
+                match stream.mlsd(directory) {
+                    Ok(lines) => parse_recursive_mlsd(directory, lines),
+                    Err(error) if matches!(ftp_reply_code(&error), Some(500 | 501 | 502 | 504)) => {
+                        Err(IncompleteRecursiveListing.into())
+                    }
+                    Err(error) => Err(error).with_context(|| format!("FTP recursive MLSD {directory}")),
+                }
             });
             let targets = match inventory {
                 // A completed LIST with insufficient visibility is a local
@@ -133,7 +231,8 @@ pub(super) async fn delete_recursive(session: Arc<FtpSession>, root: String) -> 
 #[cfg(test)]
 mod ftp_recursive_delete_safety_tests {
     use super::{
-        collect_recursive_delete_targets, execute_recursive_delete_targets,
+        collect_recursive_delete_entries, collect_recursive_delete_targets,
+        execute_recursive_delete_targets, parse_recursive_mlsd,
         require_complete_listing_for_recursive_delete, IncompleteRecursiveListing,
         FTP_RECURSIVE_DELETE_MAX_ENTRIES,
     };
@@ -144,6 +243,45 @@ mod ftp_recursive_delete_safety_tests {
 
     fn directory(name: &str) -> String {
         format!("04-27-25  09:09AM       <DIR> {name}")
+    }
+
+    #[test]
+    fn mlsd_plans_nested_hidden_files_without_bare_list() {
+        let planned = collect_recursive_delete_entries("/root", |path| {
+            let lines = match path {
+                "/root" => vec!["type=dir; nested", "type=file;size=1; visible"],
+                "/root/nested" => vec!["type=cdir; .", "type=pdir; ..", "type=file;size=2; .hidden"],
+                _ => panic!("unexpected traversal: {path}"),
+            };
+            parse_recursive_mlsd(path, lines.into_iter().map(str::to_string).collect())
+        })
+        .unwrap();
+        assert_eq!(
+            planned,
+            vec![
+                ("/root/nested".to_string(), true),
+                ("/root/visible".to_string(), false),
+                ("/root/nested/.hidden".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn mlsd_rejects_ambiguous_types_names_and_duplicate_facts() {
+        for line in [
+            "type=file; ../escape",
+            "type=dir; ..",
+            "type=file;type=dir; collision",
+            "size=1; missing-type",
+            "type=OS.unix=slink; link",
+            "type=file missing-terminator",
+        ] {
+            assert!(parse_recursive_mlsd("/root", vec![line.to_string()]).is_err());
+        }
+        assert!(collect_recursive_delete_entries("/root", |path| {
+            parse_recursive_mlsd(path, vec!["type=file; duplicate".into(); 2])
+        })
+        .is_err());
     }
 
     #[test]

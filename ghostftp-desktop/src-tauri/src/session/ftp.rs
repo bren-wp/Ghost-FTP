@@ -163,6 +163,13 @@ impl FtpStreamKind {
             Self::Tls(s) => s.list(path).map_err(into_anyhow),
         }
     }
+    pub fn mlsd(&mut self, path: &str) -> Result<Vec<String>> {
+        validate_ftp_command_path(path)?;
+        match self {
+            Self::Plain(s) => s.mlsd(Some(path)).map_err(into_anyhow),
+            Self::Tls(s) => s.mlsd(Some(path)).map_err(into_anyhow),
+        }
+    }
     pub fn noop(&mut self) -> Result<()> {
         match self {
             Self::Plain(s) => s.noop().map_err(into_anyhow),
