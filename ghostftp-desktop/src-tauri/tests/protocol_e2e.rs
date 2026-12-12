@@ -1257,8 +1257,8 @@ async fn ftp_dos_listing_roundtrip(
     Ok(())
 }
 
-/// Real FTP data/control socket case: the server rejects the initial
-/// LIST -a but returns a believable bare LIST omitting a hidden file.
+/// Real FTP data/control socket case: the server rejects LIST -a and MLSD
+/// but returns a believable bare LIST omitting a hidden file.
 /// Recursive deletion must refuse before removing the visible file.
 async fn ftp_rejects_incomplete_recursive_delete(
     port_number: u16,
@@ -1291,7 +1291,7 @@ async fn ftp_rejects_incomplete_recursive_delete(
     let error = fs
         .delete("ghostftp-e2e-safety", true)
         .await
-        .expect_err("recursive FTP delete must reject a bare LIST inventory");
+        .expect_err("recursive FTP delete must reject an incomplete inventory");
     if !format!("{error:#}").contains("hidden entries may be omitted") {
         return Err(anyhow!(
             "recursive delete failed for wrong reason: {error:#}"
