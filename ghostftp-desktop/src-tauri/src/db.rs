@@ -216,6 +216,13 @@ const MIGRATIONS: &[&str] = &[
         payload TEXT NOT NULL,
         proof TEXT NOT NULL
     ) WITHOUT ROWID;",
+    // v18 — authenticate the exact metadata transition before publishing
+    // its independent vault witness. Never replay filesystem operations.
+    "CREATE TABLE continuous_sync_redo (
+        pair_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -241,6 +248,13 @@ struct ContinuousSyncRecord {
     generation: String,
     plan_digest: String,
     completed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncRedo {
+    old_digest: Option<String>,
+    next: ContinuousSyncRecord,
 }
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
@@ -834,16 +848,20 @@ impl Db {
         ))?)
     }
 
-    fn read_continuous_sync(
+    fn continuous_sync_digest(&self, pair_id: &str, payload: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        let evidence = self.continuous_sync_evidence(pair_id, payload)?;
+        Ok(format!("{:x}", Sha256::digest(&evidence)))
+    }
+
+    fn read_continuous_sync_row(
         &self,
         conn: &Connection,
         pair_id: &str,
-    ) -> Result<Option<ContinuousSyncRecord>> {
+    ) -> Result<Option<(ContinuousSyncRecord, String)>> {
         use rusqlite::OptionalExtension;
-        use sha2::{Digest, Sha256};
 
-        let account = self.continuous_sync_account(pair_id)?;
-        let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT payload, proof FROM continuous_sync_journal WHERE pair_id = ?1",
@@ -851,38 +869,114 @@ impl Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match (row, witness) {
-            (None, None) => Ok(None),
-            (Some((payload, proof)), Some(witness)) => {
-                anyhow::ensure!(
-                    payload.len() <= 4096 && proof.len() <= 4096,
-                    "Oversized continuous sync journal"
-                );
-                let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
-                crate::transfer::verify_sync_journal(&evidence, &proof)?;
-                let digest = format!("{:x}", Sha256::digest(&evidence));
-                anyhow::ensure!(
-                    digest == witness,
-                    "Continuous sync journal witness mismatch"
-                );
-                let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
-                uuid::Uuid::parse_str(&record.generation)?;
-                crate::sync::three_way::validate_scope(&record.plan_digest)?;
-                Ok(Some(record))
-            }
-            _ => anyhow::bail!("Continuous sync journal witness or record missing"),
-        }
+        row.map(|(payload, proof)| {
+            anyhow::ensure!(
+                payload.len() <= 4096 && proof.len() <= 4096,
+                "Oversized continuous sync journal"
+            );
+            let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
+            uuid::Uuid::parse_str(&record.generation)?;
+            crate::sync::three_way::validate_scope(&record.plan_digest)?;
+            let digest = self.continuous_sync_digest(pair_id, &payload)?;
+            Ok((record, digest))
+        })
+        .transpose()
     }
 
-    fn write_continuous_sync(
+    fn read_continuous_sync(
         &self,
         conn: &Connection,
         pair_id: &str,
-        record: &ContinuousSyncRecord,
-    ) -> Result<()> {
-        use sha2::{Digest, Sha256};
+    ) -> Result<Option<ContinuousSyncRecord>> {
+        let account = self.continuous_sync_account(pair_id)?;
+        let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        let row = self.read_continuous_sync_row(conn, pair_id)?;
+        anyhow::ensure!(
+            row.as_ref().map(|(_, digest)| digest) == witness.as_ref(),
+            "Continuous sync journal witness mismatch"
+        );
+        Ok(row.map(|(record, _)| record))
+    }
 
-        let payload = serde_json::to_string(record)?;
+    fn continuous_sync_redo_evidence(&self, pair_id: &str, payload: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "ghostftp-continuous-sync-redo-v1",
+            self.recovery_scope()?,
+            pair_id,
+            payload,
+        ))?)
+    }
+
+    fn read_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+    ) -> Result<Option<ContinuousSyncRedo>> {
+        use rusqlite::OptionalExtension;
+
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT payload, proof FROM continuous_sync_redo WHERE pair_id = ?1",
+                [pair_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(payload, proof)| {
+            anyhow::ensure!(
+                payload.len() <= 4096 && proof.len() <= 4096,
+                "Oversized continuous sync redo"
+            );
+            let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
+            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            let redo: ContinuousSyncRedo = serde_json::from_str(&payload)?;
+            uuid::Uuid::parse_str(&redo.next.generation)?;
+            crate::sync::three_way::validate_scope(&redo.next.plan_digest)?;
+            if let Some(old) = &redo.old_digest {
+                crate::sync::three_way::validate_scope(old)?;
+            }
+            Ok(redo)
+        })
+        .transpose()
+    }
+
+    fn prepare_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let row = self.read_continuous_sync_row(conn, pair_id)?;
+        let old_digest = row.map(|(_, digest)| digest);
+        let redo = ContinuousSyncRedo {
+            old_digest,
+            next: next.clone(),
+        };
+        let payload = serde_json::to_string(&redo)?;
+        let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
+        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        conn.execute(
+            "INSERT INTO continuous_sync_redo (pair_id, payload, proof) VALUES (?1, ?2, ?3)",
+            rusqlite::params![pair_id, payload, proof],
+        )?;
+        Ok(())
+    }
+
+    fn apply_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        redo: &ContinuousSyncRedo,
+    ) -> Result<()> {
+        let actual = self
+            .read_continuous_sync_row(conn, pair_id)?
+            .map(|(_, digest)| digest);
+        anyhow::ensure!(
+            actual == redo.old_digest,
+            "Continuous sync redo predecessor mismatch"
+        );
+        let payload = serde_json::to_string(&redo.next)?;
         let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -891,19 +985,86 @@ impl Db {
              ON CONFLICT(pair_id) DO UPDATE SET payload = excluded.payload, proof = excluded.proof",
             rusqlite::params![pair_id, payload, proof],
         )?;
-        let account = self.continuous_sync_account(pair_id)?;
-        let digest = format!("{:x}", Sha256::digest(&evidence));
-        // A crash between the vault write and SQLite commit is a mismatch,
-        // never permission to replay. Do not roll back the vault witness.
-        self.write_sync_witness(&account, &digest)?;
         anyhow::ensure!(
-            self.read_continuous_sync(conn, pair_id)?.as_ref() == Some(record),
+            self.read_continuous_sync(conn, pair_id)?.as_ref() == Some(&redo.next),
             "Continuous sync journal readback failed"
         );
+        let removed = conn.execute(
+            "DELETE FROM continuous_sync_redo WHERE pair_id = ?1",
+            [pair_id],
+        )?;
+        anyhow::ensure!(removed == 1, "Continuous sync redo disappeared");
+        Ok(())
+    }
+
+    // Only the authenticated metadata transition is recovered. A pending
+    // generation remains pending: no live execution token is reconstructed.
+    fn recover_continuous_sync(&self, pair_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(redo) = self.read_continuous_sync_redo(&tx, pair_id)? else {
+            return Ok(());
+        };
+        let account = self.continuous_sync_account(pair_id)?;
+        let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        let next_digest =
+            self.continuous_sync_digest(pair_id, &serde_json::to_string(&redo.next)?)?;
+        anyhow::ensure!(
+            redo.old_digest.as_deref() != Some(next_digest.as_str()),
+            "Continuous sync redo is not a transition"
+        );
+        if witness == redo.old_digest {
+            self.read_continuous_sync(&tx, pair_id)?;
+            tx.execute(
+                "DELETE FROM continuous_sync_redo WHERE pair_id = ?1",
+                [pair_id],
+            )?;
+        } else {
+            anyhow::ensure!(
+                witness.as_deref() == Some(next_digest.as_str()),
+                "Continuous sync redo witness mismatch"
+            );
+            self.apply_continuous_sync_redo(&tx, pair_id, &redo)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn persist_continuous_sync(
+        &self,
+        pair_id: &str,
+        expected: Option<&ContinuousSyncRecord>,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
+            "Continuous sync predecessor changed"
+        );
+        self.prepare_continuous_sync_redo(&tx, pair_id, next)?;
+        tx.commit()?;
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let redo = self
+            .read_continuous_sync_redo(&tx, pair_id)?
+            .context("Continuous sync redo was interrupted")?;
+        anyhow::ensure!(
+            &redo.next == next && self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
+            "Continuous sync redo changed"
+        );
+        let digest = self.continuous_sync_digest(pair_id, &serde_json::to_string(next)?)?;
+        let account = self.continuous_sync_account(pair_id)?;
+        self.write_sync_witness(&account, &digest)?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("continuous-sync-witness-before-commit");
+        self.apply_continuous_sync_redo(&tx, pair_id, &redo)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub(crate) fn ensure_continuous_sync_idle(&self, pair_id: &str) -> Result<()> {
+        self.recover_continuous_sync(pair_id)?;
         let conn = self.conn.lock().unwrap();
         anyhow::ensure!(
             self.read_continuous_sync(&conn, pair_id)?
@@ -919,11 +1080,13 @@ impl Db {
         plan_digest: &str,
     ) -> Result<ContinuousSyncIntent> {
         crate::sync::three_way::validate_scope(plan_digest)?;
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.recover_continuous_sync(pair_id)?;
+        let previous = {
+            let conn = self.conn.lock().unwrap();
+            self.read_continuous_sync(&conn, pair_id)?
+        };
         anyhow::ensure!(
-            self.read_continuous_sync(&tx, pair_id)?
-                .is_none_or(|record| record.completed),
+            previous.as_ref().is_none_or(|record| record.completed),
             "Previous continuous sync journal remains unresolved"
         );
         let record = ContinuousSyncRecord {
@@ -931,8 +1094,7 @@ impl Db {
             plan_digest: plan_digest.to_string(),
             completed: false,
         };
-        self.write_continuous_sync(&tx, pair_id, &record)?;
-        tx.commit()?;
+        self.persist_continuous_sync(pair_id, previous.as_ref(), &record)?;
         Ok(ContinuousSyncIntent {
             pair_id: pair_id.to_string(),
             record,
@@ -940,19 +1102,12 @@ impl Db {
     }
 
     pub(crate) fn complete_continuous_sync(&self, intent: ContinuousSyncIntent) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        anyhow::ensure!(
-            self.read_continuous_sync(&tx, &intent.pair_id)?.as_ref() == Some(&intent.record),
-            "Continuous sync completion does not match the live intent"
-        );
+        self.recover_continuous_sync(&intent.pair_id)?;
         let record = ContinuousSyncRecord {
             completed: true,
-            ..intent.record
+            ..intent.record.clone()
         };
-        self.write_continuous_sync(&tx, &intent.pair_id, &record)?;
-        tx.commit()?;
-        Ok(())
+        self.persist_continuous_sync(&intent.pair_id, Some(&intent.record), &record)
     }
 
     /// Load every remembered file for a pair, keyed by relative path.
@@ -3750,6 +3905,47 @@ mod tests {
         assert!(!db.terminal_journal_contains("a").unwrap());
         assert_eq!(db.transfer_ledger_list().unwrap()[0].1, "terminal");
         assert!(db.terminal_journal_commit("a", "terminal").is_err());
+    }
+
+    #[test]
+    fn continuous_sync_redo_recovers_only_witnessed_metadata() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-continuous-redo-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let db = Db::open(&path).unwrap();
+        let next = ContinuousSyncRecord {
+            generation: uuid::Uuid::new_v4().to_string(),
+            plan_digest: "a".repeat(64),
+            completed: false,
+        };
+        {
+            let conn = db.conn.lock().unwrap();
+            db.prepare_continuous_sync_redo(&conn, "unarmed", &next)
+                .unwrap();
+            db.prepare_continuous_sync_redo(&conn, "armed", &next)
+                .unwrap();
+        }
+        let account = db.continuous_sync_account("armed").unwrap();
+        let digest = db
+            .continuous_sync_digest("armed", &serde_json::to_string(&next).unwrap())
+            .unwrap();
+        db.write_sync_witness(&account, &digest).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.ensure_continuous_sync_idle("unarmed").unwrap();
+        assert!(db.ensure_continuous_sync_idle("armed").is_err());
+        {
+            let conn = db.conn.lock().unwrap();
+            assert!(db.read_continuous_sync_redo(&conn, "armed").unwrap().is_none());
+            assert_eq!(db.read_continuous_sync(&conn, "armed").unwrap(), Some(next));
+        }
+        assert!(db.begin_continuous_sync("armed", &"b".repeat(64)).is_err());
+
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
