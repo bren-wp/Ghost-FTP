@@ -999,18 +999,20 @@ impl Db {
     ) -> Result<Option<(ContinuousSyncRecord, String)>> {
         use rusqlite::OptionalExtension;
 
-        let row: Option<(String, String)> = conn
+        // Reject oversized fields before copying their contents into Rust.
+        // A present but invalid row must never be treated as an absent row.
+        let row: Option<(Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT payload, proof FROM continuous_sync_journal WHERE pair_id = ?1",
-                [pair_id],
+                "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END,
+                        CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                 FROM continuous_sync_journal WHERE pair_id = ?1",
+                rusqlite::params![pair_id, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         row.map(|(payload, proof)| {
-            anyhow::ensure!(
-                payload.len() <= MAX_CONTINUOUS_SYNC_RECORD_BYTES && proof.len() <= 4096,
-                "Oversized continuous sync journal"
-            );
+            let payload = payload.context("Oversized or missing continuous sync journal payload")?;
+            let proof = proof.context("Oversized or missing continuous sync journal proof")?;
             let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
             let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
@@ -1052,18 +1054,20 @@ impl Db {
     ) -> Result<Option<ContinuousSyncRedo>> {
         use rusqlite::OptionalExtension;
 
-        let row: Option<(String, String)> = conn
+        // Reject oversized fields before copying their contents into Rust.
+        // A present but invalid row must never be treated as an absent row.
+        let row: Option<(Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT payload, proof FROM continuous_sync_redo WHERE pair_id = ?1",
-                [pair_id],
+                "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END,
+                        CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                 FROM continuous_sync_redo WHERE pair_id = ?1",
+                rusqlite::params![pair_id, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         row.map(|(payload, proof)| {
-            anyhow::ensure!(
-                payload.len() <= MAX_CONTINUOUS_SYNC_RECORD_BYTES && proof.len() <= 4096,
-                "Oversized continuous sync redo"
-            );
+            let payload = payload.context("Oversized or missing continuous sync redo payload")?;
+            let proof = proof.context("Oversized or missing continuous sync redo proof")?;
             let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
             let redo: ContinuousSyncRedo = serde_json::from_str(&payload)?;
@@ -1346,7 +1350,7 @@ impl Db {
                 "Continuous sync copy acknowledgement identity mismatch"
             );
         }
-        if !observed.iter().zip(done).any(|(old, new)| !old && *new) {
+        if !observed.iter().zip(done).any(|(old, new)| !*old && *new) {
             return Ok(());
         }
         let mut record = intent.record.clone();
@@ -1363,13 +1367,27 @@ impl Db {
     }
 
     /// The live manager must report Done for the entire ordered identity set.
-    /// Recheck durable evidence even when all observations already exist.
+    /// This final check cannot manufacture missing observations.
     pub(crate) fn acknowledge_continuous_sync_copies(
         &self,
-        intent: &mut ContinuousSyncIntent,
+        intent: &ContinuousSyncIntent,
         ids: &[String],
     ) -> Result<()> {
-        self.observe_continuous_sync_copies(intent, ids, &vec![true; ids.len()])?;
+        let (copies, _) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            u64::try_from(ids.len())? == copies
+                && intent.record.results.is_some_and(|results| results.copies == copies)
+                && intent.record.copy_observations.as_ref().is_some_and(|observations| {
+                    observations.len() == ids.len() && observations.iter().all(|done| *done)
+                }),
+            "Incomplete continuous sync copy acknowledgements"
+        );
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(
+                intent.transfer_id(index)? == *id,
+                "Continuous sync copy acknowledgement identity mismatch"
+            );
+        }
         let conn = self.conn.lock().unwrap();
         self.verify_live_continuous_sync(&conn, intent)
     }
@@ -4356,15 +4374,23 @@ mod tests {
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());
         assert!(db
-            .acknowledge_continuous_sync_copies(&mut intent, &[])
+            .acknowledge_continuous_sync_copies(&intent, &[])
             .is_err());
         assert!(db
-            .acknowledge_continuous_sync_copies(&mut intent, &["wrong".into()])
+            .acknowledge_continuous_sync_copies(&intent, &["wrong".into()])
             .is_err());
         db.observe_continuous_sync_copies(&mut intent, &ids, &[false, false])
             .unwrap();
         assert_eq!(intent.record.copy_observations, Some(vec![false, true]));
-        db.acknowledge_continuous_sync_copies(&mut intent, &ids)
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, &ids)
+            .is_err());
+        db.observe_continuous_sync_copies(&mut intent, &ids, &[true, true])
+            .unwrap();
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, &[second.clone(), id.clone()])
+            .is_err());
+        db.acknowledge_continuous_sync_copies(&intent, &ids)
             .unwrap();
         assert!(db.verify_continuous_sync_admission(&intent).is_err());
         assert!(db
@@ -4412,7 +4438,28 @@ mod tests {
             .is_err());
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
         {
-            let conn = db.conn.lock().unwrap();
+            let mut conn = db.conn.lock().unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE continuous_sync_journal SET proof = ?1 WHERE pair_id = 'pair'",
+                    ["x".repeat(4097)],
+                )
+                .unwrap();
+                assert!(db.read_continuous_sync(&tx, "pair").is_err());
+                tx.rollback().unwrap();
+            }
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE continuous_sync_journal SET payload = replace(payload, ?1, ?2)
+                     WHERE pair_id = 'pair'",
+                    ["[false,false]", "[true,true]"],
+                )
+                .unwrap();
+                assert!(db.read_continuous_sync(&tx, "pair").is_err());
+                tx.rollback().unwrap();
+            }
             conn.execute(
                 "UPDATE continuous_sync_journal SET payload = replace(payload, ?1, ?2)
                  WHERE pair_id = 'pair'",
