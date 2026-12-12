@@ -344,6 +344,28 @@ pub(crate) fn resolve_restorations(
     Ok(resolved)
 }
 
+/// Reject an incomplete decision map before any transfer can be admitted.
+/// Individual direction checks below still reject invalid or stale entries.
+fn validate_decision_coverage(
+    decisions: &BTreeMap<String, Decision>,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<()> {
+    for (path, node) in local {
+        anyhow::ensure!(
+            remote.get(path) == Some(node) || decisions.contains_key(path),
+            "Incomplete synchronization decision map"
+        );
+    }
+    for path in remote.keys() {
+        anyhow::ensure!(
+            local.contains_key(path) || decisions.contains_key(path),
+            "Incomplete synchronization decision map"
+        );
+    }
+    Ok(())
+}
+
 /// Only a bounded, flat batch of genuinely absent local regular files is
 /// executable. A modification, deletion, directory, alias or conflict must
 /// not be silently treated as an addition.
@@ -356,6 +378,7 @@ pub fn missing_download_paths(
         !decisions.is_empty() && decisions.len() <= 32,
         "Select a comparison with one to 32 missing local files"
     );
+    validate_decision_coverage(decisions, local, remote)?;
     let mut names = BTreeSet::new();
     for path in remote.keys().chain(local.keys()) {
         if !path.contains('/') {
@@ -401,6 +424,7 @@ pub(crate) fn missing_bidirectional_plan(
         !decisions.is_empty() && decisions.len() <= 32,
         "Select a comparison with one to 32 missing files"
     );
+    validate_decision_coverage(decisions, local, remote)?;
     let mut names = BTreeSet::new();
     let mut expected = local.clone();
     for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
@@ -647,6 +671,29 @@ mod tests {
         )]);
         let decisions = compare(None, &oversized, &deleted).unwrap();
         assert!(missing_bidirectional_plan(&decisions, &oversized, &deleted).is_err());
+    }
+
+    #[test]
+    fn incomplete_decision_maps_cannot_admit_partial_batches() {
+        let local = Snapshot::new();
+        let remote = Snapshot::from([
+            ("first.txt".into(), file(b"first")),
+            ("second.txt".into(), file(b"second")),
+        ]);
+        let mut decisions = compare(None, &local, &remote).unwrap();
+        assert!(missing_download_paths(&decisions, &local, &remote).is_ok());
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_ok());
+        decisions.remove("second.txt");
+        assert!(missing_download_paths(&decisions, &local, &remote).is_err());
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_err());
+
+        let local = Snapshot::from([("local.txt".into(), file(b"local"))]);
+        let remote = Snapshot::from([("remote.txt".into(), file(b"remote"))]);
+        let mut decisions = compare(None, &local, &remote).unwrap();
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_ok());
+        decisions.remove("local.txt");
+        assert!(missing_download_paths(&decisions, &local, &remote).is_err());
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_err());
     }
 
     #[test]
