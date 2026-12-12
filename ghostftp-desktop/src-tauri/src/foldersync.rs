@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 use crate::sync::{SyncDirection, SyncPlan, SyncStrategy};
 use crate::transfer::TransferStatus;
@@ -40,9 +40,8 @@ use crate::AppState;
 const DEFAULT_POLL_SECS: u64 = 60;
 /// Coalesce a burst of local FS events into one reconcile.
 const DEBOUNCE: Duration = Duration::from_millis(700);
-/// Give up waiting on a single reconcile's transfers after this long (they keep
-/// running in the TransferManager; we just stop blocking the pair's status on
-/// them so the next tick can proceed).
+/// Bound each wait. The continuous reconciler retains the admitted IDs on
+/// timeout and refuses to plan again until their completion is verified.
 const TRANSFER_WAIT_CAP: Duration = Duration::from_secs(30 * 60);
 
 fn now_ms() -> i64 {
@@ -173,12 +172,15 @@ struct Running {
     /// Session created for this background pair. Shared with stop_pair so an
     /// aborted reconcile cannot strand a hidden live connection.
     session_id: Arc<Mutex<Option<String>>>,
+    /// Held for the entire reconcile, including session publication.
+    batch: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct FolderSync {
     db: Arc<crate::db::Db>,
     settings: Mutex<Settings>,
     running: Mutex<HashMap<String, Running>>,
+    lifecycle: Mutex<()>,
 }
 
 /// Read the single SQLite source of truth, migrating the old JSON snapshot
@@ -241,6 +243,7 @@ impl FolderSync {
             db,
             settings: Mutex::new(settings),
             running: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -256,6 +259,7 @@ impl FolderSync {
         let Ok(_maintenance) = app.state::<AppState>().transfers.background_admission() else {
             return;
         };
+        let _lifecycle = self.lifecycle.lock().await;
         let pairs = self.settings.lock().await.pairs.clone();
         for p in pairs.into_iter().filter(|p| p.enabled) {
             if let Err(e) = self.start_pair(&app, &p).await {
@@ -441,6 +445,9 @@ impl FolderSync {
                 "On-demand folders are unavailable on this Windows installation"
             );
         }
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(&pair.id).await?;
+        self.db.ensure_continuous_sync_idle(&pair.id)?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -463,6 +470,9 @@ impl FolderSync {
 
     pub async fn remove(&self, app: &AppHandle, id: &str) -> Result<()> {
         let _maintenance = app.state::<AppState>().transfers.background_admission()?;
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(id).await?;
+        self.db.ensure_continuous_sync_idle(id)?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -480,6 +490,8 @@ impl FolderSync {
 
     pub async fn set_enabled(&self, app: &AppHandle, id: &str, enabled: bool) -> Result<()> {
         let _maintenance = app.state::<AppState>().transfers.background_admission()?;
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(id).await?;
         let pair = {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -531,12 +543,21 @@ impl FolderSync {
         }
     }
 
+    // Call before persisting a configuration change, and keep the returned
+    // guard until the old worker has been joined. Never abort an active
+    // reconcile or discard a batch whose completion is unknown.
+    async fn idle_pair(&self, id: &str) -> Result<Option<OwnedMutexGuard<Vec<String>>>> {
+        let batch = self.running.lock().await.get(id).map(|r| r.batch.clone());
+        batch.map(try_idle_batch).transpose()
+    }
+
     async fn stop_pair(&self, app: &AppHandle, id: &str) {
         if let Some(r) = self.running.lock().await.remove(id) {
             app.state::<AppState>()
                 .transfers
                 .note_aborted_background_work();
             r.task.abort();
+            let _ = r.task.await;
             if let Some(session_id) = r.session_id.lock().await.take() {
                 let state = app.state::<AppState>();
                 if let Err(error) = state.sessions.disconnect(&session_id).await {
@@ -589,6 +610,8 @@ impl FolderSync {
         let task_status = status.clone();
         let session_id = Arc::new(Mutex::new(None));
         let task_session_id = session_id.clone();
+        let batch = Arc::new(Mutex::new(Vec::new()));
+        let task_batch = batch.clone();
         let poll = Duration::from_secs(pair.poll_interval_secs.max(1));
         let task = tauri::async_runtime::spawn(async move {
             // A live session for this pair, connected lazily and rebuilt on error.
@@ -624,7 +647,15 @@ impl FolderSync {
                     }
                 }
                 pending = false;
-                reconcile(&task_app, &task_pair, &task_status, &mut session_id).await;
+                let mut pending_batch = task_batch.lock().await;
+                reconcile(
+                    &task_app,
+                    &task_pair,
+                    &task_status,
+                    &mut session_id,
+                    &mut pending_batch,
+                )
+                .await;
                 *task_session_id.lock().await = session_id.clone();
             }
         });
@@ -637,10 +668,22 @@ impl FolderSync {
                 _watcher: watcher,
                 status,
                 session_id,
+                batch,
             },
         );
         Ok(())
     }
+}
+
+fn try_idle_batch(batch: Arc<Mutex<Vec<String>>>) -> Result<OwnedMutexGuard<Vec<String>>> {
+    let guard = batch
+        .try_lock_owned()
+        .map_err(|_| anyhow::anyhow!("Wait for the current folder sync operation to finish"))?;
+    anyhow::ensure!(
+        guard.is_empty(),
+        "Folder sync has an unverified transfer batch; review its transfers before changing the pair"
+    );
+    Ok(guard)
 }
 
 /// Build a recursive filesystem watcher. Queue capacity is one: editor saves
@@ -675,11 +718,12 @@ async fn reconcile(
     pair: &SyncPair,
     status: &Arc<Mutex<RuntimeStatus>>,
     session_id: &mut Option<String>,
+    pending_batch: &mut Vec<String>,
 ) {
     let state = app.state::<AppState>();
     set_state(app, status, PairState::Scanning, |_| {}).await;
 
-    let result = reconcile_inner(app, &state, pair, session_id).await;
+    let result = reconcile_inner(app, &state, pair, session_id, pending_batch).await;
     match result {
         // `Some(warning)` = the reconcile completed, but the Mirror-delete guard
         // held some deletes back. Uploads still happened, so we report success
@@ -698,8 +742,15 @@ async fn reconcile(
             .await;
         }
         Err(e) => {
-            // Drop the session so the next tick reconnects from scratch.
-            *session_id = None;
+            // Keep the session while an admitted batch may still use it.
+            // Otherwise retire it through the manager, not just its ID.
+            if pending_batch.is_empty() {
+                if let Some(id) = session_id.take() {
+                    if let Err(error) = state.sessions.disconnect(&id).await {
+                        tracing::debug!("folder sync session cleanup failed: {error:#}");
+                    }
+                }
+            }
             let msg = format!("{e:#}");
             tracing::warn!("folder sync '{}': {msg}", pair.name);
             set_state(app, status, PairState::Error, move |s| {
@@ -719,7 +770,18 @@ async fn reconcile_inner(
     state: &AppState,
     pair: &SyncPair,
     session_id: &mut Option<String>,
+    pending_batch: &mut Vec<String>,
 ) -> Result<Option<String>> {
+    // A previous enqueue error or timeout may have left live transfers.
+    // Never plan new mutations over an unverified batch.
+    if !pending_batch.is_empty() {
+        let completion = wait_for_transfers(&state.transfers, pending_batch).await;
+        release_verified_batch(pending_batch, completion)?;
+    }
+    // The persistent witness is checked even when no in-memory batch exists.
+    // Never use a fresh scan to silently authorize replay of an interrupted
+    // generation whose individual operations have not yet been resolved.
+    state.db.ensure_continuous_sync_idle(&pair.id)?;
     // Recheck at execution time: a previously configured directory can turn
     // into a symlink or vanish before the next polling/watch reconcile.
     // Never plan Mirror deletions against a redirected or missing local root.
@@ -740,10 +802,11 @@ async fn reconcile_inner(
 
     // The index tracks the *source* side (authoritative for one-way sync); its
     // change signal comes from that backend's capabilities.
-    let source_signal = match pair.direction {
-        SyncDirection::LocalToRemote => local_fs.capabilities().change_signal,
-        SyncDirection::RemoteToLocal => remote_fs.capabilities().change_signal,
+    let (source_fs, source_root): (&dyn crate::remotefs::RemoteFs, &str) = match pair.direction {
+        SyncDirection::LocalToRemote => (local_fs.as_ref(), pair.local_root.as_str()),
+        SyncDirection::RemoteToLocal => (remote_fs.as_ref(), pair.remote_root.as_str()),
     };
+    let source_signal = source_fs.capabilities().change_signal;
     // Refuse to plan against an invented empty index when SQLite is locked,
     // damaged, or inaccessible. Especially important in Mirror mode: a false
     // empty history can convert a temporary I/O fault into destructive work.
@@ -769,11 +832,7 @@ async fn reconcile_inner(
     // *before* trusting the diff's delete set (see `apply_safety`). Skip the
     // extra listing for Additive, which never deletes.
     let source_available = if matches!(pair.strategy, SyncStrategy::Mirror) {
-        let (src_fs, src_root): (&dyn crate::remotefs::RemoteFs, &str) = match pair.direction {
-            SyncDirection::LocalToRemote => (local_fs.as_ref(), pair.local_root.as_str()),
-            SyncDirection::RemoteToLocal => (remote_fs.as_ref(), pair.remote_root.as_str()),
-        };
-        matches!(src_fs.list_dir(src_root).await, Ok(e) if !e.is_empty())
+        matches!(source_fs.list_dir(source_root).await, Ok(e) if !e.is_empty())
     } else {
         true
     };
@@ -785,26 +844,61 @@ async fn reconcile_inner(
         // seeds the index (later same-size edits become detectable) and a delete
         // prunes its row.
         if warning.is_none() {
+            validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
             snapshot_index(&state.db, &pair.id, &source_tree)?;
         }
         return Ok(warning);
     }
 
-    let ids = crate::commands::execute_sync_plan(session, plan, &state.transfers, app)
+    let digest = continuous_plan_digest(pair, &plan)?;
+    let intent = state.db.begin_continuous_sync(&pair.id, &digest)?;
+    crate::commands::execute_sync_plan_tracked(session, plan, &state.transfers, app, pending_batch)
         .await
         .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
-    wait_for_transfers(&state.transfers, &ids).await?;
+    let completion = wait_for_transfers(&state.transfers, pending_batch).await;
+    release_verified_batch(pending_batch, completion)?;
 
-    // Record what the source looks like now, so the next reconcile compares
-    // against reality rather than re-uploading (resume) and catches in-place
-    // edits the live size/mtime diff would miss.
+    // The planned source inventory is not evidence that the source stayed
+    // unchanged while copies were queued or running. Recheck before advancing
+    // history, and retain the previous checkpoint if the source drifted.
     if warning.is_none() {
+        validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
         snapshot_index(&state.db, &pair.id, &source_tree)?;
     }
+    state.db.complete_continuous_sync(intent)?;
     Ok(warning)
+}
+
+/// Hash the exact reviewed mutation set without constructing a second copy
+/// of the potentially large serialized plan. This is intent identity, not
+/// proof that any destination file has the expected contents.
+fn continuous_plan_digest(pair: &SyncPair, plan: &SyncPlan) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut sink = crate::diff::HashSink(Sha256::new());
+    serde_json::to_writer(&mut sink, &("ghostftp-continuous-plan-v1", pair, plan))?;
+    Ok(format!("{:x}", sink.0.finalize()))
+}
+
+/// Re-scan strictly: partial listings, source additions/removals and changed
+/// metadata cannot advance the one-way source checkpoint. This is a freshness
+/// guard, not a byte-level destination acknowledgement.
+async fn validate_source_checkpoint(
+    source: &dyn crate::remotefs::RemoteFs,
+    root: &str,
+    planned: &crate::scan::ScanTree,
+) -> Result<()> {
+    let current = crate::scan::walk_tree_strict(source, root)
+        .await
+        .context("rechecking sync source before checkpoint")?;
+    anyhow::ensure!(
+        planned == &current,
+        "Sync source changed during reconciliation; source index was not advanced"
+    );
+    Ok(())
 }
 
 /// Store one consistent per-pair snapshot, or leave the previous SQLite rows
@@ -852,9 +946,17 @@ async fn ensure_session(
     Ok(session)
 }
 
-/// True only if every transfer actually completed (or was deliberately
-/// skipped under the active overwrite policy). A missing ledger record is NOT
-/// success: otherwise the indexed sync claims unchanged data was uploaded.
+/// Keep every admitted ID after failure, including timeouts and missing
+/// evidence. Explicit transfer review/retry may resolve the batch; a later
+/// polling tick must not silently replay its mutations.
+fn release_verified_batch(ids: &mut Vec<String>, completion: Result<()>) -> Result<()> {
+    completion?;
+    ids.clear();
+    Ok(())
+}
+
+/// True only if every transfer actually completed. A missing ledger record
+/// or skipped copy is not evidence that the destination matches the source.
 fn transfer_batch_complete(statuses: &[Option<TransferStatus>]) -> Result<bool> {
     let mut pending = false;
     for status in statuses {
@@ -882,8 +984,8 @@ fn transfer_batch_complete(statuses: &[Option<TransferStatus>]) -> Result<bool> 
 }
 
 /// Wait for all queued work to succeed. Timeout and missing rows are errors,
-/// not successful reconciliations; preserve old index so the next watcher or
-/// poll retries instead of silently losing changed files.
+/// not successful reconciliations. Continuous sync keeps its admitted IDs
+/// until this verification succeeds.
 pub(crate) async fn wait_for_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
@@ -1108,6 +1210,32 @@ mod tests {
         is_excluded(rel, &pats)
     }
 
+    #[tokio::test]
+    async fn source_checkpoint_rejects_drift_and_missing_root() {
+        let root = scratch("source-checkpoint");
+        write(&root, "file.txt", "original");
+        let fs = crate::remotefs::local::LocalFs;
+        let path = root.to_str().unwrap();
+        let initial = crate::scan::walk_tree_strict(&fs, path).await.unwrap();
+        super::validate_source_checkpoint(&fs, path, &initial)
+            .await
+            .unwrap();
+
+        write(&root, "file.txt", "changed length");
+        assert!(super::validate_source_checkpoint(&fs, path, &initial)
+            .await
+            .is_err());
+        let updated = crate::scan::walk_tree_strict(&fs, path).await.unwrap();
+        write(&root, "another.txt", "new");
+        assert!(super::validate_source_checkpoint(&fs, path, &updated)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(super::validate_source_checkpoint(&fs, path, &updated)
+            .await
+            .is_err());
+    }
+
     #[test]
     fn continuous_sync_does_not_advance_index_for_failed_or_missing_work() {
         assert!(transfer_batch_complete(&[]).unwrap());
@@ -1131,6 +1259,43 @@ mod tests {
         ] {
             assert!(transfer_batch_complete(&[Some(TransferStatus::Done), bad]).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn pair_changes_require_idle_and_verified_worker() {
+        let batch = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let active = batch.lock().await;
+        assert!(super::try_idle_batch(batch.clone()).is_err());
+        drop(active);
+
+        batch.lock().await.push("unverified".to_string());
+        assert!(super::try_idle_batch(batch.clone()).is_err());
+        batch.lock().await.clear();
+
+        let idle = super::try_idle_batch(batch.clone()).unwrap();
+        assert!(batch.try_lock().is_err());
+        drop(idle);
+        assert!(batch.try_lock().is_ok());
+    }
+
+    #[test]
+    fn continuous_sync_retains_admitted_batch_until_verified() {
+        let mut ids = vec!["first".to_string(), "second".to_string()];
+        for statuses in [
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Error)],
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Canceled)],
+            vec![Some(TransferStatus::Done), Some(TransferStatus::Skipped)],
+            vec![Some(TransferStatus::Done), None],
+        ] {
+            let completion = transfer_batch_complete(&statuses).map(|_| ());
+            assert!(super::release_verified_batch(&mut ids, completion).is_err());
+            assert_eq!(ids, ["first", "second"]);
+        }
+        let timeout = Err(anyhow::anyhow!("sync transfer wait timed out"));
+        assert!(super::release_verified_batch(&mut ids, timeout).is_err());
+        assert_eq!(ids, ["first", "second"]);
+        super::release_verified_batch(&mut ids, Ok(())).unwrap();
+        assert!(ids.is_empty());
     }
 
     #[test]

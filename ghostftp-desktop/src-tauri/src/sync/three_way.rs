@@ -202,16 +202,7 @@ pub async fn capture(fs: &dyn RemoteFs, root: &str, session: Option<&Session>) -
     }
     let after = crate::scan::walk_tree_strict(fs, root).await?;
     anyhow::ensure!(
-        before.directories == after.directories
-            && before.files.len() == after.files.len()
-            && before.files.iter().all(|(path, a)| {
-                after.files.get(path).is_some_and(|b| {
-                    a.absolute == b.absolute
-                        && a.size == b.size
-                        && a.modified == b.modified
-                        && a.etag == b.etag
-                })
-            }),
+        before == after,
         "three-way inventory changed during content verification"
     );
     validate_snapshot(&snapshot)?;

@@ -462,7 +462,7 @@ export const ipc = {
   editorWriteDraft: (editId: string, generation: number, content: string) =>
     invoke<void>("editor_write_draft", { editId, generation, content }),
   editorWriteText: (editId: string, content: string) =>
-    invoke<void>("editor_write_text", { editId, content }),
+    invoke<{ remoteConfirmed: boolean; remoteError: string | null }>("editor_write_text", { editId, content }),
 
   // Agent Bridge
   bridgeStart: () => invoke<BridgeStatus>("bridge_start"),

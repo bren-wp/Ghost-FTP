@@ -209,6 +209,20 @@ const MIGRATIONS: &[&str] = &[
         payload TEXT NOT NULL,
         proof TEXT NOT NULL
     ) WITHOUT ROWID;",
+    // v17 — independent continuous-sync admission evidence. Retain the last
+    // completed generation so rollback of an unresolved batch is detectable.
+    "CREATE TABLE continuous_sync_journal (
+        pair_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID;",
+    // v18 — authenticate the exact metadata transition before publishing
+    // its independent vault witness. Never replay filesystem operations.
+    "CREATE TABLE continuous_sync_redo (
+        pair_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -220,6 +234,27 @@ pub(crate) struct SyncDownloadIntent {
     files: std::collections::BTreeMap<String, crate::sync::three_way::Node>,
     payload: String,
     proof: String,
+}
+
+/// Not deserializable by a frontend or reconstructed from a pending record.
+pub(crate) struct ContinuousSyncIntent {
+    pair_id: String,
+    record: ContinuousSyncRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncRecord {
+    generation: String,
+    plan_digest: String,
+    completed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncRedo {
+    old_digest: Option<String>,
+    next: ContinuousSyncRecord,
 }
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
@@ -790,6 +825,291 @@ impl Db {
         )
         .context("commit SQLite folder sync configuration")?;
         Ok(())
+    }
+
+    fn continuous_sync_account(&self, pair_id: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        anyhow::ensure!(!pair_id.is_empty(), "Missing continuous sync pair identity");
+        let bytes = serde_json::to_vec(&(
+            "ghostftp-continuous-sync-witness-v1",
+            self.recovery_scope()?,
+            pair_id,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn continuous_sync_evidence(&self, pair_id: &str, payload: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "ghostftp-continuous-sync-record-v1",
+            self.recovery_scope()?,
+            pair_id,
+            payload,
+        ))?)
+    }
+
+    fn continuous_sync_digest(&self, pair_id: &str, payload: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        let evidence = self.continuous_sync_evidence(pair_id, payload)?;
+        Ok(format!("{:x}", Sha256::digest(&evidence)))
+    }
+
+    fn read_continuous_sync_row(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+    ) -> Result<Option<(ContinuousSyncRecord, String)>> {
+        use rusqlite::OptionalExtension;
+
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT payload, proof FROM continuous_sync_journal WHERE pair_id = ?1",
+                [pair_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(payload, proof)| {
+            anyhow::ensure!(
+                payload.len() <= 4096 && proof.len() <= 4096,
+                "Oversized continuous sync journal"
+            );
+            let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
+            uuid::Uuid::parse_str(&record.generation)?;
+            crate::sync::three_way::validate_scope(&record.plan_digest)?;
+            let digest = self.continuous_sync_digest(pair_id, &payload)?;
+            Ok((record, digest))
+        })
+        .transpose()
+    }
+
+    fn read_continuous_sync(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+    ) -> Result<Option<ContinuousSyncRecord>> {
+        let account = self.continuous_sync_account(pair_id)?;
+        let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        let row = self.read_continuous_sync_row(conn, pair_id)?;
+        anyhow::ensure!(
+            row.as_ref().map(|(_, digest)| digest) == witness.as_ref(),
+            "Continuous sync journal witness mismatch"
+        );
+        Ok(row.map(|(record, _)| record))
+    }
+
+    fn continuous_sync_redo_evidence(&self, pair_id: &str, payload: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "ghostftp-continuous-sync-redo-v1",
+            self.recovery_scope()?,
+            pair_id,
+            payload,
+        ))?)
+    }
+
+    fn read_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+    ) -> Result<Option<ContinuousSyncRedo>> {
+        use rusqlite::OptionalExtension;
+
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT payload, proof FROM continuous_sync_redo WHERE pair_id = ?1",
+                [pair_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(payload, proof)| {
+            anyhow::ensure!(
+                payload.len() <= 4096 && proof.len() <= 4096,
+                "Oversized continuous sync redo"
+            );
+            let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
+            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            let redo: ContinuousSyncRedo = serde_json::from_str(&payload)?;
+            uuid::Uuid::parse_str(&redo.next.generation)?;
+            crate::sync::three_way::validate_scope(&redo.next.plan_digest)?;
+            if let Some(old) = &redo.old_digest {
+                crate::sync::three_way::validate_scope(old)?;
+            }
+            Ok(redo)
+        })
+        .transpose()
+    }
+
+    fn prepare_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let row = self.read_continuous_sync_row(conn, pair_id)?;
+        let old_digest = row.map(|(_, digest)| digest);
+        let redo = ContinuousSyncRedo {
+            old_digest,
+            next: next.clone(),
+        };
+        let payload = serde_json::to_string(&redo)?;
+        let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
+        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        conn.execute(
+            "INSERT INTO continuous_sync_redo (pair_id, payload, proof) VALUES (?1, ?2, ?3)",
+            rusqlite::params![pair_id, payload, proof],
+        )?;
+        Ok(())
+    }
+
+    fn apply_continuous_sync_redo(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        redo: &ContinuousSyncRedo,
+    ) -> Result<()> {
+        let actual = self
+            .read_continuous_sync_row(conn, pair_id)?
+            .map(|(_, digest)| digest);
+        anyhow::ensure!(
+            actual == redo.old_digest,
+            "Continuous sync redo predecessor mismatch"
+        );
+        let payload = serde_json::to_string(&redo.next)?;
+        let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        conn.execute(
+            "INSERT INTO continuous_sync_journal (pair_id, payload, proof)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(pair_id) DO UPDATE SET payload = excluded.payload, proof = excluded.proof",
+            rusqlite::params![pair_id, payload, proof],
+        )?;
+        anyhow::ensure!(
+            self.read_continuous_sync(conn, pair_id)?.as_ref() == Some(&redo.next),
+            "Continuous sync journal readback failed"
+        );
+        let removed = conn.execute(
+            "DELETE FROM continuous_sync_redo WHERE pair_id = ?1",
+            [pair_id],
+        )?;
+        anyhow::ensure!(removed == 1, "Continuous sync redo disappeared");
+        Ok(())
+    }
+
+    // Only the authenticated metadata transition is recovered. A pending
+    // generation remains pending: no live execution token is reconstructed.
+    fn recover_continuous_sync(&self, pair_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(redo) = self.read_continuous_sync_redo(&tx, pair_id)? else {
+            return Ok(());
+        };
+        let account = self.continuous_sync_account(pair_id)?;
+        let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
+        let next_digest =
+            self.continuous_sync_digest(pair_id, &serde_json::to_string(&redo.next)?)?;
+        anyhow::ensure!(
+            redo.old_digest.as_deref() != Some(next_digest.as_str()),
+            "Continuous sync redo is not a transition"
+        );
+        if witness == redo.old_digest {
+            self.read_continuous_sync(&tx, pair_id)?;
+            tx.execute(
+                "DELETE FROM continuous_sync_redo WHERE pair_id = ?1",
+                [pair_id],
+            )?;
+        } else {
+            anyhow::ensure!(
+                witness.as_deref() == Some(next_digest.as_str()),
+                "Continuous sync redo witness mismatch"
+            );
+            self.apply_continuous_sync_redo(&tx, pair_id, &redo)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn persist_continuous_sync(
+        &self,
+        pair_id: &str,
+        expected: Option<&ContinuousSyncRecord>,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
+            "Continuous sync predecessor changed"
+        );
+        self.prepare_continuous_sync_redo(&tx, pair_id, next)?;
+        tx.commit()?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("continuous-sync-redo-before-witness");
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let redo = self
+            .read_continuous_sync_redo(&tx, pair_id)?
+            .context("Continuous sync redo was interrupted")?;
+        anyhow::ensure!(
+            &redo.next == next && self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
+            "Continuous sync redo changed"
+        );
+        let digest = self.continuous_sync_digest(pair_id, &serde_json::to_string(next)?)?;
+        let account = self.continuous_sync_account(pair_id)?;
+        self.write_sync_witness(&account, &digest)?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("continuous-sync-witness-before-commit");
+        self.apply_continuous_sync_redo(&tx, pair_id, &redo)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_continuous_sync_idle(&self, pair_id: &str) -> Result<()> {
+        self.recover_continuous_sync(pair_id)?;
+        let conn = self.conn.lock().unwrap();
+        anyhow::ensure!(
+            self.read_continuous_sync(&conn, pair_id)?
+                .is_none_or(|record| record.completed),
+            "Interrupted folder sync requires recovery review; automatic replay is blocked"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn begin_continuous_sync(
+        &self,
+        pair_id: &str,
+        plan_digest: &str,
+    ) -> Result<ContinuousSyncIntent> {
+        crate::sync::three_way::validate_scope(plan_digest)?;
+        self.recover_continuous_sync(pair_id)?;
+        let previous = {
+            let conn = self.conn.lock().unwrap();
+            self.read_continuous_sync(&conn, pair_id)?
+        };
+        anyhow::ensure!(
+            previous.as_ref().is_none_or(|record| record.completed),
+            "Previous continuous sync journal remains unresolved"
+        );
+        let record = ContinuousSyncRecord {
+            generation: uuid::Uuid::new_v4().to_string(),
+            plan_digest: plan_digest.to_string(),
+            completed: false,
+        };
+        self.persist_continuous_sync(pair_id, previous.as_ref(), &record)?;
+        Ok(ContinuousSyncIntent {
+            pair_id: pair_id.to_string(),
+            record,
+        })
+    }
+
+    pub(crate) fn complete_continuous_sync(&self, intent: ContinuousSyncIntent) -> Result<()> {
+        self.recover_continuous_sync(&intent.pair_id)?;
+        let record = ContinuousSyncRecord {
+            completed: true,
+            ..intent.record.clone()
+        };
+        self.persist_continuous_sync(&intent.pair_id, Some(&intent.record), &record)
     }
 
     /// Load every remembered file for a pair, keyed by relative path.
@@ -3587,6 +3907,171 @@ mod tests {
         assert!(!db.terminal_journal_contains("a").unwrap());
         assert_eq!(db.transfer_ledger_list().unwrap()[0].1, "terminal");
         assert!(db.terminal_journal_commit("a", "terminal").is_err());
+    }
+
+    #[test]
+    fn continuous_sync_redo_recovers_only_witnessed_metadata() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-continuous-redo-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let db = Db::open(&path).unwrap();
+        let next = ContinuousSyncRecord {
+            generation: uuid::Uuid::new_v4().to_string(),
+            plan_digest: "a".repeat(64),
+            completed: false,
+        };
+        {
+            let conn = db.conn.lock().unwrap();
+            db.prepare_continuous_sync_redo(&conn, "unarmed", &next)
+                .unwrap();
+            db.prepare_continuous_sync_redo(&conn, "armed", &next)
+                .unwrap();
+        }
+        let account = db.continuous_sync_account("armed").unwrap();
+        let digest = db
+            .continuous_sync_digest("armed", &serde_json::to_string(&next).unwrap())
+            .unwrap();
+        db.write_sync_witness(&account, &digest).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.ensure_continuous_sync_idle("unarmed").unwrap();
+        assert!(db.ensure_continuous_sync_idle("armed").is_err());
+        {
+            let conn = db.conn.lock().unwrap();
+            assert!(db
+                .read_continuous_sync_redo(&conn, "armed")
+                .unwrap()
+                .is_none());
+            assert_eq!(db.read_continuous_sync(&conn, "armed").unwrap(), Some(next));
+        }
+        assert!(db.begin_continuous_sync("armed", &"b".repeat(64)).is_err());
+
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn continuous_sync_process_kill_recovers_only_authorized_state() {
+        const CHILD_ROOT: &str = "GHOSTFTP_CONTINUOUS_SYNC_KILL_ROOT";
+        const CHILD_POINT: &str = "GHOSTFTP_CONTINUOUS_SYNC_KILL_POINT";
+        const PAIR: &str = "crash-test-pair";
+        let digest = "a".repeat(64);
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let point = std::env::var(CHILD_POINT).unwrap();
+            crate::credentials::configure_recovery_test_vault(root.join("vault"), Some(point));
+            let db = Db::open(&root.join("ghostftp.db")).unwrap();
+            let intent = db.begin_continuous_sync(PAIR, &digest).unwrap();
+            db.complete_continuous_sync(intent).unwrap();
+            panic!("Child did not reach continuous sync checkpoint");
+        }
+
+        for (point, expected_completed) in [
+            ("continuous-sync-redo-before-witness", None),
+            ("continuous-sync-witness-before-commit", Some(false)),
+            ("continuous-sync-redo-before-witness@2", Some(false)),
+            ("continuous-sync-witness-before-commit@2", Some(true)),
+        ] {
+            let root = std::env::temp_dir()
+                .join(format!("ghostftp-continuous-kill-{}", uuid::Uuid::new_v4()));
+            crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+            let path = root.join("ghostftp.db");
+            let db = Db::open(&path).unwrap();
+            db.ensure_continuous_sync_idle(PAIR).unwrap();
+            drop(db);
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("continuous_sync_process_kill_recovers_only_authorized_state")
+                .env(CHILD_ROOT, &root)
+                .env(CHILD_POINT, point)
+                .spawn()
+                .unwrap();
+            let mut ready = false;
+            for _ in 0..100 {
+                if root.join("vault/checkpoint").exists() {
+                    ready = true;
+                    break;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let killed = child.kill().is_ok();
+            let status = child.wait().unwrap();
+            assert!(ready && killed && !status.success(), "{point}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("vault/checkpoint")).unwrap(),
+                point
+            );
+
+            let db = Db::open(&path).unwrap();
+            db.recover_continuous_sync(PAIR).unwrap();
+            {
+                let conn = db.conn.lock().unwrap();
+                assert!(db.read_continuous_sync_redo(&conn, PAIR).unwrap().is_none());
+                let recovered = db.read_continuous_sync(&conn, PAIR).unwrap();
+                assert_eq!(
+                    recovered.as_ref().map(|record| record.completed),
+                    expected_completed,
+                    "{point}"
+                );
+                if let Some(record) = recovered {
+                    assert_eq!(record.plan_digest, digest);
+                }
+            }
+            let idle = expected_completed != Some(false);
+            assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
+            // Repeated recovery must neither create a live execution token
+            // nor clear a pending generation.
+            assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
+            if !idle {
+                assert!(db.begin_continuous_sync(PAIR, &digest).is_err());
+            }
+
+            drop(db);
+            crate::credentials::clear_recovery_test_vault();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn continuous_sync_journal_blocks_restart_replay_and_detects_missing_record() {
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-continuous-sync-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let plan = "a".repeat(64);
+        let db = Db::open(&path).unwrap();
+        db.ensure_continuous_sync_idle("pair").unwrap();
+        let intent = db.begin_continuous_sync("pair", &plan).unwrap();
+        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        assert!(db.ensure_continuous_sync_idle("pair").is_err());
+        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+        // The original live token can finish the exact generation; reopening
+        // the database alone never reconstructs that capability.
+        db.complete_continuous_sync(intent).unwrap();
+        db.ensure_continuous_sync_idle("pair").unwrap();
+        let _pending = db.begin_continuous_sync("pair", &plan).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM continuous_sync_journal", [])
+            .unwrap();
+        assert!(db.ensure_continuous_sync_idle("pair").is_err());
+        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

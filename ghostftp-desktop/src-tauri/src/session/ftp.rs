@@ -33,7 +33,7 @@ pub(crate) fn validate_ftp_command_path(path: &str) -> Result<()> {
 pub struct FtpSession {
     pub id: String,
     pub profile: ConnectionProfile,
-    inner: Arc<StdMutex<FtpStreamKind>>,
+    inner: Arc<StdMutex<Option<FtpStreamKind>>>,
     /// Set before QUIT so an overlapping liveness probe cannot resurrect an
     /// explicitly disconnected transport.
     closed: Arc<AtomicBool>,
@@ -571,7 +571,16 @@ impl FtpStreamKind {
 }
 
 fn into_anyhow(e: suppaftp::FtpError) -> anyhow::Error {
-    anyhow!(e.to_string())
+    anyhow::Error::new(e)
+}
+
+/// Preserve the actual server response through contextual errors. A network,
+/// parser or TLS failure is not an explicit rejection of an FTP command.
+pub(crate) fn ftp_reply_code(error: &anyhow::Error) -> Option<u32> {
+    match error.downcast_ref::<FtpError>() {
+        Some(FtpError::UnexpectedResponse(response)) => Some(response.status.code()),
+        _ => None,
+    }
 }
 
 const FTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -703,12 +712,27 @@ fn configure_tls_data_channel(
     stream
 }
 
+/// USER and PASS are line-oriented FTP commands. Preserve ordinary spaces
+/// and Unicode credentials, but reject control bytes before opening a socket.
+/// An empty password remains legal; no secret is included in validation errors.
+fn validate_ftp_auth(user: &str, password: &str) -> Result<()> {
+    anyhow::ensure!(
+        !user.trim().is_empty() && !user.chars().any(|ch| ch.is_ascii_control()),
+        "FTP username is empty or contains a forbidden control character"
+    );
+    anyhow::ensure!(
+        !password.chars().any(|ch| ch.is_ascii_control()),
+        "FTP password contains a forbidden control character"
+    );
+    Ok(())
+}
+
 fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> {
     let host = profile.host.clone();
     let port = profile.port;
-    let username = profile.username.clone();
+    let username = profile.username.as_str();
     let password = match &profile.auth {
-        AuthMethod::Password { password } => password.clone(),
+        AuthMethod::Password { password } => password.as_str(),
         AuthMethod::Key { .. } => {
             return Err(anyhow!(
                 "FTP does not support private-key auth; switch to password"
@@ -725,6 +749,7 @@ fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> 
             ))
         }
     };
+    validate_ftp_auth(username, password)?;
     let want_tls = profile.protocol.eq_ignore_ascii_case("ftps");
     let addr = format!("{host}:{port}");
     let tcp = connect_control_socket(&host, port)?;
@@ -746,16 +771,58 @@ fn connect_profile_stream(profile: &ConnectionProfile) -> Result<FtpStreamKind> 
             .into_secure(NativeTlsConnector::from(tls_connector), &host)
             .map_err(|e| anyhow!("FTPS AUTH TLS: {e}"))?;
         let mut tls = FtpStreamKind::Tls(secured);
-        login(&mut tls, &username, &password)?;
+        login(&mut tls, username, password)?;
         Ok(tls)
     } else {
         let s =
             FtpStream::connect_with_stream(tcp).with_context(|| format!("FTP connect {addr}"))?;
         let s = configure_plain_data_channel(s, peer_is_ipv6);
         let mut plain = FtpStreamKind::Plain(s);
-        login(&mut plain, &username, &password)?;
+        login(&mut plain, username, password)?;
         Ok(plain)
     }
+}
+
+/// Dropping an IPC future must not admit a queued blocking operation later.
+/// An operation already admitted under the control lock still owns that lock
+/// until its actual result is known; cancellation does not undo a mutation.
+struct PendingControlOperation(Arc<AtomicBool>);
+
+impl Drop for PendingControlOperation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn run_control_operation<S, T>(
+    current: &mut Option<S>,
+    closed: &AtomicBool,
+    abandoned: &AtomicBool,
+    f: impl FnOnce(&mut S) -> Result<T>,
+    retire_if: impl FnOnce(&T) -> bool,
+) -> Result<T> {
+    anyhow::ensure!(
+        !closed.load(Ordering::Acquire),
+        "FTP session was explicitly disconnected"
+    );
+    anyhow::ensure!(
+        !abandoned.load(Ordering::Acquire),
+        "FTP operation canceled before control admission"
+    );
+    let result = f(current
+        .as_mut()
+        .context("FTP control session requires reconnect")?);
+    // A compound closure may have failed after a preliminary reply, REST,
+    // a local I/O error or an ambiguous mutation. Do not send QUIT or another
+    // command on that socket. Drop it before releasing the serialization lock.
+    let retire = match &result {
+        Ok(value) => retire_if(value),
+        Err(_) => true,
+    };
+    if retire {
+        drop(current.take());
+    }
+    result
 }
 
 impl FtpSession {
@@ -767,17 +834,26 @@ impl FtpSession {
         F: FnOnce(&mut FtpStreamKind) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        self.with_stream_retire_if(|_| false, f).await
+    }
+
+    /// Retire successful-but-interrupted transfers under the same lock as
+    /// the FTP operation, before any competing worker can send a command.
+    pub(crate) async fn with_stream_retire_if<F, T, P>(&self, retire_if: P, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut FtpStreamKind) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+        P: FnOnce(&T) -> bool + Send + 'static,
+    {
         let inner = self.inner.clone();
         let closed = self.closed.clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _pending = PendingControlOperation(abandoned.clone());
         tokio::task::spawn_blocking(move || {
             let mut g = inner
                 .lock()
                 .map_err(|_| anyhow!("FTP stream lock poisoned"))?;
-            anyhow::ensure!(
-                !closed.load(Ordering::Acquire),
-                "FTP session was explicitly disconnected"
-            );
-            f(&mut g)
+            run_control_operation(&mut g, &closed, &abandoned, f, retire_if)
         })
         .await
         .map_err(|e| anyhow!("FTP task join failed: {e}"))?
@@ -799,6 +875,8 @@ impl FtpSession {
                 !closed.load(Ordering::Acquire),
                 "FTP session was explicitly disconnected"
             );
+            // Even a failed reconnect must not expose the old socket again.
+            drop(current.take());
             let replacement = connect_profile_stream(&profile).context("reconnect FTP session")?;
             // A user may have clicked Disconnect while DNS/TLS/auth was in
             // progress. Do not install the newly authenticated socket then.
@@ -806,8 +884,7 @@ impl FtpSession {
                 !closed.load(Ordering::Acquire),
                 "FTP session disconnected during reconnect"
             );
-            let stale = std::mem::replace(&mut *current, replacement);
-            drop(stale);
+            *current = Some(replacement);
             Ok(())
         })
         .await
@@ -823,7 +900,9 @@ impl FtpSession {
             let mut current = inner
                 .lock()
                 .map_err(|_| anyhow!("FTP stream lock poisoned"))?;
-            current.quit();
+            if let Some(mut stream) = current.take() {
+                stream.quit();
+            }
             Ok(())
         })
         .await
@@ -840,7 +919,7 @@ pub async fn ftp_connect(profile: &ConnectionProfile) -> Result<FtpSession> {
     Ok(FtpSession {
         id: uuid::Uuid::new_v4().to_string(),
         profile: profile.clone(),
-        inner: Arc::new(StdMutex::new(stream)),
+        inner: Arc::new(StdMutex::new(Some(stream))),
         closed: Arc::new(AtomicBool::new(false)),
     })
 }
@@ -864,8 +943,109 @@ fn login(stream: &mut FtpStreamKind, user: &str, password: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+mod control_retirement_tests {
+    use super::{run_control_operation, PendingControlOperation};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[test]
+    fn failed_operation_retires_control_before_next_admission() {
+        let closed = AtomicBool::new(false);
+        let abandoned = AtomicBool::new(false);
+        let mut current = Some(0u32);
+        let result = run_control_operation(
+            &mut current,
+            &closed,
+            &abandoned,
+            |stream| {
+                *stream += 1;
+                Err::<(), _>(anyhow::anyhow!("ambiguous mutation"))
+            },
+            |_| false,
+        );
+        assert!(result.is_err());
+        assert!(current.is_none());
+        assert!(run_control_operation(
+            &mut current,
+            &closed,
+            &abandoned,
+            |_| -> anyhow::Result<()> { panic!("retired connection reused") },
+            |_| false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn interrupted_success_retires_but_clean_success_keeps_control() {
+        let closed = AtomicBool::new(false);
+        let abandoned = AtomicBool::new(false);
+        let mut current = Some(0u32);
+        assert_eq!(
+            run_control_operation(
+                &mut current,
+                &closed,
+                &abandoned,
+                |stream| {
+                    *stream += 1;
+                    Ok(*stream)
+                },
+                |_| false,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(current, Some(1));
+        assert!(run_control_operation(
+            &mut current,
+            &closed,
+            &abandoned,
+            |_| Ok(true),
+            |interrupted| *interrupted,
+        )
+        .unwrap());
+        assert!(current.is_none());
+    }
+
+    #[test]
+    fn dropped_waiter_and_explicit_disconnect_prevent_queued_mutation() {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        drop(PendingControlOperation(abandoned.clone()));
+        let mut current = Some(0u32);
+        for (closed, canceled) in [
+            (AtomicBool::new(false), abandoned.as_ref()),
+            (AtomicBool::new(true), &AtomicBool::new(false)),
+        ] {
+            assert!(run_control_operation(
+                &mut current,
+                &closed,
+                canceled,
+                |_| -> anyhow::Result<()> { panic!("canceled operation admitted") },
+                |_| false,
+            )
+            .is_err());
+        }
+        assert_eq!(current, Some(0));
+    }
+}
+
+#[cfg(test)]
 mod ftp_path_validation_regressions {
-    use super::validate_ftp_command_path;
+    use super::{validate_ftp_auth, validate_ftp_command_path};
+
+    #[test]
+    fn authentication_arguments_cannot_add_control_commands_or_leak_secrets() {
+        for control in ['\r', '\n', '\0', '\t', '\u{7f}'] {
+            let user = format!("user{control}NOOP");
+            let password = format!("private-test-value{control}NOOP");
+            assert!(validate_ftp_auth(&user, "valid").is_err());
+            let error = validate_ftp_auth("valid", &password).unwrap_err();
+            assert!(!error.to_string().contains("private-test-value"));
+        }
+        assert!(validate_ftp_auth("", "valid").is_err());
+        assert!(validate_ftp_auth("   ", "valid").is_err());
+        assert!(validate_ftp_auth("anonymous", "").is_ok());
+        assert!(validate_ftp_auth("račun name", "čćž password with spaces").is_ok());
+    }
 
     #[test]
     fn control_characters_cannot_be_file_operands() {

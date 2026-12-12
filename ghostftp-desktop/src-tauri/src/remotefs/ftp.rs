@@ -1,5 +1,5 @@
 use super::{Capabilities, ChangeSignal, DirEntry, FileKind, RemoteFs};
-use crate::session::ftp::validate_ftp_command_path;
+use crate::session::ftp::{ftp_reply_code, validate_ftp_command_path};
 use crate::session::FtpSession;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -307,6 +307,16 @@ fn entry_from_listing(parent: &str, line: &str) -> Option<DirEntry> {
 /// So ask for `LIST -a` and fall back to a bare `LIST` when the server rejects
 /// the flag (IIS and a few others take the argument as a literal path). Servers
 /// that already include dotfiles are unaffected — `-a` is a no-op there.
+fn list_option_rejected(code: Option<u32>) -> bool {
+    matches!(code, Some(500 | 501 | 502 | 504 | 550))
+}
+
+fn file_delete_rejected(code: Option<u32>) -> bool {
+    // Only an explicit file-unavailable response permits the directory
+    // fallback. In particular 421/425/426 and I/O errors are ambiguous.
+    code == Some(550)
+}
+
 fn list_lines_with_dot_visibility(
     stream: &mut crate::session::ftp::FtpStreamKind,
     target: &str,
@@ -322,10 +332,11 @@ fn list_lines_with_dot_visibility(
         }
         // Retain compatibility with FTP servers that interpret -a as a
         // literal path or reject that non-standard listing option.
-        Err(_) => stream
+        Err(error) if list_option_rejected(ftp_reply_code(&error)) => stream
             .list(Some(target))
             .with_context(|| format!("FTP LIST {target}"))
             .map(|lines| (lines, false)),
+        Err(error) => Err(error).with_context(|| format!("FTP LIST -a {target}")),
     }
 }
 
@@ -454,9 +465,10 @@ impl RemoteFs for FtpFs {
                     // fall back to RMD. Many servers return distinct codes.
                     match stream.rm(&path) {
                         Ok(()) => Ok(()),
-                        Err(_) => stream
+                        Err(error) if file_delete_rejected(ftp_reply_code(&error)) => stream
                             .rmdir(&path)
                             .with_context(|| format!("FTP RMD/DELE {path}")),
+                        Err(error) => Err(error).with_context(|| format!("FTP DELE {path}")),
                     }
                 })
                 .await
@@ -469,12 +481,19 @@ impl RemoteFs for FtpFs {
         let path = path.to_string();
         self.session
             .with_stream(move |stream| {
-                stream
+                let result = stream
                     .mkdir(&path)
-                    .with_context(|| format!("FTP MKD {path}"))?;
-                Ok(())
+                    .with_context(|| format!("FTP MKD {path}"));
+                // MKD is a single control command. A consumed, explicit 550
+                // rejection leaves no pending data-channel or REST state.
+                // Return that rejection to the caller without retiring the
+                // session. Other failures still retire under the control lock.
+                match result {
+                    Err(error) if ftp_reply_code(&error) == Some(550) => Ok(Err(error)),
+                    other => other.map(Ok),
+                }
             })
-            .await
+            .await?
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
@@ -505,13 +524,27 @@ impl RemoteFs for FtpFs {
     }
 }
 
+/// A completed bare LIST is a local policy refusal, not an ambiguous
+/// control-channel failure. Keep this marker distinct from server errors.
+#[derive(Debug)]
+struct IncompleteRecursiveListing;
+
+impl std::fmt::Display for IncompleteRecursiveListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted",
+        )
+    }
+}
+
+impl std::error::Error for IncompleteRecursiveListing {}
+
 /// Never start deleting a tree when a server refused the LIST -a
 /// inventory request. A bare LIST can look successful while hiding dotfiles.
 fn require_complete_listing_for_recursive_delete(includes_dotfiles: bool) -> Result<()> {
-    anyhow::ensure!(
-        includes_dotfiles,
-        "FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted"
-    );
+    if !includes_dotfiles {
+        return Err(IncompleteRecursiveListing.into());
+    }
     Ok(())
 }
 
@@ -581,12 +614,19 @@ async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> 
         .with_stream({
             let root = root.clone();
             move |stream| {
-                collect_recursive_delete_targets(&root, |directory| {
+                let inventory = collect_recursive_delete_targets(&root, |directory| {
                     list_lines_with_dot_visibility(stream, directory)
-                })
+                });
+                // Only a completed LIST with insufficient visibility is
+                // known to be synchronized. No mutation has been issued.
+                // Keep all transport/parser failures on the retirement path.
+                match inventory {
+                    Err(error) if error.is::<IncompleteRecursiveListing>() => Ok(Err(error)),
+                    other => other.map(Ok),
+                }
             }
         })
-        .await?;
+        .await??;
 
     session
         .with_stream(move |stream| {
@@ -604,6 +644,53 @@ async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> 
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod ftp_command_fallback_tests {
+    use super::{file_delete_rejected, ftp_reply_code, list_option_rejected};
+
+    #[test]
+    fn only_explicit_negative_replies_allow_compatibility_fallbacks() {
+        for code in [500, 501, 502, 504, 550] {
+            assert!(list_option_rejected(Some(code)));
+            assert_eq!(file_delete_rejected(Some(code)), code == 550);
+        }
+        for code in [200, 225, 226, 421, 425, 426, 450, 451, 452, 522, 530, 553] {
+            assert!(!list_option_rejected(Some(code)));
+            assert!(!file_delete_rejected(Some(code)));
+        }
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = anyhow::Error::new(suppaftp::FtpError::ConnectionError(kind.into()))
+                .context("FTP command outcome unavailable");
+            assert_eq!(ftp_reply_code(&error), None);
+            assert!(!list_option_rejected(ftp_reply_code(&error)));
+            assert!(!file_delete_rejected(ftp_reply_code(&error)));
+        }
+        // Real typed protocol replies survive context and remain distinct
+        // from arbitrary error strings which happen to contain a status.
+        for code in [500, 550, 421, 426, 530] {
+            let response = suppaftp::types::Response::new(
+                suppaftp::Status::from(code),
+                format!("{code} test reply").into_bytes(),
+            );
+            let error = anyhow::Error::new(suppaftp::FtpError::UnexpectedResponse(response))
+                .context("FTP command rejected");
+            assert_eq!(ftp_reply_code(&error), Some(code));
+            assert_eq!(
+                list_option_rejected(ftp_reply_code(&error)),
+                matches!(code, 500 | 550)
+            );
+            assert_eq!(file_delete_rejected(ftp_reply_code(&error)), code == 550);
+        }
+        let forged_text = anyhow::anyhow!("550 File unavailable");
+        assert_eq!(ftp_reply_code(&forged_text), None);
+        assert!(!file_delete_rejected(ftp_reply_code(&forged_text)));
+    }
 }
 
 #[cfg(test)]
@@ -650,7 +737,7 @@ mod ftp_command_path_regressions {
 mod ftp_recursive_delete_safety_tests {
     use super::{
         collect_recursive_delete_targets, require_complete_listing_for_recursive_delete,
-        FTP_RECURSIVE_DELETE_MAX_ENTRIES,
+        IncompleteRecursiveListing, FTP_RECURSIVE_DELETE_MAX_ENTRIES,
     };
 
     fn file(name: &str) -> String {
@@ -733,6 +820,13 @@ mod ftp_recursive_delete_safety_tests {
             collect_recursive_delete_targets("/root", |_| Ok((vec![file("visible.txt")], false)))
                 .unwrap_err();
         assert!(error.to_string().contains("hidden entries may be omitted"));
+        assert!(error.is::<IncompleteRecursiveListing>());
+
+        let transport = collect_recursive_delete_targets("/root", |_| {
+            Err(anyhow::anyhow!("hidden entries may be omitted"))
+        })
+        .unwrap_err();
+        assert!(!transport.is::<IncompleteRecursiveListing>());
     }
 
     #[test]

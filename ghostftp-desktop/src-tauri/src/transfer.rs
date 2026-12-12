@@ -1,5 +1,5 @@
 // Ghost FTP by Brendigo
-use crate::session::ftp::FtpTransferControl;
+use crate::session::ftp::{ftp_reply_code, FtpTransferControl, FtpTransferOutcome};
 use crate::session::{
     BoxSession, DropboxSession, DynamicsSession, FtpSession, GDriveSession, HttpSession,
     HubSpotSession, ObjectSession, OneDriveSession, Session, ShopifySession, SshSession,
@@ -1075,6 +1075,29 @@ fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
+fn ftp_interrupted(outcome: &FtpTransferOutcome) -> bool {
+    outcome.control != FtpTransferControl::Continue
+}
+
+fn ftp_download_requires_reconnect(result: &(FtpTransferOutcome, std::fs::File)) -> bool {
+    ftp_interrupted(&result.0)
+}
+
+fn ftp_upload_requires_reconnect(result: &(FtpTransferOutcome, bool)) -> bool {
+    ftp_interrupted(&result.0) || result.1
+}
+
+/// SIZE is optional only when the server explicitly rejects the command as
+/// unsupported. A missing file, stale transfer reply or transport failure is
+/// not a capability signal and cannot establish successful transfer completion.
+fn optional_ftp_size(result: Result<usize>) -> Result<Option<u64>> {
+    match result {
+        Ok(size) => Ok(Some(size as u64)),
+        Err(error) if matches!(ftp_reply_code(&error), Some(500 | 501 | 502 | 504)) => Ok(None),
+        Err(error) => Err(error).context("FTP SIZE result could not be verified"),
+    }
+}
+
 /// A completed transfer is not proven by EOF or a success response alone.
 /// Prevent truncation/oversized streams from being marked Done and promoted.
 fn verify_committed_length(
@@ -1158,7 +1181,7 @@ use download_staging::{
 };
 use remote_upload_staging::{
     capture_local_upload_snapshot, fresh_remote_upload_staging_path, full_source_sha256,
-    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_size,
+    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_content,
     verify_local_upload_snapshot, LocalUploadSnapshot,
 };
 use retry_gate::RetryGates;
@@ -4559,8 +4582,8 @@ impl TransferManager {
             session.profile.id.clone(),
         );
         let (outcome, file) = match session
-            .with_stream(move |stream| {
-                let remote_len = stream.size(&path).ok().map(|size| size as u64);
+            .with_stream_retire_if(ftp_download_requires_reconnect, move |stream| {
+                let remote_len = optional_ftp_size(stream.size(&path))?;
                 let offset = if candidate_offset > 0
                     && remote_len.is_some_and(|len| len >= candidate_offset)
                 {
@@ -4604,10 +4627,15 @@ impl TransferManager {
                     }
                     // When SIZE is supported, also reject a source that was
                     // replaced/truncated or extended during RETR.
-                    if let Ok(after) = stream.size(&path) {
+                    let after = optional_ftp_size(stream.size(&path))?;
+                    anyhow::ensure!(
+                        remote_len.is_none() || after.is_some(),
+                        "FTP download lost source size verification after RETR"
+                    );
+                    if let Some(after) = after {
                         verify_committed_length(
                             "FTP download",
-                            after as u64,
+                            after,
                             outcome.transferred,
                             persisted,
                         )?;
@@ -4715,11 +4743,11 @@ impl TransferManager {
         let retry_source_snapshot = source_snapshot.clone();
 
         let attempt = session
-            .with_stream(move |stream| {
+            .with_stream_retire_if(ftp_upload_requires_reconnect, move |stream| {
                 // Resume only when the remote file is exactly the committed
                 // prefix. Otherwise overwrite from zero.
                 let remote_len = if candidate_offset > 0 {
-                    stream.size(&remote).ok().map(|size| size as u64)
+                    optional_ftp_size(stream.size(&remote))?
                 } else {
                     None
                 };
@@ -4754,7 +4782,7 @@ impl TransferManager {
                 // If SIZE itself becomes unavailable after a resumed attempt,
                 // also distrust the session and retry on a fresh connection.
                 let needs_fresh_restart = if outcome.control == FtpTransferControl::Continue {
-                    match stream.size(&remote).ok().map(|size| size as u64) {
+                    match optional_ftp_size(stream.size(&remote))? {
                         Some(size) => size != local_len,
                         None => offset > 0,
                     }
@@ -4785,7 +4813,7 @@ impl TransferManager {
                 .context("reconnect FTP session before safe upload restart")?;
 
             let restart = session
-                .with_stream(move |stream| {
+                .with_stream_retire_if(ftp_interrupted, move |stream| {
                     if retry_canceled.load(Ordering::Acquire) {
                         return Ok(crate::session::ftp::FtpTransferOutcome {
                             transferred: 0,
@@ -4840,8 +4868,8 @@ impl TransferManager {
                             local_len
                         );
                     }
-                    if let Ok(size) = stream.size(&retry_remote) {
-                        if size as u64 != local_len {
+                    if let Some(size) = optional_ftp_size(stream.size(&retry_remote))? {
+                        if size != local_len {
                             anyhow::bail!(
                                 "FTP upload verification failed after reconnect: remote size {} != local size {}",
                                 size,
@@ -6970,12 +6998,25 @@ async fn run_upload_task(
     } else {
         None
     };
+    let ftp_source_digest = if matches!(&*session, Session::Ftp(_)) {
+        match full_source_sha256(&local).await {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                finalize(&mgr, &id, &app, Err(error)).await;
+                mgr.bump_queue(&app).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let res = loop {
         let request = UploadAttempt {
             local: &local,
             final_remote: &final_remote,
             allow_replace,
             source_snapshot: source_snapshot.as_ref(),
+            ftp_source_digest,
         };
         let attempt = dispatch_upload(&mgr, &id, &session, request, &app).await;
         match attempt {
@@ -7238,6 +7279,7 @@ struct UploadAttempt<'a> {
     final_remote: &'a str,
     allow_replace: bool,
     source_snapshot: Option<&'a LocalUploadSnapshot>,
+    ftp_source_digest: Option<(u64, [u8; 32])>,
 }
 
 /// Backend dispatch for a single-file upload.
@@ -7253,6 +7295,7 @@ async fn dispatch_upload(
         final_remote,
         allow_replace,
         source_snapshot,
+        ftp_source_digest,
     } = request;
     match &**session {
         Session::Ssh(ssh) => {
@@ -7266,28 +7309,43 @@ async fn dispatch_upload(
             mgr.checkpoint(id, 0).await?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
             ensure_upload_promotion_allowed(mgr, id).await?;
-            promote_remote_upload(session, &staging, final_remote, allow_replace)
+            promote_remote_upload(session, &staging, final_remote, allow_replace, None)
                 .await
                 .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
         Session::Ftp(ftp) => {
             let source_snapshot = source_snapshot.context("FTP source identity not captured")?;
+            let expected = ftp_source_digest.context("FTP source digest not captured")?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
+            anyhow::ensure!(
+                full_source_sha256(local).await? == expected,
+                "FTP source content changed before upload"
+            );
             let staging = fresh_remote_upload_staging_path(final_remote, id)?;
             preflight_ftp_upload_staging(ftp, &staging).await?;
             mgr.run_ftp_upload(id, ftp.clone(), local, &staging, app, source_snapshot)
                 .await?;
             mgr.checkpoint(id, 0).await?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
-            let expected = tokio::fs::metadata(local)
-                .await
-                .context("stat uploaded FTP source")?
-                .len();
-            verify_ftp_upload_staging_size(ftp, &staging, expected).await?;
+            verify_ftp_upload_staging_content(ftp, &staging, expected).await?;
+            anyhow::ensure!(
+                full_source_sha256(local).await? == expected,
+                "FTP source content changed before promotion"
+            );
+            verify_local_upload_snapshot(local, source_snapshot).await?;
             ensure_upload_promotion_allowed(mgr, id).await?;
-            promote_remote_upload(session, &staging, final_remote, allow_replace)
-                .await
-                .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
+            // A successful RNTO is not sufficient completion evidence. Any
+            // failure after entering promotion is uncertain and must not be
+            // automatically replayed against the now-visible destination.
+            promote_remote_upload(
+                session,
+                &staging,
+                final_remote,
+                allow_replace,
+                Some(expected),
+            )
+            .await
+            .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
         Session::Object(obj) => {
             mgr.run_object_upload(id, obj.clone(), local, final_remote, app, allow_replace)
@@ -7355,6 +7413,45 @@ async fn finalize(mgr: &Arc<TransferManager>, id: &str, app: &AppHandle, result:
         }
     }
     mgr.tasks.lock().await.remove(id);
+}
+
+#[cfg(test)]
+mod ftp_size_verification_tests {
+    use super::optional_ftp_size;
+    use suppaftp::{types::Response, FtpError, Status};
+
+    fn reply(code: u32) -> anyhow::Error {
+        anyhow::Error::new(FtpError::UnexpectedResponse(Response::new(
+            Status::from(code),
+            format!("{code} test reply").into_bytes(),
+        )))
+        .context("FTP SIZE")
+    }
+
+    #[test]
+    fn only_explicit_unsupported_size_replies_are_optional() {
+        assert_eq!(optional_ftp_size(Ok(0)).unwrap(), Some(0));
+        assert_eq!(optional_ftp_size(Ok(123)).unwrap(), Some(123));
+        for code in [500, 501, 502, 504] {
+            assert_eq!(optional_ftp_size(Err(reply(code))).unwrap(), None);
+        }
+        for code in [225, 226, 421, 425, 426, 450, 451, 522, 530, 550, 553] {
+            assert!(optional_ftp_size(Err(reply(code))).is_err());
+        }
+    }
+
+    #[test]
+    fn transport_failures_and_untyped_messages_never_become_unknown_sizes() {
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = anyhow::Error::new(FtpError::ConnectionError(kind.into()));
+            assert!(optional_ftp_size(Err(error)).is_err());
+        }
+        assert!(optional_ftp_size(Err(anyhow::anyhow!("502 unsupported"))).is_err());
+    }
 }
 
 #[cfg(test)]

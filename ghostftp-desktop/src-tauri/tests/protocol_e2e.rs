@@ -233,12 +233,19 @@ async fn ftp_roundtrip(
         "ghostftp-e2e-readonly/should-fail-{}",
         Uuid::new_v4().simple()
     );
-    if fs.create_dir(&denied_child).await.is_ok() {
-        return Err(anyhow!(
-            "{protocol} unexpectedly created a directory inside the read-only fixture"
-        ));
+    let denied = fs
+        .create_dir(&denied_child)
+        .await
+        .expect_err("read-only FTP fixture must reject MKD");
+    if !matches!(
+        denied.downcast_ref::<suppaftp::FtpError>(),
+        Some(suppaftp::FtpError::UnexpectedResponse(response)) if response.status.code() == 550
+    ) {
+        return Err(denied).context("read-only FTP fixture must return a typed 550 reply");
     }
 
+    // Do not reconnect here: an explicit MKD rejection must leave the
+    // authenticated control session available for the next legitimate upload.
     let upload_path = upload.clone();
     let upload_payload = payload.clone();
     ftp.with_stream(move |stream| {
@@ -1293,6 +1300,25 @@ async fn ftp_rejects_incomplete_recursive_delete(
         .context("stat real visible file after rejected recursive delete")?;
     if after != before {
         return Err(anyhow!("guarded recursive deletion damaged a visible file"));
+    }
+    // Read both original files through the same authenticated session,
+    // without reconnecting or retrying the destructive operation.
+    for (target, expected) in [
+        (path, b"survivor".as_slice()),
+        ("ghostftp-e2e-safety/.htaccess", b"private".as_slice()),
+    ] {
+        let bytes = preserved
+            .with_stream(move |stream| {
+                let mut bytes = Vec::new();
+                stream.retr_to_writer(target, &mut bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .with_context(|| format!("verify preserved recursive-delete fixture {target}"))?;
+        anyhow::ensure!(
+            bytes.as_slice() == expected,
+            "guarded recursive deletion damaged {target}"
+        );
     }
     Ok(())
 }

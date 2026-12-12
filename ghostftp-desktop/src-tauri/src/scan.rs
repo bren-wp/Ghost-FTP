@@ -59,7 +59,7 @@ pub struct ScanProgress {
 /// One file discovered by the walk. `modified` is normalised to `0` when the
 /// backend didn't report an mtime (matching the old `sync.rs` walk). `etag` is
 /// the backend's opaque change token when it has one (object stores).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanEntry {
     pub absolute: String,
     pub size: u64,
@@ -70,7 +70,7 @@ pub struct ScanEntry {
 /// A flattened file tree keyed by relative path (POSIX `/`) from the scan root.
 /// Strict synchronization scans also retain directory identities, including
 /// empty directories, to detect incompatible path types before any writes.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanTree {
     pub files: BTreeMap<String, ScanEntry>,
     pub directories: BTreeSet<String>,
@@ -279,6 +279,40 @@ mod strict_sync_scan_tests {
             mode: None,
             etag: None,
         }
+    }
+
+    #[test]
+    fn inventory_equality_includes_path_size_time_revision_and_directories() {
+        let mut baseline = ScanTree::default();
+        baseline.files.insert(
+            "file.txt".into(),
+            ScanEntry {
+                absolute: "/root/file.txt".into(),
+                size: 12,
+                modified: 100,
+                etag: Some("revision-a".into()),
+            },
+        );
+        assert_eq!(baseline, baseline.clone());
+
+        let mut changed = baseline.clone();
+        changed.files.get_mut("file.txt").unwrap().etag = Some("revision-b".into());
+        assert_ne!(baseline, changed);
+        let mut changed = baseline.clone();
+        changed.files.get_mut("file.txt").unwrap().absolute = "/other/file.txt".into();
+        assert_ne!(baseline, changed);
+        let mut changed = baseline.clone();
+        changed.files.get_mut("file.txt").unwrap().size = 13;
+        assert_ne!(baseline, changed);
+        let mut changed = baseline.clone();
+        changed.files.get_mut("file.txt").unwrap().modified = 101;
+        assert_ne!(baseline, changed);
+        let mut changed = baseline.clone();
+        changed.directories.insert("empty".into());
+        assert_ne!(baseline, changed);
+        let mut changed = baseline.clone();
+        changed.files.clear();
+        assert_ne!(baseline, changed);
     }
 
     #[test]

@@ -38,7 +38,7 @@ interface EditorState {
 
   startEditing: (sessionId: SessionId, remotePath: string) => Promise<void>;
   startBuiltinEditing: (sessionId: SessionId, remotePath: string) => Promise<void>;
-  stopEditing: (editId: string) => Promise<void>;
+  stopEditing: (editId: string) => Promise<boolean>;
   ensureListeners: () => Promise<void>;
 }
 
@@ -186,8 +186,10 @@ export const useEditor = create<EditorState>((set, get) => ({
         delete next[editId];
         return { edits: next, builtinEditId: s.builtinEditId === editId ? null : s.builtinEditId };
       });
+      return true;
     } catch (error) {
       toastError(error, "Couldn't stop editing session");
+      return false;
     }
   },
 }));
