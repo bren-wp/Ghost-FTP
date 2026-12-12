@@ -861,7 +861,10 @@ impl Db {
                 let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
                 crate::transfer::verify_sync_journal(&evidence, &proof)?;
                 let digest = format!("{:x}", Sha256::digest(&evidence));
-                anyhow::ensure!(digest == witness, "Continuous sync journal witness mismatch");
+                anyhow::ensure!(
+                    digest == witness,
+                    "Continuous sync journal witness mismatch"
+                );
                 let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
                 uuid::Uuid::parse_str(&record.generation)?;
                 crate::sync::three_way::validate_scope(&record.plan_digest)?;
@@ -3751,10 +3754,8 @@ mod tests {
 
     #[test]
     fn continuous_sync_journal_blocks_restart_replay_and_detects_missing_record() {
-        let root = std::env::temp_dir().join(format!(
-            "ghostftp-continuous-sync-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ghostftp-continuous-sync-{}", uuid::Uuid::new_v4()));
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let path = root.join("ghostftp.db");
         let plan = "a".repeat(64);
