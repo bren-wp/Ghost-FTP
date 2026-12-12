@@ -1011,7 +1011,8 @@ impl Db {
             )
             .optional()?;
         row.map(|(payload, proof)| {
-            let payload = payload.context("Oversized or missing continuous sync journal payload")?;
+            let payload =
+                payload.context("Oversized or missing continuous sync journal payload")?;
             let proof = proof.context("Oversized or missing continuous sync journal proof")?;
             let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
@@ -1376,10 +1377,17 @@ impl Db {
         let (copies, _) = intent.record.operation_counts()?;
         anyhow::ensure!(
             u64::try_from(ids.len())? == copies
-                && intent.record.results.is_some_and(|results| results.copies == copies)
-                && intent.record.copy_observations.as_ref().is_some_and(|observations| {
-                    observations.len() == ids.len() && observations.iter().all(|done| *done)
-                }),
+                && intent
+                    .record
+                    .results
+                    .is_some_and(|results| results.copies == copies)
+                && intent
+                    .record
+                    .copy_observations
+                    .as_ref()
+                    .is_some_and(|observations| {
+                        observations.len() == ids.len() && observations.iter().all(|done| *done)
+                    }),
             "Incomplete continuous sync copy acknowledgements"
         );
         for (index, id) in ids.iter().enumerate() {
@@ -4373,9 +4381,7 @@ mod tests {
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());
-        assert!(db
-            .acknowledge_continuous_sync_copies(&intent, &[])
-            .is_err());
+        assert!(db.acknowledge_continuous_sync_copies(&intent, &[]).is_err());
         assert!(db
             .acknowledge_continuous_sync_copies(&intent, &["wrong".into()])
             .is_err());
