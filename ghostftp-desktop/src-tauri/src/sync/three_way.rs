@@ -113,6 +113,10 @@ pub fn compare(
     validate_snapshot(local)?;
     validate_snapshot(remote)?;
     if let Some(base) = baseline {
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(&base.revision).is_ok(),
+            "invalid three-way checkpoint revision"
+        );
         validate_snapshot(&base.local)?;
         validate_snapshot(&base.remote)?;
         anyhow::ensure!(base.local == base.remote, "invalid common checkpoint");
@@ -366,6 +370,20 @@ fn validate_decision_coverage(
     Ok(())
 }
 
+/// Reject case-folded root aliases without building an intermediate union.
+/// An identical path shared by both inventories is not an alias.
+fn validate_root_aliases(local: &Snapshot, remote: &Snapshot) -> Result<()> {
+    let mut names = BTreeMap::new();
+    for path in local.keys().chain(remote.keys()) {
+        if !path.contains('/') {
+            if let Some(previous) = names.insert(path.to_lowercase(), path.as_str()) {
+                anyhow::ensure!(previous == path.as_str(), "Ambiguous filename alias");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Only a bounded, flat batch of genuinely absent local regular files is
 /// executable. A modification, deletion, directory, alias or conflict must
 /// not be silently treated as an addition.
@@ -379,16 +397,7 @@ pub fn missing_download_paths(
         "Select a comparison with one to 32 missing local files"
     );
     validate_decision_coverage(decisions, local, remote)?;
-    let mut names = BTreeSet::new();
-    for path in remote.keys().chain(local.keys()) {
-        if !path.contains('/') {
-            names.insert((path.to_lowercase(), path));
-        }
-    }
-    let mut folded = BTreeSet::new();
-    for (name, _) in names {
-        anyhow::ensure!(folded.insert(name), "Ambiguous local filename alias");
-    }
+    validate_root_aliases(local, remote)?;
     let mut paths = Vec::with_capacity(decisions.len());
     for (path, decision) in decisions {
         anyhow::ensure!(
@@ -425,16 +434,8 @@ pub(crate) fn missing_bidirectional_plan(
         "Select a comparison with one to 32 missing files"
     );
     validate_decision_coverage(decisions, local, remote)?;
-    let mut names = BTreeSet::new();
+    validate_root_aliases(local, remote)?;
     let mut expected = local.clone();
-    for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
-        if !path.contains('/') {
-            anyhow::ensure!(
-                names.insert(path.to_lowercase()),
-                "Ambiguous filename alias"
-            );
-        }
-    }
     for (path, node) in remote {
         if let Some(existing) = expected.insert(path.clone(), node.clone()) {
             anyhow::ensure!(existing == *node, "Existing files differ");
@@ -692,6 +693,32 @@ mod tests {
         let mut decisions = compare(None, &local, &remote).unwrap();
         assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_ok());
         decisions.remove("local.txt");
+        assert!(missing_download_paths(&decisions, &local, &remote).is_err());
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_err());
+    }
+
+    #[test]
+    fn invalid_checkpoint_revision_is_rejected_by_comparison() {
+        let same = single(b"old");
+        let checkpoint = Checkpoint {
+            revision: "invalid".into(),
+            local: same.clone(),
+            remote: same.clone(),
+        };
+        assert!(compare(Some(&checkpoint), &same, &same).is_err());
+    }
+
+    #[test]
+    fn root_alias_validation_accepts_shared_names_but_rejects_case_collisions() {
+        let local = single(b"shared");
+        let mut remote = local.clone();
+        remote.insert("new.txt".into(), file(b"new"));
+        let decisions = compare(None, &local, &remote).unwrap();
+        assert!(missing_download_paths(&decisions, &local, &remote).is_ok());
+        assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_ok());
+
+        remote.insert("NEW.txt".into(), file(b"alias"));
+        let decisions = compare(None, &local, &remote).unwrap();
         assert!(missing_download_paths(&decisions, &local, &remote).is_err());
         assert!(missing_bidirectional_plan(&decisions, &local, &remote).is_err());
     }
