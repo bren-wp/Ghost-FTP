@@ -7309,7 +7309,7 @@ async fn dispatch_upload(
             mgr.checkpoint(id, 0).await?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
             ensure_upload_promotion_allowed(mgr, id).await?;
-            promote_remote_upload(session, &staging, final_remote, allow_replace)
+            promote_remote_upload(session, &staging, final_remote, allow_replace, None)
                 .await
                 .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }
@@ -7334,7 +7334,10 @@ async fn dispatch_upload(
             );
             verify_local_upload_snapshot(local, source_snapshot).await?;
             ensure_upload_promotion_allowed(mgr, id).await?;
-            promote_remote_upload(session, &staging, final_remote, allow_replace)
+            // A successful RNTO is not sufficient completion evidence. Any
+            // failure after entering promotion is uncertain and must not be
+            // automatically replayed against the now-visible destination.
+            promote_remote_upload(session, &staging, final_remote, allow_replace, Some(expected))
                 .await
                 .map_err(|source| anyhow::Error::new(UploadPromotionUnconfirmed(source)))
         }

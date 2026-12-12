@@ -238,29 +238,42 @@ pub(super) async fn verify_ftp_upload_staging_content(
     expected: (u64, [u8; 32]),
 ) -> Result<()> {
     let remote = staging.to_string();
-    let (stored, digest) = session
-        .with_stream(move |stream| {
-            let size = stream.size(&remote)? as u64;
-            anyhow::ensure!(size == expected.0, "FTP staged upload size mismatch");
-            let mut sink = crate::diff::HashSink(Sha256::new());
-            let received = stream.retr_to_writer(&remote, &mut sink)?;
-            anyhow::ensure!(
-                received == size,
-                "FTP staged upload readback length mismatch"
-            );
-            let after = stream.size(&remote)? as u64;
-            anyhow::ensure!(after == size, "FTP staging size changed during readback");
-            Ok((received, sink.0.finalize().into()))
-        })
+    session
+        .with_stream(move |stream| verify_ftp_remote_content(stream, &remote, expected))
         .await
-        .context("FTP staged upload content verification failed")?;
-    verify_ftp_staging_identity(expected, (stored, digest))
+        .context("FTP staged upload content verification failed")
 }
 
-fn verify_ftp_staging_identity(expected: (u64, [u8; 32]), observed: (u64, [u8; 32])) -> Result<()> {
+fn verify_ftp_remote_content(
+    stream: &mut crate::session::ftp::FtpStreamKind,
+    remote: &str,
+    expected: (u64, [u8; 32]),
+) -> Result<()> {
+    let size = stream.size(remote)? as u64;
+    anyhow::ensure!(size == expected.0, "FTP upload readback size mismatch");
+    let mut sink = crate::diff::HashSink(Sha256::new());
+    let received = stream.retr_to_writer(remote, &mut sink)?;
+    anyhow::ensure!(received == size, "FTP upload readback length mismatch");
+    let after = stream.size(remote)? as u64;
+    anyhow::ensure!(after == size, "FTP upload size changed during readback");
+    verify_ftp_content_identity(expected, (received, sink.0.finalize().into()))
+}
+
+// The same exclusive control admission covers RNTO and its readback. A
+// failed rename must not be hidden by a matching pre-existing destination.
+fn promote_then_verify<S>(
+    stream: &mut S,
+    promote: impl FnOnce(&mut S) -> Result<()>,
+    verify: impl FnOnce(&mut S) -> Result<()>,
+) -> Result<()> {
+    promote(stream)?;
+    verify(stream).context("FTP destination verification after promotion failed")
+}
+
+fn verify_ftp_content_identity(expected: (u64, [u8; 32]), observed: (u64, [u8; 32])) -> Result<()> {
     anyhow::ensure!(
         expected == observed,
-        "FTP staged upload SHA-256 or length mismatch; promotion refused"
+        "FTP upload SHA-256 or length mismatch"
     );
     Ok(())
 }
@@ -273,6 +286,7 @@ pub(super) async fn promote_remote_upload(
     staging: &str,
     final_remote: &str,
     allow_replace: bool,
+    ftp_expected: Option<(u64, [u8; 32])>,
 ) -> Result<()> {
     remotefs::validate_protocol_mutation_path(staging)?;
     remotefs::validate_protocol_mutation_path(final_remote)?;
@@ -295,6 +309,7 @@ pub(super) async fn promote_remote_upload(
             Ok(())
         }
         Session::Ftp(ftp) => {
+            let expected = ftp_expected.context("FTP promotion requires a source digest")?;
             if !allow_replace {
                 anyhow::ensure!(
                     !remotefs::ftp::path_exists_fail_closed(ftp, final_remote).await?,
@@ -304,10 +319,15 @@ pub(super) async fn promote_remote_upload(
             let source = staging.to_string();
             let target = final_remote.to_string();
             ftp.with_stream(move |stream| {
-                stream
-                    .rename(&source, &target)
-                    .context("FTP server could not safely promote verified upload")?;
-                Ok(())
+                promote_then_verify(
+                    stream,
+                    |stream| {
+                        stream
+                            .rename(&source, &target)
+                            .context("FTP server could not safely promote verified upload")
+                    },
+                    |stream| verify_ftp_remote_content(stream, &target, expected),
+                )
             })
             .await
         }
@@ -324,10 +344,48 @@ mod tests {
         let original: [u8; 32] = Sha256::digest(b"original").into();
         let corrupt: [u8; 32] = Sha256::digest(b"modified").into();
         let empty: [u8; 32] = Sha256::digest(b"").into();
-        assert!(verify_ftp_staging_identity((8, original), (8, original)).is_ok());
-        assert!(verify_ftp_staging_identity((8, original), (8, corrupt)).is_err());
-        assert!(verify_ftp_staging_identity((8, original), (7, original)).is_err());
-        assert!(verify_ftp_staging_identity((0, empty), (0, empty)).is_ok());
+        assert!(verify_ftp_content_identity((8, original), (8, original)).is_ok());
+        assert!(verify_ftp_content_identity((8, original), (8, corrupt)).is_err());
+        assert!(verify_ftp_content_identity((8, original), (7, original)).is_err());
+        assert!(verify_ftp_content_identity((0, empty), (0, empty)).is_ok());
+    }
+
+    #[test]
+    fn promotion_requires_successful_destination_readback() {
+        let mut calls = Vec::new();
+        let result = promote_then_verify(
+            &mut calls,
+            |calls| {
+                calls.push("rename");
+                Ok(())
+            },
+            |calls| {
+                calls.push("readback");
+                anyhow::bail!("connection reset by peer")
+            },
+        );
+        let error = super::super::UploadPromotionUnconfirmed(result.unwrap_err());
+        let error = anyhow::Error::new(error);
+        assert!(!super::super::is_safe_staged_upload_retry(&error));
+        assert_eq!(calls, ["rename", "readback"]);
+    }
+
+    #[test]
+    fn failed_rename_cannot_be_confirmed_by_preexisting_destination() {
+        let mut calls = Vec::new();
+        let result = promote_then_verify(
+            &mut calls,
+            |calls| {
+                calls.push("rename");
+                anyhow::bail!("rename failed")
+            },
+            |calls| {
+                calls.push("readback");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, ["rename"]);
     }
 
     #[tokio::test]
