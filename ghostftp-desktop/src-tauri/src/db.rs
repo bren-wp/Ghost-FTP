@@ -3977,10 +3977,8 @@ mod tests {
             ("continuous-sync-redo-before-witness@2", Some(false)),
             ("continuous-sync-witness-before-commit@2", Some(true)),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "ghostftp-continuous-kill-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("ghostftp-continuous-kill-{}", uuid::Uuid::new_v4()));
             crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
             let path = root.join("ghostftp.db");
             let db = Db::open(&path).unwrap();
