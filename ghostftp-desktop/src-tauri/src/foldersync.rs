@@ -447,6 +447,7 @@ impl FolderSync {
         }
         let _lifecycle = self.lifecycle.lock().await;
         let _idle = self.idle_pair(&pair.id).await?;
+        self.db.ensure_continuous_sync_idle(&pair.id)?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -471,6 +472,7 @@ impl FolderSync {
         let _maintenance = app.state::<AppState>().transfers.background_admission()?;
         let _lifecycle = self.lifecycle.lock().await;
         let _idle = self.idle_pair(id).await?;
+        self.db.ensure_continuous_sync_idle(id)?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -776,6 +778,10 @@ async fn reconcile_inner(
         let completion = wait_for_transfers(&state.transfers, pending_batch).await;
         release_verified_batch(pending_batch, completion)?;
     }
+    // The persistent witness is checked even when no in-memory batch exists.
+    // Never use a fresh scan to silently authorize replay of an interrupted
+    // generation whose individual operations have not yet been resolved.
+    state.db.ensure_continuous_sync_idle(&pair.id)?;
     // Recheck at execution time: a previously configured directory can turn
     // into a symlink or vanish before the next polling/watch reconcile.
     // Never plan Mirror deletions against a redirected or missing local root.
@@ -844,6 +850,8 @@ async fn reconcile_inner(
         return Ok(warning);
     }
 
+    let digest = continuous_plan_digest(pair, &plan)?;
+    let intent = state.db.begin_continuous_sync(&pair.id, &digest)?;
     crate::commands::execute_sync_plan_tracked(session, plan, &state.transfers, app, pending_batch)
         .await
         .context("executing sync")?;
@@ -860,7 +868,19 @@ async fn reconcile_inner(
         validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
         snapshot_index(&state.db, &pair.id, &source_tree)?;
     }
+    state.db.complete_continuous_sync(intent)?;
     Ok(warning)
+}
+
+/// Hash the exact reviewed mutation set without constructing a second copy
+/// of the potentially large serialized plan. This is intent identity, not
+/// proof that any destination file has the expected contents.
+fn continuous_plan_digest(pair: &SyncPair, plan: &SyncPlan) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut sink = crate::diff::HashSink(Sha256::new());
+    serde_json::to_writer(&mut sink, &("ghostftp-continuous-plan-v1", pair, plan))?;
+    Ok(format!("{:x}", sink.0.finalize()))
 }
 
 /// Re-scan strictly: partial listings, source additions/removals and changed
