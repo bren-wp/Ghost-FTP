@@ -282,6 +282,51 @@ struct ContinuousSyncManifest {
 // Bound serialized records before writing either durable transition.
 const MAX_CONTINUOUS_SYNC_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Refuse oversized JSON during serialization, not after allocating the
+/// complete string. Reserve geometrically without exceeding the logical cap.
+struct ContinuousSyncJsonBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for ContinuousSyncJsonBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(buf.len())
+            .filter(|needed| *needed <= self.limit)
+            .ok_or_else(|| std::io::Error::other("Oversized continuous sync JSON"))?;
+        if needed > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .max(1024)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn continuous_sync_json<T: Serialize>(value: &T, limit: usize) -> Result<String> {
+    let mut buffer = ContinuousSyncJsonBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value)?;
+    Ok(String::from_utf8(buffer.bytes)?)
+}
+
 impl ContinuousSyncRecord {
     fn validate(&self) -> Result<()> {
         uuid::Uuid::parse_str(&self.generation)?;
@@ -392,6 +437,13 @@ impl ContinuousSyncIntent {
 struct ContinuousSyncRedo {
     old_digest: Option<String>,
     next: ContinuousSyncRecord,
+}
+
+/// Identical serialized fields to the owned redo; avoid cloning its manifest.
+#[derive(Serialize)]
+struct ContinuousSyncRedoRef<'a> {
+    old_digest: Option<String>,
+    next: &'a ContinuousSyncRecord,
 }
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
@@ -988,8 +1040,17 @@ impl Db {
     fn continuous_sync_digest(&self, pair_id: &str, payload: &str) -> Result<String> {
         use sha2::{Digest, Sha256};
 
-        let evidence = self.continuous_sync_evidence(pair_id, payload)?;
-        Ok(format!("{:x}", Sha256::digest(&evidence)))
+        let mut sink = crate::diff::HashSink(Sha256::new());
+        serde_json::to_writer(
+            &mut sink,
+            &(
+                "ghostftp-continuous-sync-record-v1",
+                self.recovery_scope()?,
+                pair_id,
+                payload,
+            ),
+        )?;
+        Ok(format!("{:x}", sink.0.finalize()))
     }
 
     fn read_continuous_sync_row(
@@ -1016,9 +1077,11 @@ impl Db {
             let proof = proof.context("Oversized or missing continuous sync journal proof")?;
             let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(&evidence));
+            drop(evidence);
             let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
             record.validate()?;
-            let digest = self.continuous_sync_digest(pair_id, &payload)?;
             Ok((record, digest))
         })
         .transpose()
@@ -1089,12 +1152,8 @@ impl Db {
     ) -> Result<()> {
         let row = self.read_continuous_sync_row(conn, pair_id)?;
         let old_digest = row.map(|(_, digest)| digest);
-        let redo = ContinuousSyncRedo {
-            old_digest,
-            next: next.clone(),
-        };
+        let redo = ContinuousSyncRedoRef { old_digest, next };
         next.validate()?;
-        let payload = serde_json::to_string(&redo)?;
         // The first generation can have no predecessor digest. Reserve space
         // for its completion redo, which must include that digest.
         let limit = if next.completed {
@@ -1104,7 +1163,7 @@ impl Db {
         } else {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
-        anyhow::ensure!(payload.len() <= limit, "Oversized continuous sync redo");
+        let payload = continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -1127,11 +1186,8 @@ impl Db {
             actual == redo.old_digest,
             "Continuous sync redo predecessor mismatch"
         );
-        let payload = serde_json::to_string(&redo.next)?;
-        anyhow::ensure!(
-            payload.len() <= MAX_CONTINUOUS_SYNC_RECORD_BYTES,
-            "Oversized continuous sync journal"
-        );
+        let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
+            .context("Serialize continuous sync journal")?;
         let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -1162,8 +1218,10 @@ impl Db {
         };
         let account = self.continuous_sync_account(pair_id)?;
         let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
-        let next_digest =
-            self.continuous_sync_digest(pair_id, &serde_json::to_string(&redo.next)?)?;
+        let next_digest = self.continuous_sync_digest(
+            pair_id,
+            &continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?,
+        )?;
         anyhow::ensure!(
             redo.old_digest.as_deref() != Some(next_digest.as_str()),
             "Continuous sync redo is not a transition"
@@ -1210,7 +1268,10 @@ impl Db {
             &redo.next == next && self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
             "Continuous sync redo changed"
         );
-        let digest = self.continuous_sync_digest(pair_id, &serde_json::to_string(next)?)?;
+        let digest = self.continuous_sync_digest(
+            pair_id,
+            &continuous_sync_json(next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?,
+        )?;
         let account = self.continuous_sync_account(pair_id)?;
         self.write_sync_witness(&account, &digest)?;
         #[cfg(test)]
@@ -4482,6 +4543,18 @@ mod tests {
     }
 
     #[test]
+    fn continuous_sync_json_enforces_encoded_byte_limit() {
+        let value = ("escaped \" quote", "line\nŽ");
+        let expected = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            continuous_sync_json(&value, expected.len()).unwrap(),
+            expected
+        );
+        assert!(continuous_sync_json(&value, expected.len() - 1).is_err());
+        assert!(continuous_sync_json(&value, 0).is_err());
+    }
+
+    #[test]
     fn legacy_continuous_sync_record_preserves_authenticated_bytes() {
         let payload = r#"{"generation":"d85367c0-0377-4250-bc7b-9b0cd60ee147","plan_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","completed":false}"#;
         let record: ContinuousSyncRecord = serde_json::from_str(payload).unwrap();
@@ -4494,6 +4567,20 @@ mod tests {
         );
         let record: ContinuousSyncRecord = serde_json::from_str(&counted).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), counted);
+        assert_eq!(continuous_sync_json(&record, counted.len()).unwrap(), counted);
+        let redo = ContinuousSyncRedo {
+            old_digest: Some("b".repeat(64)),
+            next: record.clone(),
+        };
+        let borrowed = ContinuousSyncRedoRef {
+            old_digest: redo.old_digest.clone(),
+            next: &record,
+        };
+        let owned_bytes = serde_json::to_string(&redo).unwrap();
+        assert_eq!(
+            continuous_sync_json(&borrowed, owned_bytes.len()).unwrap(),
+            owned_bytes
+        );
         assert!(record.transfer_id(0).is_ok());
         assert!(record.transfer_id(2).is_err());
     }
@@ -4522,9 +4609,13 @@ mod tests {
                 .unwrap();
         }
         let account = db.continuous_sync_account("armed").unwrap();
-        let digest = db
-            .continuous_sync_digest("armed", &serde_json::to_string(&next).unwrap())
-            .unwrap();
+        let payload = serde_json::to_string(&next).unwrap();
+        let digest = db.continuous_sync_digest("armed", &payload).unwrap();
+        {
+            use sha2::{Digest, Sha256};
+            let evidence = db.continuous_sync_evidence("armed", &payload).unwrap();
+            assert_eq!(digest, format!("{:x}", Sha256::digest(&evidence)));
+        }
         db.write_sync_witness(&account, &digest).unwrap();
         drop(db);
 
