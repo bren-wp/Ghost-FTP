@@ -851,10 +851,9 @@ async fn reconcile_inner(
     }
 
     let digest = continuous_plan_digest(pair, &plan)?;
-    let intent =
-        state
-            .db
-            .begin_continuous_sync(&pair.id, &digest, u64::try_from(plan.copies.len())?)?;
+    let intent = state
+        .db
+        .begin_continuous_sync(&pair.id, &digest, &pair.profile_id, &plan)?;
     crate::commands::execute_sync_plan_tracked(
         session,
         plan,

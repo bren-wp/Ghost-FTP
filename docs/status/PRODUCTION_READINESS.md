@@ -24,6 +24,8 @@ The owner-approved [PR #385](https://github.com/bren-wp/Ghost-FTP/pull/385) adds
 
 Commit [`46785f7`](https://github.com/bren-wp/Ghost-FTP/commit/46785f76aa67c5558c88282cacb1c845fabe2632) adds a native three-way decision-coverage guard to both missing-file planners before transfer admission and regression coverage for incomplete decision maps. Implementation is present; execution of the new regression and exact-head CI remain unverified at the time of this record. The guard does not establish durable per-operation evidence or complete bidirectional acceptance. No independent native or provider acceptance is inferred from the previous CI results.
 
+The six candidate workflows also succeeded on `c2a7c9075431bcb395bf730df445a60d1d8ce8c8` ([quality #5284](https://github.com/bren-wp/Ghost-FTP/actions/runs/49013232887)); the historical screenshot workflow was skipped. The continuous-sync journal now includes the exact planned copy/delete manifest and connection profile identifier in the authenticated record and redo, retaining legacy serialization and deterministic transfer identifiers. The executor checks the exact plan and profile before mutation. The serialized journal/redo is bounded to 64 MiB and oversized plans fail before admission. This is intent evidence, not authenticated per-operation results or complete recovery. New regression execution and exact-head CI remain pending.
+
 ## High-priority next work
 
 Enforce GitHub branch protection requiring PR reviews and all mandatory status checks; confirm Windows/Linux signing and install/upgrade/rollback evidence; test authorized cloud tenants; verify SSH/FTPS identity and protected vaults under failure; benchmark large concurrent transfers; and complete keyboard/screen-reader/resize QA.
