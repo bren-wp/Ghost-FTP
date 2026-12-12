@@ -89,50 +89,53 @@ fn collect_recursive_delete_targets(
     Ok(out)
 }
 
-/// Walk the tree without deleting any part of it until the complete bounded
-/// inventory succeeds. Existing reverse-order removal is preserved.
-pub(super) async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> {
-    let to_delete = session
-        .with_stream({
-            let root = root.clone();
-            move |stream| {
-                let inventory = collect_recursive_delete_targets(&root, |directory| {
-                    list_lines_with_dot_visibility(stream, directory)
-                });
-                // Only a completed LIST with insufficient visibility is
-                // known to be synchronized. No mutation has been issued.
-                // Keep all transport/parser failures on the retirement path.
-                match inventory {
-                    Err(error) if error.is::<IncompleteRecursiveListing>() => Ok(Err(error)),
-                    other => other.map(Ok),
-                }
-            }
-        })
-        .await??;
+/// Execute only a completed inventory, stopping on the first failure.
+fn execute_recursive_delete_targets(
+    root: &str,
+    targets: &[(String, bool)],
+    mut delete: impl FnMut(&str, bool) -> Result<()>,
+) -> Result<()> {
+    for (path, is_dir) in targets.iter().rev() {
+        delete(path, *is_dir).with_context(|| format!("FTP delete {path}"))?;
+    }
+    delete(root, true).with_context(|| format!("FTP RMD {root}"))
+}
 
+/// Walk the tree without deleting any part of it until the complete bounded
+/// inventory succeeds. Hold the same control lock during removal so another
+/// operation on this session cannot invalidate the inventory before deletion.
+/// Independent connections can still change server state; FTP has no
+/// transactional recursive delete operation.
+pub(super) async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> {
     session
         .with_stream(move |stream| {
-            for (p, is_dir) in to_delete.iter().rev() {
-                let res = if *is_dir {
-                    stream.rmdir(p)
+            let inventory = collect_recursive_delete_targets(&root, |directory| {
+                list_lines_with_dot_visibility(stream, directory)
+            });
+            let targets = match inventory {
+                // A completed LIST with insufficient visibility is a local
+                // refusal, not an ambiguous control-channel failure.
+                Err(error) if error.is::<IncompleteRecursiveListing>() => return Ok(Err(error)),
+                other => other?,
+            };
+            execute_recursive_delete_targets(&root, &targets, |path, is_dir| {
+                if is_dir {
+                    stream.rmdir(path)
                 } else {
-                    stream.rm(p)
-                };
-                res.with_context(|| format!("FTP delete {p}"))?;
-            }
-            stream
-                .rmdir(&root)
-                .with_context(|| format!("FTP RMD {root}"))?;
-            Ok(())
+                    stream.rm(path)
+                }
+            })?;
+            Ok(Ok(()))
         })
-        .await
+        .await?
 }
 
 #[cfg(test)]
 mod ftp_recursive_delete_safety_tests {
     use super::{
-        collect_recursive_delete_targets, require_complete_listing_for_recursive_delete,
-        IncompleteRecursiveListing, FTP_RECURSIVE_DELETE_MAX_ENTRIES,
+        collect_recursive_delete_targets, execute_recursive_delete_targets,
+        require_complete_listing_for_recursive_delete, IncompleteRecursiveListing,
+        FTP_RECURSIVE_DELETE_MAX_ENTRIES,
     };
 
     fn file(name: &str) -> String {
@@ -172,6 +175,54 @@ mod ftp_recursive_delete_safety_tests {
         assert_eq!(
             deletion_order,
             vec!["/root/sub/inside.txt", "/root/.env", "/root/sub"]
+        );
+    }
+
+    #[test]
+    fn execution_stops_on_first_failed_delete_without_removing_root() {
+        let targets = vec![
+            ("/root/sub".to_string(), true),
+            ("/root/other.txt".to_string(), false),
+            ("/root/sub/first.txt".to_string(), false),
+        ];
+        let mut attempted = Vec::new();
+        let error = execute_recursive_delete_targets("/root", &targets, |path, is_dir| {
+            attempted.push((path.to_string(), is_dir));
+            if path == "/root/other.txt" {
+                anyhow::bail!("server denied deletion");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            attempted,
+            vec![
+                ("/root/sub/first.txt".to_string(), false),
+                ("/root/other.txt".to_string(), false),
+            ]
+        );
+        assert!(error.to_string().contains("/root/other.txt"));
+    }
+
+    #[test]
+    fn successful_execution_removes_root_last() {
+        let targets = vec![
+            ("/root/sub".to_string(), true),
+            ("/root/sub/file.txt".to_string(), false),
+        ];
+        let mut attempted = Vec::new();
+        execute_recursive_delete_targets("/root", &targets, |path, is_dir| {
+            attempted.push((path.to_string(), is_dir));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            attempted,
+            vec![
+                ("/root/sub/file.txt".to_string(), false),
+                ("/root/sub".to_string(), true),
+                ("/root".to_string(), true),
+            ]
         );
     }
 
