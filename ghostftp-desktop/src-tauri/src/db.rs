@@ -3938,7 +3938,10 @@ mod tests {
         assert!(db.ensure_continuous_sync_idle("armed").is_err());
         {
             let conn = db.conn.lock().unwrap();
-            assert!(db.read_continuous_sync_redo(&conn, "armed").unwrap().is_none());
+            assert!(db
+                .read_continuous_sync_redo(&conn, "armed")
+                .unwrap()
+                .is_none());
             assert_eq!(db.read_continuous_sync(&conn, "armed").unwrap(), Some(next));
         }
         assert!(db.begin_continuous_sync("armed", &"b".repeat(64)).is_err());
