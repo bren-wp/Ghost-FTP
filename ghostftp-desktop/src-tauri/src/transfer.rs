@@ -1181,7 +1181,7 @@ use download_staging::{
 };
 use remote_upload_staging::{
     capture_local_upload_snapshot, fresh_remote_upload_staging_path, full_source_sha256,
-    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_size,
+    preflight_ftp_upload_staging, promote_remote_upload, verify_ftp_upload_staging_content,
     verify_local_upload_snapshot, LocalUploadSnapshot,
 };
 use retry_gate::RetryGates;
@@ -6998,12 +6998,25 @@ async fn run_upload_task(
     } else {
         None
     };
+    let ftp_source_digest = if matches!(&*session, Session::Ftp(_)) {
+        match full_source_sha256(&local).await {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                finalize(&mgr, &id, &app, Err(error)).await;
+                mgr.bump_queue(&app).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let res = loop {
         let request = UploadAttempt {
             local: &local,
             final_remote: &final_remote,
             allow_replace,
             source_snapshot: source_snapshot.as_ref(),
+            ftp_source_digest,
         };
         let attempt = dispatch_upload(&mgr, &id, &session, request, &app).await;
         match attempt {
@@ -7266,6 +7279,7 @@ struct UploadAttempt<'a> {
     final_remote: &'a str,
     allow_replace: bool,
     source_snapshot: Option<&'a LocalUploadSnapshot>,
+    ftp_source_digest: Option<(u64, [u8; 32])>,
 }
 
 /// Backend dispatch for a single-file upload.
@@ -7281,6 +7295,7 @@ async fn dispatch_upload(
         final_remote,
         allow_replace,
         source_snapshot,
+        ftp_source_digest,
     } = request;
     match &**session {
         Session::Ssh(ssh) => {
@@ -7300,18 +7315,24 @@ async fn dispatch_upload(
         }
         Session::Ftp(ftp) => {
             let source_snapshot = source_snapshot.context("FTP source identity not captured")?;
+            let expected = ftp_source_digest.context("FTP source digest not captured")?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
+            anyhow::ensure!(
+                full_source_sha256(local).await? == expected,
+                "FTP source content changed before upload"
+            );
             let staging = fresh_remote_upload_staging_path(final_remote, id)?;
             preflight_ftp_upload_staging(ftp, &staging).await?;
             mgr.run_ftp_upload(id, ftp.clone(), local, &staging, app, source_snapshot)
                 .await?;
             mgr.checkpoint(id, 0).await?;
             verify_local_upload_snapshot(local, source_snapshot).await?;
-            let expected = tokio::fs::metadata(local)
-                .await
-                .context("stat uploaded FTP source")?
-                .len();
-            verify_ftp_upload_staging_size(ftp, &staging, expected).await?;
+            verify_ftp_upload_staging_content(ftp, &staging, expected).await?;
+            anyhow::ensure!(
+                full_source_sha256(local).await? == expected,
+                "FTP source content changed before promotion"
+            );
+            verify_local_upload_snapshot(local, source_snapshot).await?;
             ensure_upload_promotion_allowed(mgr, id).await?;
             promote_remote_upload(session, &staging, final_remote, allow_replace)
                 .await

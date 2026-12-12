@@ -228,23 +228,42 @@ pub(super) async fn preflight_ftp_upload_staging(
     Ok(())
 }
 
-/// FTP's successful local write count is not proof that the server stored
-/// all bytes. Refuse remote promotion unless the server can also confirm SIZE.
-/// If SIZE is unsupported, preserve the existing destination and surface an
-/// error rather than silently accepting a possibly incomplete replacement.
-pub(super) async fn verify_ftp_upload_staging_size(
+/// SIZE alone does not establish content identity. Require a full streaming
+/// readback of the staging file before exposing it under the destination name.
+/// FTP does not provide atomic conditional rename, so external mutation
+/// between verification and promotion remains a protocol limitation.
+pub(super) async fn verify_ftp_upload_staging_content(
     session: &Arc<crate::session::FtpSession>,
     staging: &str,
-    expected: u64,
+    expected: (u64, [u8; 32]),
 ) -> Result<()> {
     let remote = staging.to_string();
-    let stored = session
-        .with_stream(move |stream| Ok(stream.size(&remote)? as u64))
+    let (stored, digest) = session
+        .with_stream(move |stream| {
+            let size = stream.size(&remote)? as u64;
+            anyhow::ensure!(size == expected.0, "FTP staged upload size mismatch");
+            let mut sink = crate::diff::HashSink(Sha256::new());
+            let received = stream.retr_to_writer(&remote, &mut sink)?;
+            anyhow::ensure!(
+                received == size,
+                "FTP staged upload readback length mismatch"
+            );
+            let after = stream.size(&remote)? as u64;
+            anyhow::ensure!(after == size, "FTP staging size changed during readback");
+            Ok((received, sink.0.finalize().into()))
+        })
         .await
-        .context("FTP server must support SIZE for safe upload promotion")?;
+        .context("FTP staged upload content verification failed")?;
+    verify_ftp_staging_identity(expected, (stored, digest))
+}
+
+fn verify_ftp_staging_identity(
+    expected: (u64, [u8; 32]),
+    observed: (u64, [u8; 32]),
+) -> Result<()> {
     anyhow::ensure!(
-        stored == expected,
-        "FTP staged upload size mismatch: expected {expected} bytes, server stored {stored}"
+        expected == observed,
+        "FTP staged upload SHA-256 or length mismatch; promotion refused"
     );
     Ok(())
 }
@@ -302,6 +321,17 @@ pub(super) async fn promote_remote_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_upload_requires_exact_length_and_digest() {
+        let original: [u8; 32] = Sha256::digest(b"original").into();
+        let corrupt: [u8; 32] = Sha256::digest(b"modified").into();
+        let empty: [u8; 32] = Sha256::digest(b"").into();
+        assert!(verify_ftp_staging_identity((8, original), (8, original)).is_ok());
+        assert!(verify_ftp_staging_identity((8, original), (8, corrupt)).is_err());
+        assert!(verify_ftp_staging_identity((8, original), (7, original)).is_err());
+        assert!(verify_ftp_staging_identity((0, empty), (0, empty)).is_ok());
+    }
 
     #[tokio::test]
     async fn sampled_fingerprint_handles_empty_single_byte_and_window_boundaries() {

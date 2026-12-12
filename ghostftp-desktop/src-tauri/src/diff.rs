@@ -410,19 +410,22 @@ async fn hash_object(obj: &Arc<ObjectSession>, path: &str) -> Result<String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+/// Shared bounded-memory SHA-256 sink for native FTP reads.
+pub(crate) struct HashSink(pub(crate) Sha256);
+
+impl std::io::Write for HashSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// FTP is a blocking API driven from a worker thread; hash into a `Write` sink
 /// as the file streams so we never buffer it whole.
 async fn hash_ftp(ftp: &Arc<FtpSession>, path: &str) -> Result<String> {
-    struct HashSink(Sha256);
-    impl std::io::Write for HashSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.update(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let path = path.to_string();
     ftp.with_stream(move |stream| {
         let mut sink = HashSink(Sha256::new());
