@@ -1035,10 +1035,14 @@ impl Db {
         };
         next.validate()?;
         let payload = serde_json::to_string(&redo)?;
-        anyhow::ensure!(
-            payload.len() <= MAX_CONTINUOUS_SYNC_RECORD_BYTES,
-            "Oversized continuous sync redo"
-        );
+        // The first generation can have no predecessor digest. Reserve space
+        // for its completion redo, which must include that digest.
+        let limit = if next.completed {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES
+        } else {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
+        };
+        anyhow::ensure!(payload.len() <= limit, "Oversized continuous sync redo");
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -4022,7 +4026,8 @@ mod tests {
 
     #[test]
     fn continuous_sync_manifest_binds_plan_and_profile_across_reopen() {
-        use crate::sync::{SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy};
+        use crate::remotefs::FileKind;
+        use crate::sync::{SyncDelete, SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy};
 
         let root = std::env::temp_dir().join(format!(
             "ghostftp-continuous-manifest-{}",
@@ -4032,7 +4037,7 @@ mod tests {
         let path = root.join("ghostftp.db");
         let plan = SyncPlan {
             direction: SyncDirection::LocalToRemote,
-            strategy: SyncStrategy::Additive,
+            strategy: SyncStrategy::Mirror,
             local_root: "/local".into(),
             remote_root: "/remote".into(),
             copies: vec![SyncFile {
@@ -4042,7 +4047,14 @@ mod tests {
                 size: 3,
                 reason: SyncReason::Missing,
             }],
-            deletes: Vec::new(),
+            deletes: vec![SyncDelete {
+                relative: "obsolete.txt".into(),
+                path: "/remote/obsolete.txt".into(),
+                kind: FileKind::File,
+                size: 2,
+                modified: 123,
+                etag: Some("reviewed".into()),
+            }],
             total_bytes: 3,
             inventory_fingerprint: String::new(),
             preview_session_id: None,
@@ -4056,6 +4068,9 @@ mod tests {
         let mut changed = plan.clone();
         changed.copies[0].destination_path = "/remote/other.txt".into();
         assert!(intent.validate_plan("profile", &changed).is_err());
+        let mut changed_delete = plan.clone();
+        changed_delete.deletes[0].etag = Some("different".into());
+        assert!(intent.validate_plan("profile", &changed_delete).is_err());
         let id = intent.transfer_id(0).unwrap();
         drop(db);
 
@@ -4067,6 +4082,19 @@ mod tests {
             record.validate_plan("profile", &plan).unwrap();
             assert!(record.validate_plan("profile", &changed).is_err());
             assert_eq!(record.transfer_id(0).unwrap(), id);
+            assert!(record.validate_plan("profile", &changed_delete).is_err());
+        }
+        db.complete_continuous_sync(intent).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.ensure_continuous_sync_idle("pair").unwrap();
+        let pending = db
+            .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        assert_ne!(pending.transfer_id(0).unwrap(), id);
+        {
+            let conn = db.conn.lock().unwrap();
             conn.execute(
                 "UPDATE continuous_sync_journal SET payload = replace(payload, ?1, ?2)
                  WHERE pair_id = 'pair'",
@@ -4075,7 +4103,7 @@ mod tests {
             .unwrap();
             assert!(db.read_continuous_sync(&conn, "pair").is_err());
         }
-        assert!(db.complete_continuous_sync(intent).is_err());
+        assert!(db.complete_continuous_sync(pending).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
@@ -4087,6 +4115,15 @@ mod tests {
         let record: ContinuousSyncRecord = serde_json::from_str(payload).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), payload);
         assert!(record.transfer_id(0).is_err());
+
+        let counted = payload.replace(
+            r#""completed":false}"#,
+            r#""completed":false,"copy_count":2}"#,
+        );
+        let record: ContinuousSyncRecord = serde_json::from_str(&counted).unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), counted);
+        assert!(record.transfer_id(0).is_ok());
+        assert!(record.transfer_id(2).is_err());
     }
 
     #[test]
