@@ -1044,6 +1044,8 @@ impl Db {
         );
         self.prepare_continuous_sync_redo(&tx, pair_id, next)?;
         tx.commit()?;
+        #[cfg(test)]
+        crate::credentials::recovery_test_checkpoint("continuous-sync-redo-before-witness");
 
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let redo = self
@@ -3949,6 +3951,95 @@ mod tests {
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn continuous_sync_process_kill_recovers_only_authorized_state() {
+        const CHILD_ROOT: &str = "GHOSTFTP_CONTINUOUS_SYNC_KILL_ROOT";
+        const CHILD_POINT: &str = "GHOSTFTP_CONTINUOUS_SYNC_KILL_POINT";
+        const PAIR: &str = "crash-test-pair";
+        let digest = "a".repeat(64);
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let point = std::env::var(CHILD_POINT).unwrap();
+            crate::credentials::configure_recovery_test_vault(root.join("vault"), Some(point));
+            let db = Db::open(&root.join("ghostftp.db")).unwrap();
+            let intent = db.begin_continuous_sync(PAIR, &digest).unwrap();
+            db.complete_continuous_sync(intent).unwrap();
+            panic!("Child did not reach continuous sync checkpoint");
+        }
+
+        for (point, expected_completed) in [
+            ("continuous-sync-redo-before-witness", None),
+            ("continuous-sync-witness-before-commit", Some(false)),
+            ("continuous-sync-redo-before-witness@2", Some(false)),
+            ("continuous-sync-witness-before-commit@2", Some(true)),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "ghostftp-continuous-kill-{}",
+                uuid::Uuid::new_v4()
+            ));
+            crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+            let path = root.join("ghostftp.db");
+            let db = Db::open(&path).unwrap();
+            db.ensure_continuous_sync_idle(PAIR).unwrap();
+            drop(db);
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("continuous_sync_process_kill_recovers_only_authorized_state")
+                .env(CHILD_ROOT, &root)
+                .env(CHILD_POINT, point)
+                .spawn()
+                .unwrap();
+            let mut ready = false;
+            for _ in 0..100 {
+                if root.join("vault/checkpoint").exists() {
+                    ready = true;
+                    break;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let killed = child.kill().is_ok();
+            let status = child.wait().unwrap();
+            assert!(ready && killed && !status.success(), "{point}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("vault/checkpoint")).unwrap(),
+                point
+            );
+
+            let db = Db::open(&path).unwrap();
+            db.recover_continuous_sync(PAIR).unwrap();
+            {
+                let conn = db.conn.lock().unwrap();
+                assert!(db.read_continuous_sync_redo(&conn, PAIR).unwrap().is_none());
+                let recovered = db.read_continuous_sync(&conn, PAIR).unwrap();
+                assert_eq!(
+                    recovered.as_ref().map(|record| record.completed),
+                    expected_completed,
+                    "{point}"
+                );
+                if let Some(record) = recovered {
+                    assert_eq!(record.plan_digest, digest);
+                }
+            }
+            let idle = expected_completed != Some(false);
+            assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
+            // Repeated recovery must neither create a live execution token
+            // nor clear a pending generation.
+            assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
+            if !idle {
+                assert!(db.begin_continuous_sync(PAIR, &digest).is_err());
+            }
+
+            drop(db);
+            crate::credentials::clear_recovery_test_vault();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
