@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 mod listing;
+mod mlsd;
 mod recursive_delete;
 use listing::parse_directory_listing;
+use mlsd::parse_mlsd;
 use recursive_delete::delete_recursive;
 
 pub struct FtpFs {
@@ -109,9 +111,9 @@ fn ftp_names_may_alias(existing: &str, requested: &str) -> bool {
 }
 
 /// Prove whether an FTP path exists without turning protocol/listing failures
-/// into absence. A successful parent LIST is the proof source. When a server
-/// rejects `LIST -a`, absence of a dotfile cannot be proven and therefore
-/// fails closed instead of risking overwrite of a hidden target.
+/// into absence. A successful parent inventory is the proof source. When a
+/// server rejects `LIST -a`, a hidden target needs a complete MLSD inventory
+/// before absence can be established.
 pub async fn path_exists_fail_closed(session: &Arc<FtpSession>, path: &str) -> Result<bool> {
     if existence_target(path)?.is_none() {
         return Ok(true);
@@ -142,11 +144,20 @@ fn path_exists_on_stream(
         return Ok(true);
     }
     if name.starts_with('.') && !includes_dotfiles {
-        anyhow::bail!(
-            "FTP existence check for hidden target {name} is ambiguous because the server rejected LIST -a"
-        );
+        let lines = stream
+            .mlsd(parent)
+            .with_context(|| format!("FTP existence MLSD {parent}"))?;
+        return mlsd_target_exists(parent, name, lines);
     }
     Ok(false)
+}
+
+fn mlsd_target_exists(parent: &str, name: &str, lines: Vec<String>) -> Result<bool> {
+    let entries = parse_mlsd(parent, lines)?;
+    Ok(entries.iter().any(|(path, _)| {
+        path.rsplit_once('/')
+            .is_some_and(|(_, basename)| ftp_names_may_alias(basename, name))
+    }))
 }
 
 /// Root always exists for a concrete FTP session. Other operands must name
@@ -390,7 +401,7 @@ mod ftp_command_path_regressions {
 
 #[cfg(test)]
 mod ftp_existence_collision_tests {
-    use super::{existence_target, ftp_names_may_alias};
+    use super::{existence_target, ftp_names_may_alias, mlsd_target_exists};
 
     #[test]
     fn existence_targets_preserve_root_relative_and_unicode_paths() {
@@ -410,6 +421,24 @@ mod ftp_existence_collision_tests {
         );
         for path in ["", ".", "..", "/folder/..", "/folder/."] {
             assert!(existence_target(path).is_err());
+        }
+    }
+
+    #[test]
+    fn mlsd_hidden_target_requires_a_valid_complete_inventory() {
+        let lines = vec!["type=file; .ENV".to_string(), "type=dir; folder".to_string()];
+        assert!(mlsd_target_exists("/root", ".env", lines.clone()).unwrap());
+        assert!(!mlsd_target_exists("/root", ".other", lines).unwrap());
+        for rows in [
+            vec!["type=file; .ENV", "type=file; .ENV"],
+            vec!["type=file; .ENV", "size=1; invalid"],
+        ] {
+            assert!(mlsd_target_exists(
+                "/root",
+                ".env",
+                rows.into_iter().map(str::to_string).collect()
+            )
+            .is_err());
         }
     }
 
