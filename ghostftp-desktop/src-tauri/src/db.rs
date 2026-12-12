@@ -323,7 +323,11 @@ impl ContinuousSyncRecord {
 }
 
 impl ContinuousSyncIntent {
-    pub(crate) fn validate_plan(&self, profile_id: &str, plan: &crate::sync::SyncPlan) -> Result<()> {
+    pub(crate) fn validate_plan(
+        &self,
+        profile_id: &str,
+        plan: &crate::sync::SyncPlan,
+    ) -> Result<()> {
         self.record.validate_plan(profile_id, plan)
     }
 
@@ -4027,7 +4031,9 @@ mod tests {
     #[test]
     fn continuous_sync_manifest_binds_plan_and_profile_across_reopen() {
         use crate::remotefs::FileKind;
-        use crate::sync::{SyncDelete, SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy};
+        use crate::sync::{
+            SyncDelete, SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy,
+        };
 
         let root = std::env::temp_dir().join(format!(
             "ghostftp-continuous-manifest-{}",
@@ -4187,7 +4193,9 @@ mod tests {
             let point = std::env::var(CHILD_POINT).unwrap();
             crate::credentials::configure_recovery_test_vault(root.join("vault"), Some(point));
             let db = Db::open(&root.join("ghostftp.db")).unwrap();
-            let intent = db.begin_continuous_sync_record(PAIR, &digest, 2, None).unwrap();
+            let intent = db
+                .begin_continuous_sync_record(PAIR, &digest, 2, None)
+                .unwrap();
             db.complete_continuous_sync(intent).unwrap();
             panic!("Child did not reach continuous sync checkpoint");
         }
@@ -4252,7 +4260,9 @@ mod tests {
             // nor clear a pending generation.
             assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
             if !idle {
-                assert!(db.begin_continuous_sync_record(PAIR, &digest, 2, None).is_err());
+                assert!(db
+                    .begin_continuous_sync_record(PAIR, &digest, 2, None)
+                    .is_err());
             }
 
             drop(db);
@@ -4270,18 +4280,24 @@ mod tests {
         let plan = "a".repeat(64);
         let db = Db::open(&path).unwrap();
         db.ensure_continuous_sync_idle("pair").unwrap();
-        let intent = db.begin_continuous_sync_record("pair", &plan, 2, None).unwrap();
+        let intent = db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .unwrap();
         let first = intent.transfer_id(0).unwrap();
         let second = intent.transfer_id(1).unwrap();
         assert_ne!(first, second);
         assert!(uuid::Uuid::parse_str(&first).is_ok());
         assert!(intent.transfer_id(2).is_err());
-        assert!(db.begin_continuous_sync_record("pair", &plan, 2, None).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
         drop(db);
 
         let db = Db::open(&path).unwrap();
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
-        assert!(db.begin_continuous_sync_record("pair", &plan, 2, None).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
         {
             let conn = db.conn.lock().unwrap();
             let persisted = db.read_continuous_sync(&conn, "pair").unwrap().unwrap();
@@ -4293,7 +4309,9 @@ mod tests {
         // the database alone never reconstructs that capability.
         db.complete_continuous_sync(intent).unwrap();
         db.ensure_continuous_sync_idle("pair").unwrap();
-        let pending = db.begin_continuous_sync_record("pair", &plan, 2, None).unwrap();
+        let pending = db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .unwrap();
         assert_ne!(pending.transfer_id(0).unwrap(), first);
         db.conn
             .lock()
@@ -4301,7 +4319,9 @@ mod tests {
             .execute("DELETE FROM continuous_sync_journal", [])
             .unwrap();
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
-        assert!(db.begin_continuous_sync_record("pair", &plan, 2, None).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
 
         drop(db);
         crate::credentials::clear_recovery_test_vault();
