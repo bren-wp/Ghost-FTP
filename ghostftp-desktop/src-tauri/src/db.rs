@@ -1163,7 +1163,8 @@ impl Db {
         } else {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
-        let payload = continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
+        let payload =
+            continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -4567,7 +4568,10 @@ mod tests {
         );
         let record: ContinuousSyncRecord = serde_json::from_str(&counted).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), counted);
-        assert_eq!(continuous_sync_json(&record, counted.len()).unwrap(), counted);
+        assert_eq!(
+            continuous_sync_json(&record, counted.len()).unwrap(),
+            counted
+        );
         let redo = ContinuousSyncRedo {
             old_digest: Some("b".repeat(64)),
             next: record.clone(),
