@@ -2664,8 +2664,9 @@ pub(crate) async fn execute_sync_plan_tracked(
 ) -> anyhow::Result<()> {
     let _maintenance = transfers.background_admission()?;
     anyhow::ensure!(ids.is_empty(), "Previous sync batch has not been verified");
-    if let Some((_, intent)) = intent.as_ref() {
+    if let Some((db, intent)) = intent.as_ref() {
         intent.validate_plan(&session.profile().id, &plan)?;
+        db.verify_continuous_sync_admission(intent)?;
     }
     anyhow::ensure!(
         plan.deletes.is_empty() || matches!(plan.strategy, SyncStrategy::Mirror),

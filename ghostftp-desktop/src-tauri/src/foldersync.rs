@@ -878,7 +878,10 @@ async fn reconcile_inner(
     // history, and retain the previous checkpoint if the source drifted.
     if warning.is_none() {
         validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
-        snapshot_index(&state.db, &pair.id, &source_tree)?;
+        state
+            .db
+            .replace_continuous_sync_state_snapshot(&intent, &source_tree.files, now_ms())
+            .context("commit acknowledged sync history")?;
     }
     state.db.complete_continuous_sync(intent)?;
     Ok(warning)

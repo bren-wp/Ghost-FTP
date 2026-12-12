@@ -1258,6 +1258,37 @@ impl Db {
         })
     }
 
+    fn verify_live_continuous_sync(
+        &self,
+        conn: &Connection,
+        intent: &ContinuousSyncIntent,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !intent.record.completed
+                && self
+                    .read_continuous_sync_redo(conn, &intent.pair_id)?
+                    .is_none()
+                && self
+                    .read_continuous_sync(conn, &intent.pair_id)?
+                    .as_ref()
+                    == Some(&intent.record),
+            "Continuous sync live intent no longer matches durable evidence"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_continuous_sync_admission(
+        &self,
+        intent: &ContinuousSyncIntent,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            intent.record.results == Some(ContinuousSyncResults::default()),
+            "Continuous sync admission already has operation acknowledgements"
+        );
+        let conn = self.conn.lock().unwrap();
+        self.verify_live_continuous_sync(&conn, intent)
+    }
+
     /// Called only after the live transfer manager reports Done for every ID.
     /// Require the entire ordered identity set, not just a successful count.
     pub(crate) fn acknowledge_continuous_sync_copies(
@@ -1281,7 +1312,8 @@ impl Db {
             .results
             .context("Continuous sync acknowledgement state is missing")?;
         if results.copies == copies {
-            return Ok(());
+            let conn = self.conn.lock().unwrap();
+            return self.verify_live_continuous_sync(&conn, intent);
         }
         results.copies = copies;
         self.persist_continuous_sync_results(intent, results)
@@ -1427,6 +1459,35 @@ impl Db {
         files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
         last_synced_ms: i64,
     ) -> Result<()> {
+        self.replace_sync_state_snapshot_inner(pair_id, files, last_synced_ms, None)
+    }
+
+    pub(crate) fn replace_continuous_sync_state_snapshot(
+        &self,
+        intent: &ContinuousSyncIntent,
+        files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
+        last_synced_ms: i64,
+    ) -> Result<()> {
+        let (copies, deletes) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            intent.record.results == Some(ContinuousSyncResults { copies, deletes }),
+            "Continuous sync operation acknowledgements are incomplete"
+        );
+        self.replace_sync_state_snapshot_inner(
+            &intent.pair_id,
+            files,
+            last_synced_ms,
+            Some(intent),
+        )
+    }
+
+    fn replace_sync_state_snapshot_inner(
+        &self,
+        pair_id: &str,
+        files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
+        last_synced_ms: i64,
+        intent: Option<&ContinuousSyncIntent>,
+    ) -> Result<()> {
         anyhow::ensure!(!pair_id.is_empty(), "sync pair id cannot be empty");
         // Validate before the first destructive SQL statement. A corrupt
         // source-size conversion must never wrap to a negative SQLite INTEGER.
@@ -1437,8 +1498,11 @@ impl Db {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("begin atomic SQLite sync inventory snapshot")?;
+        if let Some(intent) = intent {
+            self.verify_live_continuous_sync(&tx, intent)?;
+        }
         tx.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])
             .context("replace old sync inventory")?;
         {
@@ -4181,6 +4245,14 @@ mod tests {
             .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
             .unwrap();
         intent.validate_plan("profile", &plan).unwrap();
+        db.verify_continuous_sync_admission(&intent).unwrap();
+        db.upsert_sync_state("pair", "previous.txt", 1, 1, None, 1)
+            .unwrap();
+        let empty = std::collections::BTreeMap::new();
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .is_err());
+        assert_eq!(db.load_sync_state("pair").unwrap().len(), 1);
         assert!(intent.validate_plan("other", &plan).is_err());
         let mut changed = plan.clone();
         changed.copies[0].destination_path = "/remote/other.txt".into();
@@ -4212,6 +4284,11 @@ mod tests {
             .is_err());
         db.acknowledge_continuous_sync_copies(&mut intent, std::slice::from_ref(&id))
             .unwrap();
+        assert!(db.verify_continuous_sync_admission(&intent).is_err());
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .is_err());
+        assert_eq!(db.load_sync_state("pair").unwrap().len(), 1);
         drop(db);
 
         let db = Db::open(&path).unwrap();
@@ -4234,6 +4311,9 @@ mod tests {
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());
+        db.replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .unwrap();
+        assert!(db.load_sync_state("pair").unwrap().is_empty());
         db.complete_continuous_sync(intent).unwrap();
         drop(db);
 
@@ -4244,7 +4324,9 @@ mod tests {
             .unwrap();
         assert_ne!(pending.transfer_id(0).unwrap(), id);
         // No acknowledgement can be synthesized from a live token alone.
-        assert!(db.complete_continuous_sync(pending).is_err());
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&pending, &empty, 3)
+            .is_err());
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
         {
             let conn = db.conn.lock().unwrap();
@@ -4256,6 +4338,8 @@ mod tests {
             .unwrap();
             assert!(db.read_continuous_sync(&conn, "pair").is_err());
         }
+        assert!(db.verify_continuous_sync_admission(&pending).is_err());
+        assert!(db.complete_continuous_sync(pending).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
