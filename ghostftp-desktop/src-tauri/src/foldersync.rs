@@ -851,10 +851,19 @@ async fn reconcile_inner(
     }
 
     let digest = continuous_plan_digest(pair, &plan)?;
-    let intent = state.db.begin_continuous_sync(&pair.id, &digest)?;
-    crate::commands::execute_sync_plan_tracked(session, plan, &state.transfers, app, pending_batch)
-        .await
-        .context("executing sync")?;
+    let intent = state
+        .db
+        .begin_continuous_sync(&pair.id, &digest, u64::try_from(plan.copies.len())?)?;
+    crate::commands::execute_sync_plan_tracked(
+        session,
+        plan,
+        &state.transfers,
+        app,
+        pending_batch,
+        Some(&intent),
+    )
+    .await
+    .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.

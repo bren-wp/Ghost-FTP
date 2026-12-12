@@ -29,6 +29,20 @@ pub enum OverwritePolicy {
     Rename,
 }
 
+struct TransferStart<T> {
+    id: String,
+    reviewed: Option<T>,
+}
+
+impl<T> TransferStart<T> {
+    fn new(reviewed: Option<T>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            reviewed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransferKind {
@@ -3003,8 +3017,35 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
-        self.start_download_inner(session, remote_path, local_dir, policy, app, None)
-            .await
+        self.start_download_inner(
+            session,
+            remote_path,
+            local_dir,
+            policy,
+            app,
+            TransferStart::new(None),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_sync_download(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        remote_path: String,
+        local_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        id: String,
+    ) -> Result<String> {
+        self.start_download_inner(
+            session,
+            remote_path,
+            local_dir,
+            policy,
+            app,
+            TransferStart { id, reviewed: None },
+        )
+        .await
     }
 
     pub(crate) async fn start_reviewed_download(
@@ -3033,10 +3074,10 @@ impl TransferManager {
             local_dir,
             OverwritePolicy::Skip,
             app,
-            Some(ReviewedDownload {
+            TransferStart::new(Some(ReviewedDownload {
                 parent_guard: root.guard,
                 expected_sha256,
-            }),
+            })),
         )
         .await
     }
@@ -3048,8 +3089,9 @@ impl TransferManager {
         local_dir: String,
         policy: OverwritePolicy,
         app: AppHandle,
-        reviewed: Option<ReviewedDownload>,
+        start: TransferStart<ReviewedDownload>,
     ) -> Result<String> {
+        let TransferStart { id, reviewed } = start;
         let _admission = self.transfer_admission()?;
         let file_name = basename(&remote_path);
         anyhow::ensure!(
@@ -3076,7 +3118,6 @@ impl TransferManager {
             OverwritePolicy::Rename => (resolve_local_rename(&initial)?, false),
         };
 
-        let id = Uuid::new_v4().to_string();
         let transfer = Transfer {
             id: id.clone(),
             kind: TransferKind::Download,
@@ -3382,8 +3423,35 @@ impl TransferManager {
         policy: OverwritePolicy,
         app: AppHandle,
     ) -> Result<String> {
-        self.start_upload_inner(session, local_path, remote_dir, policy, app, None)
-            .await
+        self.start_upload_inner(
+            session,
+            local_path,
+            remote_dir,
+            policy,
+            app,
+            TransferStart::new(None),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_sync_upload(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        local_path: String,
+        remote_dir: String,
+        policy: OverwritePolicy,
+        app: AppHandle,
+        id: String,
+    ) -> Result<String> {
+        self.start_upload_inner(
+            session,
+            local_path,
+            remote_dir,
+            policy,
+            app,
+            TransferStart { id, reviewed: None },
+        )
+        .await
     }
 
     pub(crate) async fn start_reviewed_object_upload(
@@ -3420,7 +3488,7 @@ impl TransferManager {
             parent.to_string(),
             OverwritePolicy::Skip,
             app,
-            Some(ReviewedObjectUpload { root, size, sha256 }),
+            TransferStart::new(Some(ReviewedObjectUpload { root, size, sha256 })),
         )
         .await
     }
@@ -3432,8 +3500,9 @@ impl TransferManager {
         remote_dir: String,
         policy: OverwritePolicy,
         app: AppHandle,
-        reviewed: Option<ReviewedObjectUpload>,
+        start: TransferStart<ReviewedObjectUpload>,
     ) -> Result<String> {
+        let TransferStart { id, reviewed } = start;
         let _admission = self.transfer_admission()?;
         let local = PathBuf::from(&local_path);
         // Native file pickers can return a symlink even when the UI has no
@@ -3469,7 +3538,6 @@ impl TransferManager {
 
         let (final_remote, skip) = remote_resolve(&session, &initial_remote, policy).await?;
 
-        let id = Uuid::new_v4().to_string();
         let transfer = Transfer {
             id: id.clone(),
             kind: TransferKind::Upload,

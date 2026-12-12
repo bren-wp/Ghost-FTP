@@ -2648,7 +2648,7 @@ pub(crate) async fn execute_sync_plan(
     app: &AppHandle,
 ) -> anyhow::Result<Vec<String>> {
     let mut ids = Vec::new();
-    execute_sync_plan_tracked(session, plan, transfers, app, &mut ids).await?;
+    execute_sync_plan_tracked(session, plan, transfers, app, &mut ids, None).await?;
     Ok(ids)
 }
 
@@ -2660,6 +2660,7 @@ pub(crate) async fn execute_sync_plan_tracked(
     transfers: &Arc<crate::transfer::TransferManager>,
     app: &AppHandle,
     ids: &mut Vec<String>,
+    intent: Option<&crate::db::ContinuousSyncIntent>,
 ) -> anyhow::Result<()> {
     let _maintenance = transfers.background_admission()?;
     anyhow::ensure!(ids.is_empty(), "Previous sync batch has not been verified");
@@ -2670,34 +2671,46 @@ pub(crate) async fn execute_sync_plan_tracked(
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for_session(&session);
 
-    for copy in plan.copies {
+    for (index, copy) in plan.copies.into_iter().enumerate() {
         let policy = sync_copy_policy(copy.reason);
         let dest_parent = parent_of(&copy.destination_path);
-        let id = match plan.direction {
+        let id = match intent {
+            Some(intent) => intent.transfer_id(index)?,
+            None => Uuid::new_v4().to_string(),
+        };
+        // Retain the identity before admission can publish or start a worker.
+        // A missing row after an interrupted admission is not a successful copy.
+        ids.push(id.clone());
+        let admitted = match plan.direction {
             SyncDirection::LocalToRemote => {
                 transfers
-                    .start_upload(
+                    .start_sync_upload(
                         session.clone(),
                         copy.source_path,
                         dest_parent,
                         policy,
                         app.clone(),
+                        id.clone(),
                     )
                     .await?
             }
             SyncDirection::RemoteToLocal => {
                 transfers
-                    .start_download(
+                    .start_sync_download(
                         session.clone(),
                         copy.source_path,
                         dest_parent,
                         policy,
                         app.clone(),
+                        id.clone(),
                     )
                     .await?
             }
         };
-        ids.push(id);
+        anyhow::ensure!(
+            admitted == id,
+            "Sync transfer identity changed during admission"
+        );
     }
 
     // Never delete destination files after a failed, canceled, skipped,
