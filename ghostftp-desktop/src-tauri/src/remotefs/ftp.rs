@@ -524,13 +524,25 @@ impl RemoteFs for FtpFs {
     }
 }
 
+/// A completed bare LIST is a local policy refusal, not an ambiguous
+/// control-channel failure. Keep this marker distinct from server errors.
+#[derive(Debug)]
+struct IncompleteRecursiveListing;
+
+impl std::fmt::Display for IncompleteRecursiveListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted")
+    }
+}
+
+impl std::error::Error for IncompleteRecursiveListing {}
+
 /// Never start deleting a tree when a server refused the LIST -a
 /// inventory request. A bare LIST can look successful while hiding dotfiles.
 fn require_complete_listing_for_recursive_delete(includes_dotfiles: bool) -> Result<()> {
-    anyhow::ensure!(
-        includes_dotfiles,
-        "FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted"
-    );
+    if !includes_dotfiles {
+        return Err(IncompleteRecursiveListing.into());
+    }
     Ok(())
 }
 
@@ -600,12 +612,19 @@ async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> 
         .with_stream({
             let root = root.clone();
             move |stream| {
-                collect_recursive_delete_targets(&root, |directory| {
+                let inventory = collect_recursive_delete_targets(&root, |directory| {
                     list_lines_with_dot_visibility(stream, directory)
-                })
+                });
+                // Only a completed LIST with insufficient visibility is
+                // known to be synchronized. No mutation has been issued.
+                // Keep all transport/parser failures on the retirement path.
+                match inventory {
+                    Err(error) if error.is::<IncompleteRecursiveListing>() => Ok(Err(error)),
+                    other => other.map(Ok),
+                }
             }
         })
-        .await?;
+        .await??;
 
     session
         .with_stream(move |stream| {
@@ -716,7 +735,7 @@ mod ftp_command_path_regressions {
 mod ftp_recursive_delete_safety_tests {
     use super::{
         collect_recursive_delete_targets, require_complete_listing_for_recursive_delete,
-        FTP_RECURSIVE_DELETE_MAX_ENTRIES,
+        IncompleteRecursiveListing, FTP_RECURSIVE_DELETE_MAX_ENTRIES,
     };
 
     fn file(name: &str) -> String {
@@ -799,6 +818,13 @@ mod ftp_recursive_delete_safety_tests {
             collect_recursive_delete_targets("/root", |_| Ok((vec![file("visible.txt")], false)))
                 .unwrap_err();
         assert!(error.to_string().contains("hidden entries may be omitted"));
+        assert!(error.is::<IncompleteRecursiveListing>());
+
+        let transport = collect_recursive_delete_targets("/root", |_| {
+            Err(anyhow::anyhow!("hidden entries may be omitted"))
+        })
+        .unwrap_err();
+        assert!(!transport.is::<IncompleteRecursiveListing>());
     }
 
     #[test]

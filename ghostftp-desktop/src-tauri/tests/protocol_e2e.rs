@@ -1301,6 +1301,25 @@ async fn ftp_rejects_incomplete_recursive_delete(
     if after != before {
         return Err(anyhow!("guarded recursive deletion damaged a visible file"));
     }
+    // Read both original files through the same authenticated session,
+    // without reconnecting or retrying the destructive operation.
+    for (target, expected) in [
+        (path, b"survivor".as_slice()),
+        ("ghostftp-e2e-safety/.htaccess", b"private".as_slice()),
+    ] {
+        let bytes = preserved
+            .with_stream(move |stream| {
+                let mut bytes = Vec::new();
+                stream.retr_to_writer(target, &mut bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .with_context(|| format!("verify preserved recursive-delete fixture {target}"))?;
+        anyhow::ensure!(
+            bytes.as_slice() == expected,
+            "guarded recursive deletion damaged {target}"
+        );
+    }
     Ok(())
 }
 
