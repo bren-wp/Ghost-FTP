@@ -3991,7 +3991,9 @@ mod tests {
                 .is_none());
             assert_eq!(db.read_continuous_sync(&conn, "armed").unwrap(), Some(next));
         }
-        assert!(db.begin_continuous_sync("armed", &"b".repeat(64), 2).is_err());
+        assert!(db
+            .begin_continuous_sync("armed", &"b".repeat(64), 2)
+            .is_err());
 
         drop(db);
         crate::credentials::clear_recovery_test_vault();
