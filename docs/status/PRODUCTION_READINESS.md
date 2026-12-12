@@ -1,11 +1,11 @@
-> **Active development source:** Ghost FTP 1.0.3 Stable (Windows/Linux). Publication is determined by GitHub Releases.
-> **Previous canonical release:** v1.0.2.
+> **Active development source:** Ghost FTP 1.0.4 Stable (Windows/Linux). Publication is determined by GitHub Releases.
+> **Previous canonical release:** v1.0.3.
 
-# Ghost FTP 1.0.3 — desktop production-readiness assessment
+# Ghost FTP 1.0.4 — desktop production-readiness assessment
 
-> **Active source:** Ghost FTP v1.0.3 Stable candidate. **Previously published release:** v1.0.2. Supported platforms: Windows and Linux.
+> **Active source:** Ghost FTP v1.0.4 Stable candidate. **Previously published release:** v1.0.3. Supported platforms: Windows and Linux.
 
-**Status: Stable-channel development candidate; independent production acceptance remains pending.** See [0.99.65 liveness/remote upload audit](../audits/SESSION_LIVENESS_REMOTE_UPLOAD_AUDIT_0.99.65.md) for pending large/parallel transfers and native vault acceptance. Source metadata is not evidence of a published release. Always check the [GitHub Releases index](https://github.com/bren-wp/Ghost-FTP/releases). The historical pixel-equality release quota is retired; real responsive/accessibility acceptance remains necessary.
+**Status: Stable-channel development candidate; independent production acceptance remains pending.** See [0.99.65 liveness/remote upload audit](../audits/SESSION_LIVENESS_REMOTE_UPLOAD_AUDIT_0.99.65.md) for pending large/parallel transfers and native vault acceptance. Source metadata is not evidence of a published release. Always check the [GitHub Releases index](https://github.com/bren-wp/Ghost-FTP/releases). All 59 owner-approved visual references (30 Windows, 29 Linux) require controlled native exact comparison; responsive and accessibility acceptance remain independent. Current documented reference evidence is 0/59.
 
 | Boundary | Current automated evidence | Remaining independent acceptance |
 | --- | --- | --- |
@@ -17,6 +17,10 @@
 | Local files | Staging and no-overwrite safety regression cases | Adversarial filesystem race, full disk, power loss and rollback on real volumes |
 | UX | Genuine native captures and interaction contracts | Accessible controls, high DPI/zoom, responsive windows and manual usability |
 | Release | SHA-256 inventory, exact commit CI and immutable tags | Real publisher identity, signed update path, production install and rollback |
+
+## Candidate evidence
+
+The owner-approved [PR #385](https://github.com/bren-wp/Ghost-FTP/pull/385) adds authenticated copy-count metadata and reserves deterministic transfer identities before continuous sync admission. The original implementation commit is `21643b9fa2a976403223b42d030b3381a54ed2c2`. Existing legacy authenticated record bytes are preserved. Regression tests cover identity stability after database reopen, distinct generations and legacy records. Execution is pending candidate CI. This does not yet authenticate per-operation outcomes, persist full operation manifests, resolve unknown outcomes, or verify destination contents.
 
 ## High-priority next work
 

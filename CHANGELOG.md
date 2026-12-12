@@ -1,6 +1,12 @@
 <!-- Ghost FTP by Brendigo -->
 
-## 1.0.3 — 11 December 2026 (unpublished development candidate)
+## 1.0.4 — 12 December 2026 (unpublished development candidate)
+
+- Bind continuous sync copy identities to the authenticated generation and plan before native transfer admission. Preserve legacy journal serialization and extend restart identity regression coverage.
+- Synchronize application and release metadata to the next sequential version without modifying published tags, release assets or third-party dependency versions.
+- Full native recovery, per-operation outcome verification and independent acceptance remain pending.
+
+## 1.0.3 — 11 December 2026 (published Stable distribution on 12 December 2026)
 
 - Persist the latest loaded editor recovery draft on close, including after undo to a clean buffer. Keep the editor open on persistence failure and serialize close with save.
 - Retain the native asynchronous write gate inside the blocking disk worker across caller cancellation; add a deterministic cancellation regression.

@@ -123,7 +123,9 @@ Ghost FTP puts you in charge of where your files go. Connect directly to your ch
 
 Made by **BRENDIGO**
 
-<sub>Published version: 1.0.2 · Current development version: 1.0.3</sub>
+<sub>Published version: <a href="https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.3">1.0.3</a></sub>
+
+<!-- Current development version: 1.0.4 -->
 
 </div>
 
