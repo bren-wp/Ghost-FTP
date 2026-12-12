@@ -2720,11 +2720,13 @@ pub(crate) async fn execute_sync_plan_tracked(
     // Never delete destination files after a failed, canceled, skipped,
     // missing or still-running copy. The same completion predicate is used
     // by the background reconciler before advancing its source index.
-    if !plan.deletes.is_empty() {
+    if let Some((db, intent)) = intent.as_mut() {
+        crate::foldersync::wait_for_continuous_transfers(transfers, ids, db, intent).await?;
+        db.acknowledge_continuous_sync_copies(intent, ids)?;
+    } else if !plan.deletes.is_empty() {
         crate::foldersync::wait_for_transfers(transfers, ids).await?;
-        if let Some((db, intent)) = intent.as_mut() {
-            db.acknowledge_continuous_sync_copies(intent, ids)?;
-        }
+    }
+    if !plan.deletes.is_empty() {
         sync::validate_pending_deletes(
             local_fs.as_ref(),
             remote_fs.as_ref(),

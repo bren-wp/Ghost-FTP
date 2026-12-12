@@ -867,10 +867,8 @@ async fn reconcile_inner(
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
-    wait_for_transfers(&state.transfers, pending_batch).await?;
-    state
-        .db
-        .acknowledge_continuous_sync_copies(&mut intent, pending_batch)?;
+    // The continuous executor waits for and journals all copy observations
+    // before returning. Retain the IDs if execution or acknowledgement fails.
     pending_batch.clear();
 
     // The planned source inventory is not evidence that the source stayed
@@ -1005,6 +1003,23 @@ pub(crate) async fn wait_for_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
 ) -> Result<()> {
+    wait_for_transfers_inner(transfers, ids, None).await
+}
+
+pub(crate) async fn wait_for_continuous_transfers(
+    transfers: &crate::transfer::TransferManager,
+    ids: &[String],
+    db: &crate::db::Db,
+    intent: &mut crate::db::ContinuousSyncIntent,
+) -> Result<()> {
+    wait_for_transfers_inner(transfers, ids, Some((db, intent))).await
+}
+
+async fn wait_for_transfers_inner(
+    transfers: &crate::transfer::TransferManager,
+    ids: &[String],
+    mut journal: Option<(&crate::db::Db, &mut crate::db::ContinuousSyncIntent)>,
+) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -1013,6 +1028,15 @@ pub(crate) async fn wait_for_transfers(
         let mut statuses = Vec::with_capacity(ids.len());
         for id in ids {
             statuses.push(transfers.snapshot(id).await.map(|t| t.status));
+        }
+        // Preserve positive observations even if a different transfer failed.
+        // The entire current batch must still be Done before any delete.
+        if let Some((db, intent)) = journal.as_mut() {
+            let done: Vec<bool> = statuses
+                .iter()
+                .map(|status| matches!(status, Some(TransferStatus::Done)))
+                .collect();
+            db.observe_continuous_sync_copies(intent, ids, &done)?;
         }
         if transfer_batch_complete(&statuses)? {
             return Ok(());
