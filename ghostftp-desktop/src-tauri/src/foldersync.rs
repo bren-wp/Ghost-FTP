@@ -810,15 +810,9 @@ async fn reconcile_inner(
         return Ok(warning);
     }
 
-    crate::commands::execute_sync_plan_tracked(
-        session,
-        plan,
-        &state.transfers,
-        app,
-        pending_batch,
-    )
-    .await
-    .context("executing sync")?;
+    crate::commands::execute_sync_plan_tracked(session, plan, &state.transfers, app, pending_batch)
+        .await
+        .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
