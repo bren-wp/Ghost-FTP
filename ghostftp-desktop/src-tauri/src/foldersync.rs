@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 use crate::sync::{SyncDirection, SyncPlan, SyncStrategy};
 use crate::transfer::TransferStatus;
@@ -172,12 +172,15 @@ struct Running {
     /// Session created for this background pair. Shared with stop_pair so an
     /// aborted reconcile cannot strand a hidden live connection.
     session_id: Arc<Mutex<Option<String>>>,
+    /// Held for the entire reconcile, including session publication.
+    batch: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct FolderSync {
     db: Arc<crate::db::Db>,
     settings: Mutex<Settings>,
     running: Mutex<HashMap<String, Running>>,
+    lifecycle: Mutex<()>,
 }
 
 /// Read the single SQLite source of truth, migrating the old JSON snapshot
@@ -240,6 +243,7 @@ impl FolderSync {
             db,
             settings: Mutex::new(settings),
             running: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -255,6 +259,7 @@ impl FolderSync {
         let Ok(_maintenance) = app.state::<AppState>().transfers.background_admission() else {
             return;
         };
+        let _lifecycle = self.lifecycle.lock().await;
         let pairs = self.settings.lock().await.pairs.clone();
         for p in pairs.into_iter().filter(|p| p.enabled) {
             if let Err(e) = self.start_pair(&app, &p).await {
@@ -440,6 +445,8 @@ impl FolderSync {
                 "On-demand folders are unavailable on this Windows installation"
             );
         }
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(&pair.id).await?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -462,6 +469,8 @@ impl FolderSync {
 
     pub async fn remove(&self, app: &AppHandle, id: &str) -> Result<()> {
         let _maintenance = app.state::<AppState>().transfers.background_admission()?;
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(id).await?;
         {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -479,6 +488,8 @@ impl FolderSync {
 
     pub async fn set_enabled(&self, app: &AppHandle, id: &str, enabled: bool) -> Result<()> {
         let _maintenance = app.state::<AppState>().transfers.background_admission()?;
+        let _lifecycle = self.lifecycle.lock().await;
+        let _idle = self.idle_pair(id).await?;
         let pair = {
             let mut s = self.settings.lock().await;
             let previous = s.clone();
@@ -530,12 +541,21 @@ impl FolderSync {
         }
     }
 
+    // Call before persisting a configuration change, and keep the returned
+    // guard until the old worker has been joined. Never abort an active
+    // reconcile or discard a batch whose completion is unknown.
+    async fn idle_pair(&self, id: &str) -> Result<Option<OwnedMutexGuard<Vec<String>>>> {
+        let batch = self.running.lock().await.get(id).map(|r| r.batch.clone());
+        batch.map(try_idle_batch).transpose()
+    }
+
     async fn stop_pair(&self, app: &AppHandle, id: &str) {
         if let Some(r) = self.running.lock().await.remove(id) {
             app.state::<AppState>()
                 .transfers
                 .note_aborted_background_work();
             r.task.abort();
+            let _ = r.task.await;
             if let Some(session_id) = r.session_id.lock().await.take() {
                 let state = app.state::<AppState>();
                 if let Err(error) = state.sessions.disconnect(&session_id).await {
@@ -588,11 +608,12 @@ impl FolderSync {
         let task_status = status.clone();
         let session_id = Arc::new(Mutex::new(None));
         let task_session_id = session_id.clone();
+        let batch = Arc::new(Mutex::new(Vec::new()));
+        let task_batch = batch.clone();
         let poll = Duration::from_secs(pair.poll_interval_secs.max(1));
         let task = tauri::async_runtime::spawn(async move {
             // A live session for this pair, connected lazily and rebuilt on error.
             let mut session_id = task_session_id.lock().await.take();
-            let mut pending_batch = Vec::new();
             // Reconcile once immediately on start.
             let mut pending = true;
             loop {
@@ -624,6 +645,7 @@ impl FolderSync {
                     }
                 }
                 pending = false;
+                let mut pending_batch = task_batch.lock().await;
                 reconcile(
                     &task_app,
                     &task_pair,
@@ -644,10 +666,22 @@ impl FolderSync {
                 _watcher: watcher,
                 status,
                 session_id,
+                batch,
             },
         );
         Ok(())
     }
+}
+
+fn try_idle_batch(batch: Arc<Mutex<Vec<String>>>) -> Result<OwnedMutexGuard<Vec<String>>> {
+    let guard = batch
+        .try_lock_owned()
+        .map_err(|_| anyhow::anyhow!("Wait for the current folder sync operation to finish"))?;
+    anyhow::ensure!(
+        guard.is_empty(),
+        "Folder sync has an unverified transfer batch; review its transfers before changing the pair"
+    );
+    Ok(guard)
 }
 
 /// Build a recursive filesystem watcher. Queue capacity is one: editor saves
@@ -1205,6 +1239,23 @@ mod tests {
         ] {
             assert!(transfer_batch_complete(&[Some(TransferStatus::Done), bad]).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn pair_changes_require_idle_and_verified_worker() {
+        let batch = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let active = batch.lock().await;
+        assert!(super::try_idle_batch(batch.clone()).is_err());
+        drop(active);
+
+        batch.lock().await.push("unverified".to_string());
+        assert!(super::try_idle_batch(batch.clone()).is_err());
+        batch.lock().await.clear();
+
+        let idle = super::try_idle_batch(batch.clone()).unwrap();
+        assert!(batch.try_lock().is_err());
+        drop(idle);
+        assert!(batch.try_lock().is_ok());
     }
 
     #[test]
