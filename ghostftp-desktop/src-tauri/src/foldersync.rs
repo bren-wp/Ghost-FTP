@@ -851,22 +851,35 @@ async fn reconcile_inner(
     }
 
     let digest = continuous_plan_digest(pair, &plan)?;
-    let intent = state.db.begin_continuous_sync(&pair.id, &digest)?;
-    crate::commands::execute_sync_plan_tracked(session, plan, &state.transfers, app, pending_batch)
-        .await
-        .context("executing sync")?;
+    let mut intent = state
+        .db
+        .begin_continuous_sync(&pair.id, &digest, &pair.profile_id, &plan)?;
+    crate::commands::execute_sync_plan_tracked(
+        session,
+        plan,
+        &state.transfers,
+        app,
+        pending_batch,
+        Some((&state.db, &mut intent)),
+    )
+    .await
+    .context("executing sync")?;
 
     // Do not claim a pair was synchronized, or advance the persistent source
     // index, when any queued transfer failed, was canceled or timed out.
-    let completion = wait_for_transfers(&state.transfers, pending_batch).await;
-    release_verified_batch(pending_batch, completion)?;
+    // The continuous executor waits for and journals all copy observations
+    // before returning. Retain the IDs if execution or acknowledgement fails.
+    pending_batch.clear();
 
     // The planned source inventory is not evidence that the source stayed
     // unchanged while copies were queued or running. Recheck before advancing
     // history, and retain the previous checkpoint if the source drifted.
     if warning.is_none() {
         validate_source_checkpoint(source_fs, source_root, &source_tree).await?;
-        snapshot_index(&state.db, &pair.id, &source_tree)?;
+        state
+            .db
+            .replace_continuous_sync_state_snapshot(&intent, &source_tree.files, now_ms())
+            .context("commit acknowledged sync history")?;
     }
     state.db.complete_continuous_sync(intent)?;
     Ok(warning)
@@ -990,6 +1003,23 @@ pub(crate) async fn wait_for_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
 ) -> Result<()> {
+    wait_for_transfers_inner(transfers, ids, None).await
+}
+
+pub(crate) async fn wait_for_continuous_transfers(
+    transfers: &crate::transfer::TransferManager,
+    ids: &[String],
+    db: &crate::db::Db,
+    intent: &mut crate::db::ContinuousSyncIntent,
+) -> Result<()> {
+    wait_for_transfers_inner(transfers, ids, Some((db, intent))).await
+}
+
+async fn wait_for_transfers_inner(
+    transfers: &crate::transfer::TransferManager,
+    ids: &[String],
+    mut journal: Option<(&crate::db::Db, &mut crate::db::ContinuousSyncIntent)>,
+) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -998,6 +1028,15 @@ pub(crate) async fn wait_for_transfers(
         let mut statuses = Vec::with_capacity(ids.len());
         for id in ids {
             statuses.push(transfers.snapshot(id).await.map(|t| t.status));
+        }
+        // Preserve positive observations even if a different transfer failed.
+        // The entire current batch must still be Done before any delete.
+        if let Some((db, intent)) = journal.as_mut() {
+            let done: Vec<bool> = statuses
+                .iter()
+                .map(|status| matches!(status, Some(TransferStatus::Done)))
+                .collect();
+            db.observe_continuous_sync_copies(intent, ids, &done)?;
         }
         if transfer_batch_complete(&statuses)? {
             return Ok(());

@@ -248,6 +248,188 @@ struct ContinuousSyncRecord {
     generation: String,
     plan_digest: String,
     completed: bool,
+    // Omit for legacy authenticated records to preserve their witness digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_count: Option<u64>,
+    // Legacy records omit this field and retain their original witness bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<ContinuousSyncManifest>,
+    // Omit for earlier journal formats, including manifest-only generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    results: Option<ContinuousSyncResults>,
+    // One fixed-position observation per copy; old records omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_observations: Option<Vec<bool>>,
+}
+
+/// Acknowledgements refer to the exact authenticated manifest order.
+/// They describe live executor observations, not independent content proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncResults {
+    copies: u64,
+    deletes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuousSyncManifest {
+    profile_id: String,
+    plan: crate::sync::SyncPlan,
+}
+
+// The manifest shares the authenticated journal/redo and vault witness.
+// Bound serialized records before writing either durable transition.
+const MAX_CONTINUOUS_SYNC_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Refuse oversized JSON during serialization, not after allocating the
+/// complete string. Reserve geometrically without exceeding the logical cap.
+struct ContinuousSyncJsonBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for ContinuousSyncJsonBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(buf.len())
+            .filter(|needed| *needed <= self.limit)
+            .ok_or_else(|| std::io::Error::other("Oversized continuous sync JSON"))?;
+        if needed > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .max(1024)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn continuous_sync_json<T: Serialize>(value: &T, limit: usize) -> Result<String> {
+    let mut buffer = ContinuousSyncJsonBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value)?;
+    Ok(String::from_utf8(buffer.bytes)?)
+}
+
+impl ContinuousSyncRecord {
+    fn validate(&self) -> Result<()> {
+        uuid::Uuid::parse_str(&self.generation)?;
+        crate::sync::three_way::validate_scope(&self.plan_digest)?;
+        if let Some(manifest) = &self.manifest {
+            anyhow::ensure!(
+                !manifest.profile_id.is_empty()
+                    && self.copy_count == Some(u64::try_from(manifest.plan.copies.len())?),
+                "Invalid continuous sync operation manifest"
+            );
+        }
+        if let Some(results) = self.results {
+            let (copies, deletes) = self.operation_counts()?;
+            anyhow::ensure!(
+                results.copies <= copies
+                    && (self.copy_observations.is_some()
+                        || results.copies == 0
+                        || results.copies == copies)
+                    && results.deletes <= deletes
+                    && (results.deletes == 0 || results.copies == copies)
+                    && (!self.completed
+                        || (results.copies == copies && results.deletes == deletes)),
+                "Invalid continuous sync operation acknowledgements"
+            );
+        }
+        if let Some(observations) = &self.copy_observations {
+            let (copies, _) = self.operation_counts()?;
+            anyhow::ensure!(
+                u64::try_from(observations.len())? == copies
+                    && self.results.is_some_and(|results| {
+                        usize::try_from(results.copies).ok()
+                            == Some(observations.iter().filter(|done| **done).count())
+                    }),
+                "Invalid continuous sync copy observations"
+            );
+        }
+        Ok(())
+    }
+
+    fn operation_counts(&self) -> Result<(u64, u64)> {
+        let manifest = self
+            .manifest
+            .as_ref()
+            .context("Continuous sync operation manifest is missing")?;
+        Ok((
+            u64::try_from(manifest.plan.copies.len())?,
+            u64::try_from(manifest.plan.deletes.len())?,
+        ))
+    }
+
+    fn validate_plan(&self, profile_id: &str, plan: &crate::sync::SyncPlan) -> Result<()> {
+        self.validate()?;
+        anyhow::ensure!(
+            !self.completed,
+            "Continuous sync generation already completed"
+        );
+        let manifest = self
+            .manifest
+            .as_ref()
+            .context("Continuous sync operation manifest is missing")?;
+        anyhow::ensure!(
+            manifest.profile_id == profile_id && &manifest.plan == plan,
+            "Continuous sync operation manifest changed"
+        );
+        Ok(())
+    }
+
+    fn transfer_id(&self, index: usize) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        let index = u64::try_from(index)?;
+        anyhow::ensure!(
+            self.copy_count.is_some_and(|count| index < count),
+            "Continuous sync copy is outside the authenticated plan"
+        );
+        let generation = uuid::Uuid::parse_str(&self.generation)?;
+        let mut hash = Sha256::new();
+        hash.update(b"ghostftp-continuous-transfer-id-v1");
+        hash.update(generation.as_bytes());
+        hash.update(self.plan_digest.as_bytes());
+        hash.update(index.to_be_bytes());
+        let digest = hash.finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        // RFC 9562 custom UUID version 8, RFC variant.
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Ok(uuid::Uuid::from_bytes(bytes).to_string())
+    }
+}
+
+impl ContinuousSyncIntent {
+    pub(crate) fn validate_plan(
+        &self,
+        profile_id: &str,
+        plan: &crate::sync::SyncPlan,
+    ) -> Result<()> {
+        self.record.validate_plan(profile_id, plan)
+    }
+
+    pub(crate) fn transfer_id(&self, index: usize) -> Result<String> {
+        self.record.transfer_id(index)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,6 +437,13 @@ struct ContinuousSyncRecord {
 struct ContinuousSyncRedo {
     old_digest: Option<String>,
     next: ContinuousSyncRecord,
+}
+
+/// Identical serialized fields to the owned redo; avoid cloning its manifest.
+#[derive(Serialize)]
+struct ContinuousSyncRedoRef<'a> {
+    old_digest: Option<String>,
+    next: &'a ContinuousSyncRecord,
 }
 
 const SYNC_WITNESS_SERVICE: &str = "com.ghostftp.sync-journal-witness.v1";
@@ -851,8 +1040,17 @@ impl Db {
     fn continuous_sync_digest(&self, pair_id: &str, payload: &str) -> Result<String> {
         use sha2::{Digest, Sha256};
 
-        let evidence = self.continuous_sync_evidence(pair_id, payload)?;
-        Ok(format!("{:x}", Sha256::digest(&evidence)))
+        let mut sink = crate::diff::HashSink(Sha256::new());
+        serde_json::to_writer(
+            &mut sink,
+            &(
+                "ghostftp-continuous-sync-record-v1",
+                self.recovery_scope()?,
+                pair_id,
+                payload,
+            ),
+        )?;
+        Ok(format!("{:x}", sink.0.finalize()))
     }
 
     fn read_continuous_sync_row(
@@ -862,24 +1060,28 @@ impl Db {
     ) -> Result<Option<(ContinuousSyncRecord, String)>> {
         use rusqlite::OptionalExtension;
 
-        let row: Option<(String, String)> = conn
+        // Reject oversized fields before copying their contents into Rust.
+        // A present but invalid row must never be treated as an absent row.
+        let row: Option<(Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT payload, proof FROM continuous_sync_journal WHERE pair_id = ?1",
-                [pair_id],
+                "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END,
+                        CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                 FROM continuous_sync_journal WHERE pair_id = ?1",
+                rusqlite::params![pair_id, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         row.map(|(payload, proof)| {
-            anyhow::ensure!(
-                payload.len() <= 4096 && proof.len() <= 4096,
-                "Oversized continuous sync journal"
-            );
+            let payload =
+                payload.context("Oversized or missing continuous sync journal payload")?;
+            let proof = proof.context("Oversized or missing continuous sync journal proof")?;
             let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(&evidence));
+            drop(evidence);
             let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
-            uuid::Uuid::parse_str(&record.generation)?;
-            crate::sync::three_way::validate_scope(&record.plan_digest)?;
-            let digest = self.continuous_sync_digest(pair_id, &payload)?;
+            record.validate()?;
             Ok((record, digest))
         })
         .transpose()
@@ -916,23 +1118,24 @@ impl Db {
     ) -> Result<Option<ContinuousSyncRedo>> {
         use rusqlite::OptionalExtension;
 
-        let row: Option<(String, String)> = conn
+        // Reject oversized fields before copying their contents into Rust.
+        // A present but invalid row must never be treated as an absent row.
+        let row: Option<(Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT payload, proof FROM continuous_sync_redo WHERE pair_id = ?1",
-                [pair_id],
+                "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?2 THEN payload END,
+                        CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                 FROM continuous_sync_redo WHERE pair_id = ?1",
+                rusqlite::params![pair_id, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         row.map(|(payload, proof)| {
-            anyhow::ensure!(
-                payload.len() <= 4096 && proof.len() <= 4096,
-                "Oversized continuous sync redo"
-            );
+            let payload = payload.context("Oversized or missing continuous sync redo payload")?;
+            let proof = proof.context("Oversized or missing continuous sync redo proof")?;
             let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
             let redo: ContinuousSyncRedo = serde_json::from_str(&payload)?;
-            uuid::Uuid::parse_str(&redo.next.generation)?;
-            crate::sync::three_way::validate_scope(&redo.next.plan_digest)?;
+            redo.next.validate()?;
             if let Some(old) = &redo.old_digest {
                 crate::sync::three_way::validate_scope(old)?;
             }
@@ -949,11 +1152,19 @@ impl Db {
     ) -> Result<()> {
         let row = self.read_continuous_sync_row(conn, pair_id)?;
         let old_digest = row.map(|(_, digest)| digest);
-        let redo = ContinuousSyncRedo {
-            old_digest,
-            next: next.clone(),
+        let redo = ContinuousSyncRedoRef { old_digest, next };
+        next.validate()?;
+        // The first generation can have no predecessor digest. Reserve space
+        // for its completion redo, which must include that digest.
+        let limit = if next.completed {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES
+        } else if next.results == Some(ContinuousSyncResults::default()) {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES - 256
+        } else {
+            MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
-        let payload = serde_json::to_string(&redo)?;
+        let payload =
+            continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -976,7 +1187,8 @@ impl Db {
             actual == redo.old_digest,
             "Continuous sync redo predecessor mismatch"
         );
-        let payload = serde_json::to_string(&redo.next)?;
+        let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
+            .context("Serialize continuous sync journal")?;
         let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -1007,8 +1219,10 @@ impl Db {
         };
         let account = self.continuous_sync_account(pair_id)?;
         let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
-        let next_digest =
-            self.continuous_sync_digest(pair_id, &serde_json::to_string(&redo.next)?)?;
+        let next_digest = self.continuous_sync_digest(
+            pair_id,
+            &continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?,
+        )?;
         anyhow::ensure!(
             redo.old_digest.as_deref() != Some(next_digest.as_str()),
             "Continuous sync redo is not a transition"
@@ -1055,7 +1269,10 @@ impl Db {
             &redo.next == next && self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
             "Continuous sync redo changed"
         );
-        let digest = self.continuous_sync_digest(pair_id, &serde_json::to_string(next)?)?;
+        let digest = self.continuous_sync_digest(
+            pair_id,
+            &continuous_sync_json(next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?,
+        )?;
         let account = self.continuous_sync_account(pair_id)?;
         self.write_sync_witness(&account, &digest)?;
         #[cfg(test)]
@@ -1080,6 +1297,26 @@ impl Db {
         &self,
         pair_id: &str,
         plan_digest: &str,
+        profile_id: &str,
+        plan: &crate::sync::SyncPlan,
+    ) -> Result<ContinuousSyncIntent> {
+        self.begin_continuous_sync_record(
+            pair_id,
+            plan_digest,
+            u64::try_from(plan.copies.len())?,
+            Some(ContinuousSyncManifest {
+                profile_id: profile_id.to_string(),
+                plan: plan.clone(),
+            }),
+        )
+    }
+
+    fn begin_continuous_sync_record(
+        &self,
+        pair_id: &str,
+        plan_digest: &str,
+        copy_count: u64,
+        manifest: Option<ContinuousSyncManifest>,
     ) -> Result<ContinuousSyncIntent> {
         crate::sync::three_way::validate_scope(plan_digest)?;
         self.recover_continuous_sync(pair_id)?;
@@ -1091,10 +1328,24 @@ impl Db {
             previous.as_ref().is_none_or(|record| record.completed),
             "Previous continuous sync journal remains unresolved"
         );
+        // Even a boolean JSON array consumes at least five bytes per entry.
+        // Bound allocation before creating the observation vector.
+        anyhow::ensure!(
+            copy_count <= (MAX_CONTINUOUS_SYNC_RECORD_BYTES / 6) as u64,
+            "Oversized continuous sync copy inventory"
+        );
+        let copy_observations = manifest
+            .as_ref()
+            .map(|_| usize::try_from(copy_count).map(|count| vec![false; count]))
+            .transpose()?;
         let record = ContinuousSyncRecord {
             generation: uuid::Uuid::new_v4().to_string(),
             plan_digest: plan_digest.to_string(),
             completed: false,
+            copy_count: Some(copy_count),
+            results: manifest.as_ref().map(|_| ContinuousSyncResults::default()),
+            manifest,
+            copy_observations,
         };
         self.persist_continuous_sync(pair_id, previous.as_ref(), &record)?;
         Ok(ContinuousSyncIntent {
@@ -1103,8 +1354,162 @@ impl Db {
         })
     }
 
+    fn verify_live_continuous_sync(
+        &self,
+        conn: &Connection,
+        intent: &ContinuousSyncIntent,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !intent.record.completed
+                && self
+                    .read_continuous_sync_redo(conn, &intent.pair_id)?
+                    .is_none()
+                && self.read_continuous_sync(conn, &intent.pair_id)?.as_ref()
+                    == Some(&intent.record),
+            "Continuous sync live intent no longer matches durable evidence"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_continuous_sync_admission(
+        &self,
+        intent: &ContinuousSyncIntent,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            intent.record.results == Some(ContinuousSyncResults::default()),
+            "Continuous sync admission already has operation acknowledgements"
+        );
+        let conn = self.conn.lock().unwrap();
+        self.verify_live_continuous_sync(&conn, intent)
+    }
+
+    /// Persist newly observed Done states, including out-of-order completions.
+    /// Missing, pending and failed states never become positive observations.
+    pub(crate) fn observe_continuous_sync_copies(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        ids: &[String],
+        done: &[bool],
+    ) -> Result<()> {
+        let (copies, _) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            !intent.record.completed
+                && u64::try_from(ids.len())? == copies
+                && done.len() == ids.len(),
+            "Incomplete continuous sync copy observation set"
+        );
+        let mut results = intent
+            .record
+            .results
+            .context("Continuous sync acknowledgement state is missing")?;
+        let observed = intent
+            .record
+            .copy_observations
+            .as_ref()
+            .context("Continuous sync copy observation state is missing")?;
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(
+                intent.transfer_id(index)? == *id,
+                "Continuous sync copy acknowledgement identity mismatch"
+            );
+        }
+        if !observed.iter().zip(done).any(|(old, new)| !*old && *new) {
+            return Ok(());
+        }
+        let mut record = intent.record.clone();
+        let observations = record
+            .copy_observations
+            .as_mut()
+            .context("Continuous sync copy observation state is missing")?;
+        for (old, new) in observations.iter_mut().zip(done) {
+            *old |= *new;
+        }
+        results.copies = u64::try_from(observations.iter().filter(|done| **done).count())?;
+        record.results = Some(results);
+        self.persist_continuous_sync_result_record(intent, record)
+    }
+
+    /// The live manager must report Done for the entire ordered identity set.
+    /// This final check cannot manufacture missing observations.
+    pub(crate) fn acknowledge_continuous_sync_copies(
+        &self,
+        intent: &ContinuousSyncIntent,
+        ids: &[String],
+    ) -> Result<()> {
+        let (copies, _) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            u64::try_from(ids.len())? == copies
+                && intent
+                    .record
+                    .results
+                    .is_some_and(|results| results.copies == copies)
+                && intent
+                    .record
+                    .copy_observations
+                    .as_ref()
+                    .is_some_and(|observations| {
+                        observations.len() == ids.len() && observations.iter().all(|done| *done)
+                    }),
+            "Incomplete continuous sync copy acknowledgements"
+        );
+        for (index, id) in ids.iter().enumerate() {
+            anyhow::ensure!(
+                intent.transfer_id(index)? == *id,
+                "Continuous sync copy acknowledgement identity mismatch"
+            );
+        }
+        let conn = self.conn.lock().unwrap();
+        self.verify_live_continuous_sync(&conn, intent)
+    }
+
+    /// The caller has just received a successful delete response. Record
+    /// only the next manifest index; an interrupted response remains unknown.
+    pub(crate) fn acknowledge_continuous_sync_delete(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        index: usize,
+    ) -> Result<()> {
+        let (copies, deletes) = intent.record.operation_counts()?;
+        let mut results = intent
+            .record
+            .results
+            .context("Continuous sync acknowledgement state is missing")?;
+        let index = u64::try_from(index)?;
+        anyhow::ensure!(
+            !intent.record.completed
+                && results.copies == copies
+                && results.deletes == index
+                && index < deletes,
+            "Unexpected continuous sync delete acknowledgement"
+        );
+        results.deletes += 1;
+        let record = ContinuousSyncRecord {
+            results: Some(results),
+            ..intent.record.clone()
+        };
+        self.persist_continuous_sync_result_record(intent, record)
+    }
+
+    fn persist_continuous_sync_result_record(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        record: ContinuousSyncRecord,
+    ) -> Result<()> {
+        self.recover_continuous_sync(&intent.pair_id)?;
+        self.persist_continuous_sync(&intent.pair_id, Some(&intent.record), &record)?;
+        intent.record = record;
+        Ok(())
+    }
+
     pub(crate) fn complete_continuous_sync(&self, intent: ContinuousSyncIntent) -> Result<()> {
         self.recover_continuous_sync(&intent.pair_id)?;
+        if intent.record.manifest.is_some() {
+            let (copies, deletes) = intent.record.operation_counts()?;
+            anyhow::ensure!(
+                intent.record.results == Some(ContinuousSyncResults { copies, deletes }),
+                "Continuous sync operation acknowledgements are incomplete"
+            );
+        }
         let record = ContinuousSyncRecord {
             completed: true,
             ..intent.record.clone()
@@ -1197,6 +1602,30 @@ impl Db {
         files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
         last_synced_ms: i64,
     ) -> Result<()> {
+        self.replace_sync_state_snapshot_inner(pair_id, files, last_synced_ms, None)
+    }
+
+    pub(crate) fn replace_continuous_sync_state_snapshot(
+        &self,
+        intent: &ContinuousSyncIntent,
+        files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
+        last_synced_ms: i64,
+    ) -> Result<()> {
+        let (copies, deletes) = intent.record.operation_counts()?;
+        anyhow::ensure!(
+            intent.record.results == Some(ContinuousSyncResults { copies, deletes }),
+            "Continuous sync operation acknowledgements are incomplete"
+        );
+        self.replace_sync_state_snapshot_inner(&intent.pair_id, files, last_synced_ms, Some(intent))
+    }
+
+    fn replace_sync_state_snapshot_inner(
+        &self,
+        pair_id: &str,
+        files: &std::collections::BTreeMap<String, crate::scan::ScanEntry>,
+        last_synced_ms: i64,
+        intent: Option<&ContinuousSyncIntent>,
+    ) -> Result<()> {
         anyhow::ensure!(!pair_id.is_empty(), "sync pair id cannot be empty");
         // Validate before the first destructive SQL statement. A corrupt
         // source-size conversion must never wrap to a negative SQLite INTEGER.
@@ -1207,8 +1636,11 @@ impl Db {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("begin atomic SQLite sync inventory snapshot")?;
+        if let Some(intent) = intent {
+            self.verify_live_continuous_sync(&tx, intent)?;
+        }
         tx.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])
             .context("replace old sync inventory")?;
         {
@@ -3910,6 +4342,254 @@ mod tests {
     }
 
     #[test]
+    fn continuous_sync_manifest_binds_plan_and_profile_across_reopen() {
+        use crate::remotefs::FileKind;
+        use crate::sync::{
+            SyncDelete, SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-continuous-manifest-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let mut plan = SyncPlan {
+            direction: SyncDirection::LocalToRemote,
+            strategy: SyncStrategy::Mirror,
+            local_root: "/local".into(),
+            remote_root: "/remote".into(),
+            copies: vec![SyncFile {
+                relative: "data.txt".into(),
+                source_path: "/local/data.txt".into(),
+                destination_path: "/remote/data.txt".into(),
+                size: 3,
+                reason: SyncReason::Missing,
+            }],
+            deletes: vec![SyncDelete {
+                relative: "obsolete.txt".into(),
+                path: "/remote/obsolete.txt".into(),
+                kind: FileKind::File,
+                size: 2,
+                modified: 123,
+                etag: Some("reviewed".into()),
+            }],
+            total_bytes: 3,
+            inventory_fingerprint: String::new(),
+            preview_session_id: None,
+        };
+        let mut second_copy = plan.copies[0].clone();
+        second_copy.relative = "second.txt".into();
+        second_copy.source_path = "/local/second.txt".into();
+        second_copy.destination_path = "/remote/second.txt".into();
+        plan.copies.push(second_copy);
+        plan.total_bytes = 6;
+        let db = Db::open(&path).unwrap();
+        let mut intent = db
+            .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        intent.validate_plan("profile", &plan).unwrap();
+        db.verify_continuous_sync_admission(&intent).unwrap();
+        db.upsert_sync_state("pair", "previous.txt", 1, 1, None, 1)
+            .unwrap();
+        let empty = std::collections::BTreeMap::new();
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .is_err());
+        assert_eq!(db.load_sync_state("pair").unwrap().len(), 1);
+        assert!(intent.validate_plan("other", &plan).is_err());
+        let mut changed = plan.clone();
+        changed.copies[0].destination_path = "/remote/other.txt".into();
+        assert!(intent.validate_plan("profile", &changed).is_err());
+        let mut changed_delete = plan.clone();
+        changed_delete.deletes[0].etag = Some("different".into());
+        assert!(intent.validate_plan("profile", &changed_delete).is_err());
+        let id = intent.transfer_id(0).unwrap();
+        let second = intent.transfer_id(1).unwrap();
+        let ids = vec![id.clone(), second.clone()];
+        assert!(db
+            .observe_continuous_sync_copies(&mut intent, &ids, &[true])
+            .is_err());
+        assert!(db
+            .observe_continuous_sync_copies(
+                &mut intent,
+                &[second.clone(), id.clone()],
+                &[true, true],
+            )
+            .is_err());
+        db.observe_continuous_sync_copies(&mut intent, &ids, &[false, true])
+            .unwrap();
+        assert!(db.verify_continuous_sync_admission(&intent).is_err());
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        assert!(db.ensure_continuous_sync_idle("pair").is_err());
+        {
+            let conn = db.conn.lock().unwrap();
+            let record = db.read_continuous_sync(&conn, "pair").unwrap().unwrap();
+            record.validate_plan("profile", &plan).unwrap();
+            assert!(record.validate_plan("profile", &changed).is_err());
+            assert_eq!(record.transfer_id(0).unwrap(), id);
+            assert_eq!(record.copy_observations, Some(vec![false, true]));
+            assert_eq!(
+                record.results,
+                Some(ContinuousSyncResults {
+                    copies: 1,
+                    deletes: 0,
+                })
+            );
+            assert!(record.validate_plan("profile", &changed_delete).is_err());
+        }
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 0)
+            .is_err());
+        assert!(db.acknowledge_continuous_sync_copies(&intent, &[]).is_err());
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, &["wrong".into()])
+            .is_err());
+        db.observe_continuous_sync_copies(&mut intent, &ids, &[false, false])
+            .unwrap();
+        assert_eq!(intent.record.copy_observations, Some(vec![false, true]));
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, &ids)
+            .is_err());
+        db.observe_continuous_sync_copies(&mut intent, &ids, &[true, true])
+            .unwrap();
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, &[second.clone(), id.clone()])
+            .is_err());
+        db.acknowledge_continuous_sync_copies(&intent, &ids)
+            .unwrap();
+        assert!(db.verify_continuous_sync_admission(&intent).is_err());
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .is_err());
+        assert_eq!(db.load_sync_state("pair").unwrap().len(), 1);
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let record = db.read_continuous_sync(&conn, "pair").unwrap().unwrap();
+            assert_eq!(record.copy_observations, Some(vec![true, true]));
+            assert_eq!(
+                record.results,
+                Some(ContinuousSyncResults {
+                    copies: 2,
+                    deletes: 0,
+                })
+            );
+        }
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 1)
+            .is_err());
+        db.acknowledge_continuous_sync_delete(&mut intent, 0)
+            .unwrap();
+        assert!(db
+            .acknowledge_continuous_sync_delete(&mut intent, 0)
+            .is_err());
+        db.replace_continuous_sync_state_snapshot(&intent, &empty, 2)
+            .unwrap();
+        assert!(db.load_sync_state("pair").unwrap().is_empty());
+        db.complete_continuous_sync(intent).unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.ensure_continuous_sync_idle("pair").unwrap();
+        let pending = db
+            .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        assert_ne!(pending.transfer_id(0).unwrap(), id);
+        // No acknowledgement can be synthesized from a live token alone.
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&pending, &empty, 3)
+            .is_err());
+        assert!(db.ensure_continuous_sync_idle("pair").is_err());
+        {
+            let mut conn = db.conn.lock().unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE continuous_sync_journal SET proof = ?1 WHERE pair_id = 'pair'",
+                    ["x".repeat(4097)],
+                )
+                .unwrap();
+                assert!(db.read_continuous_sync(&tx, "pair").is_err());
+                tx.rollback().unwrap();
+            }
+            {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "UPDATE continuous_sync_journal SET payload = replace(payload, ?1, ?2)
+                     WHERE pair_id = 'pair'",
+                    ["[false,false]", "[true,true]"],
+                )
+                .unwrap();
+                assert!(db.read_continuous_sync(&tx, "pair").is_err());
+                tx.rollback().unwrap();
+            }
+            conn.execute(
+                "UPDATE continuous_sync_journal SET payload = replace(payload, ?1, ?2)
+                 WHERE pair_id = 'pair'",
+                ["/remote/data.txt", "/remote/other.txt"],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&conn, "pair").is_err());
+        }
+        assert!(db.verify_continuous_sync_admission(&pending).is_err());
+        assert!(db.complete_continuous_sync(pending).is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continuous_sync_json_enforces_encoded_byte_limit() {
+        let value = ("escaped \" quote", "line\nŽ");
+        let expected = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            continuous_sync_json(&value, expected.len()).unwrap(),
+            expected
+        );
+        assert!(continuous_sync_json(&value, expected.len() - 1).is_err());
+        assert!(continuous_sync_json(&value, 0).is_err());
+    }
+
+    #[test]
+    fn legacy_continuous_sync_record_preserves_authenticated_bytes() {
+        let payload = r#"{"generation":"d85367c0-0377-4250-bc7b-9b0cd60ee147","plan_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","completed":false}"#;
+        let record: ContinuousSyncRecord = serde_json::from_str(payload).unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), payload);
+        assert!(record.transfer_id(0).is_err());
+
+        let counted = payload.replace(
+            r#""completed":false}"#,
+            r#""completed":false,"copy_count":2}"#,
+        );
+        let record: ContinuousSyncRecord = serde_json::from_str(&counted).unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), counted);
+        assert_eq!(
+            continuous_sync_json(&record, counted.len()).unwrap(),
+            counted
+        );
+        let redo = ContinuousSyncRedo {
+            old_digest: Some("b".repeat(64)),
+            next: record.clone(),
+        };
+        let borrowed = ContinuousSyncRedoRef {
+            old_digest: redo.old_digest.clone(),
+            next: &record,
+        };
+        let owned_bytes = serde_json::to_string(&redo).unwrap();
+        assert_eq!(
+            continuous_sync_json(&borrowed, owned_bytes.len()).unwrap(),
+            owned_bytes
+        );
+        assert!(record.transfer_id(0).is_ok());
+        assert!(record.transfer_id(2).is_err());
+    }
+
+    #[test]
     fn continuous_sync_redo_recovers_only_witnessed_metadata() {
         let root =
             std::env::temp_dir().join(format!("ghostftp-continuous-redo-{}", uuid::Uuid::new_v4()));
@@ -3920,6 +4600,10 @@ mod tests {
             generation: uuid::Uuid::new_v4().to_string(),
             plan_digest: "a".repeat(64),
             completed: false,
+            copy_count: None,
+            manifest: None,
+            results: None,
+            copy_observations: None,
         };
         {
             let conn = db.conn.lock().unwrap();
@@ -3929,9 +4613,13 @@ mod tests {
                 .unwrap();
         }
         let account = db.continuous_sync_account("armed").unwrap();
-        let digest = db
-            .continuous_sync_digest("armed", &serde_json::to_string(&next).unwrap())
-            .unwrap();
+        let payload = serde_json::to_string(&next).unwrap();
+        let digest = db.continuous_sync_digest("armed", &payload).unwrap();
+        {
+            use sha2::{Digest, Sha256};
+            let evidence = db.continuous_sync_evidence("armed", &payload).unwrap();
+            assert_eq!(digest, format!("{:x}", Sha256::digest(&evidence)));
+        }
         db.write_sync_witness(&account, &digest).unwrap();
         drop(db);
 
@@ -3946,7 +4634,9 @@ mod tests {
                 .is_none());
             assert_eq!(db.read_continuous_sync(&conn, "armed").unwrap(), Some(next));
         }
-        assert!(db.begin_continuous_sync("armed", &"b".repeat(64)).is_err());
+        assert!(db
+            .begin_continuous_sync_record("armed", &"b".repeat(64), 2, None)
+            .is_err());
 
         drop(db);
         crate::credentials::clear_recovery_test_vault();
@@ -3966,7 +4656,9 @@ mod tests {
             let point = std::env::var(CHILD_POINT).unwrap();
             crate::credentials::configure_recovery_test_vault(root.join("vault"), Some(point));
             let db = Db::open(&root.join("ghostftp.db")).unwrap();
-            let intent = db.begin_continuous_sync(PAIR, &digest).unwrap();
+            let intent = db
+                .begin_continuous_sync_record(PAIR, &digest, 2, None)
+                .unwrap();
             db.complete_continuous_sync(intent).unwrap();
             panic!("Child did not reach continuous sync checkpoint");
         }
@@ -4031,7 +4723,9 @@ mod tests {
             // nor clear a pending generation.
             assert_eq!(db.ensure_continuous_sync_idle(PAIR).is_ok(), idle);
             if !idle {
-                assert!(db.begin_continuous_sync(PAIR, &digest).is_err());
+                assert!(db
+                    .begin_continuous_sync_record(PAIR, &digest, 2, None)
+                    .is_err());
             }
 
             drop(db);
@@ -4049,25 +4743,48 @@ mod tests {
         let plan = "a".repeat(64);
         let db = Db::open(&path).unwrap();
         db.ensure_continuous_sync_idle("pair").unwrap();
-        let intent = db.begin_continuous_sync("pair", &plan).unwrap();
-        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+        let intent = db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .unwrap();
+        let first = intent.transfer_id(0).unwrap();
+        let second = intent.transfer_id(1).unwrap();
+        assert_ne!(first, second);
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert!(intent.transfer_id(2).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
         drop(db);
 
         let db = Db::open(&path).unwrap();
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
-        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
+        {
+            let conn = db.conn.lock().unwrap();
+            let persisted = db.read_continuous_sync(&conn, "pair").unwrap().unwrap();
+            assert_eq!(persisted.transfer_id(0).unwrap(), first);
+            assert_eq!(persisted.transfer_id(1).unwrap(), second);
+            assert!(persisted.transfer_id(2).is_err());
+        }
         // The original live token can finish the exact generation; reopening
         // the database alone never reconstructs that capability.
         db.complete_continuous_sync(intent).unwrap();
         db.ensure_continuous_sync_idle("pair").unwrap();
-        let _pending = db.begin_continuous_sync("pair", &plan).unwrap();
+        let pending = db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .unwrap();
+        assert_ne!(pending.transfer_id(0).unwrap(), first);
         db.conn
             .lock()
             .unwrap()
             .execute("DELETE FROM continuous_sync_journal", [])
             .unwrap();
         assert!(db.ensure_continuous_sync_idle("pair").is_err());
-        assert!(db.begin_continuous_sync("pair", &plan).is_err());
+        assert!(db
+            .begin_continuous_sync_record("pair", &plan, 2, None)
+            .is_err());
 
         drop(db);
         crate::credentials::clear_recovery_test_vault();

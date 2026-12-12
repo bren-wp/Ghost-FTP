@@ -157,6 +157,15 @@ jobs:
           # pyftpdlib daemon, not a static/mock return from the Rust parser.
           # It emulates the IIS LIST byte format, NOT the IIS FTP engine.
           class DosListHandler(FTPHandler):
+              def ftp_MLSD(self, path):
+                  if mode == "dos-no-a":
+                      # This negative fixture has neither a complete LIST
+                      # nor an MLSD inventory. Inherited pyftpdlib MLSD
+                      # would otherwise expose the real hidden file.
+                      self.respond("502 MLSD is unsupported")
+                      return
+                  return super().ftp_MLSD(path)
+
               def ftp_LIST(self, path):
                   if mode == "dos-no-a" and not getattr(self, "_rejected_list_a", False):
                       self._rejected_list_a = True
