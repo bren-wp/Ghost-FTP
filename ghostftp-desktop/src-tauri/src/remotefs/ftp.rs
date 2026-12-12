@@ -531,7 +531,9 @@ struct IncompleteRecursiveListing;
 
 impl std::fmt::Display for IncompleteRecursiveListing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted")
+        f.write_str(
+            "FTP recursive delete refused: LIST -a unsupported; hidden entries may be omitted",
+        )
     }
 }
 
