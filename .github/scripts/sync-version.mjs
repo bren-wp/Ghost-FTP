@@ -229,6 +229,19 @@ if (previousPublishedVersion && previousVersion) {
   apply(rel, source);
 }
 
+// Keep the marketing footer tied to the declared published predecessor and
+// active source, without relabelling historical screenshots or adding links.
+if (previousPublishedVersion) {
+  const rel = "README.md";
+  const source = read(rel);
+  const footer = /^<sub>Published version: \d+\.\d+\.\d+ · Current development version: \d+\.\d+\.\d+<\/sub>$/gm;
+  if ([...source.matchAll(footer)].length !== 1) {
+    throw new Error(`${rel}: expected exactly one version footer`);
+  }
+  apply(rel, source.replace(footer,
+    `<sub>Published version: ${previousPublishedVersion} · Current development version: ${version}</sub>`));
+}
+
 // Documentation screenshots intentionally stay pinned to the newest published
 // release. Development version bumps must not relabel release-proven imagery
 // before that version is actually published.
