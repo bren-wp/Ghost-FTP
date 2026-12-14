@@ -213,6 +213,55 @@ pub async fn capture(fs: &dyn RemoteFs, root: &str, session: Option<&Session>) -
     Ok(snapshot)
 }
 
+/// Read a reviewed direct child without trusting an arbitrary adapter path.
+async fn reviewed_file_entry(
+    fs: &dyn RemoteFs,
+    root: &str,
+    leaf: &str,
+    size: u64,
+) -> Result<crate::scan::ScanEntry> {
+    let mut matched = None;
+    for entry in fs.list_dir(root).await? {
+        if entry.name != leaf {
+            continue;
+        }
+        anyhow::ensure!(
+            matched.is_none()
+                && crate::scan::strict_relative_child(root, root, &entry)? == leaf
+                && entry.kind == crate::remotefs::FileKind::File
+                && entry.size == size,
+            "Reviewed file identity or size changed"
+        );
+        matched = Some(crate::scan::ScanEntry {
+            absolute: entry.path,
+            size: entry.size,
+            modified: entry.modified.unwrap_or(0),
+            etag: entry.etag,
+        });
+    }
+    matched.context("Reviewed file is missing")
+}
+
+/// Independent readback of a single reviewed operation, with metadata guards
+/// around the streamed content. The final full-tree capture remains mandatory.
+pub(crate) async fn capture_reviewed_file(
+    fs: &dyn RemoteFs,
+    root: &str,
+    leaf: &str,
+    session: Option<&Session>,
+    size: u64,
+) -> Result<Node> {
+    anyhow::ensure!(
+        crate::transfer::safe_local_download_leaf(leaf),
+        "Invalid reviewed file name"
+    );
+    let before = reviewed_file_entry(fs, root, leaf, size).await?;
+    let sha256 = crate::diff::hash_path_verified(session, &before.absolute, size).await?;
+    let after = reviewed_file_entry(fs, root, leaf, size).await?;
+    anyhow::ensure!(before == after, "Reviewed file changed during verification");
+    Ok(Node::File { size, sha256 })
+}
+
 /// Scope checkpoints to an exact caller-verified connection identity and
 /// roots. The caller must invalidate identity on account or endpoint changes.
 pub fn scope(identity: &str, local_root: &str, remote_root: &str) -> Result<String> {
@@ -733,6 +782,36 @@ mod tests {
         let plan = compare(None, &local, &remote).unwrap();
         assert_eq!(plan["dir"], Decision::Conflict);
         assert_eq!(plan["dir/child"], Decision::Conflict);
+    }
+
+    #[tokio::test]
+    async fn reviewed_file_readback_requires_exact_child_and_size() {
+        let root = std::env::temp_dir().join(format!("ghostftp-readback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("data.txt"), b"new").unwrap();
+        let path = root.to_str().unwrap();
+        assert_eq!(
+            capture_reviewed_file(&LocalFs, path, "data.txt", None, 3)
+                .await
+                .unwrap(),
+            file(b"new")
+        );
+        for leaf in ["missing.txt", "../data.txt", "."] {
+            assert!(capture_reviewed_file(&LocalFs, path, leaf, None, 3)
+                .await
+                .is_err());
+        }
+        assert!(capture_reviewed_file(&LocalFs, path, "data.txt", None, 4)
+            .await
+            .is_err());
+        std::fs::write(root.join("data.txt"), b"old").unwrap();
+        assert_ne!(
+            capture_reviewed_file(&LocalFs, path, "data.txt", None, 3)
+                .await
+                .unwrap(),
+            file(b"new")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -229,7 +229,7 @@ async fn walk_impl<F: FnMut(ScanProgress)>(
 // directory, a traversing name, or two names collapsing into the same path.
 // Backslashes in entry names are ambiguous across Windows and POSIX, so fail
 // closed rather than converting them into directory separators.
-fn strict_relative_child(root: &str, parent: &str, entry: &DirEntry) -> Result<String> {
+pub(crate) fn strict_relative_child(root: &str, parent: &str, entry: &DirEntry) -> Result<String> {
     anyhow::ensure!(
         !entry.name.is_empty()
             && !matches!(entry.name.as_str(), "." | "..")

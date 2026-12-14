@@ -2541,7 +2541,7 @@ pub async fn sync_three_way_download_missing(
         let source = format!("{}/{}", remote_path.trim_end_matches('/'), path);
         state
             .db
-            .record_sync_download_file(&intent, &path, None)
+            .prepare_sync_download_file(&intent, &path)
             .map_err(err)?;
         let id = match reviewed.decisions.get(&path) {
             Some(sync::three_way::Decision::CopyRemoteToLocal) => state
@@ -2574,9 +2574,50 @@ pub async fn sync_three_way_download_missing(
         crate::foldersync::wait_for_transfers(&state.transfers, std::slice::from_ref(&id))
             .await
             .map_err(err)?;
+        // A terminal transfer status alone is not independent content evidence.
+        root.verify().map_err(err)?;
+        let local_root = canonical
+            .to_str()
+            .ok_or_else(|| "Local folder path is not valid UTF-8".to_string())?;
+        let remote_root = remote_path.trim_end_matches('/');
+        let remote_root = if remote_root.is_empty() {
+            "/"
+        } else {
+            remote_root
+        };
+        let observed_local = sync::three_way::capture_reviewed_file(
+            &crate::remotefs::local::LocalFs,
+            local_root,
+            &path,
+            None,
+            *size,
+        )
+        .await
+        .map_err(err)?;
+        let remote_fs = fs_for_session(&session);
+        let observed_remote = sync::three_way::capture_reviewed_file(
+            remote_fs.as_ref(),
+            remote_root,
+            &path,
+            Some(&session),
+            *size,
+        )
+        .await
+        .map_err(err)?;
+        root.verify().map_err(err)?;
+        let live = state
+            .sessions
+            .get(&session_id)
+            .await
+            .ok_or_else(|| "Connection is no longer active".to_string())?;
+        if !Arc::ptr_eq(&session, &live)
+            || std::fs::canonicalize(&local_path).map_err(err)? != canonical
+        {
+            return Err("Connection or local folder changed; compare again".into());
+        }
         state
             .db
-            .record_sync_download_file(&intent, &path, Some(&id))
+            .confirm_sync_download_file(&intent, &path, &id, &observed_local, &observed_remote)
             .map_err(err)?;
     }
     let (current_scope, observed_local, observed_remote) =

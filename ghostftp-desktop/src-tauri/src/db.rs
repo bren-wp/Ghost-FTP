@@ -2274,9 +2274,36 @@ impl Db {
         ))?)
     }
 
-    /// Persist before queue admission, then record the completed transfer ID.
+    pub(crate) fn prepare_sync_download_file(
+        &self,
+        intent: &SyncDownloadIntent,
+        path: &str,
+    ) -> Result<()> {
+        self.record_sync_download_file(intent, path, None)
+    }
+
+    /// Authenticate the reviewed content only after independent readback from
+    /// both sides matches it. The existing proof already binds the exact node
+    /// and transfer ID, so no legacy witness format needs to change.
+    pub(crate) fn confirm_sync_download_file(
+        &self,
+        intent: &SyncDownloadIntent,
+        path: &str,
+        transfer_id: &str,
+        local: &crate::sync::three_way::Node,
+        remote: &crate::sync::three_way::Node,
+    ) -> Result<()> {
+        let expected = intent.files.get(path).context("File was not reviewed")?;
+        anyhow::ensure!(
+            local == expected && remote == expected,
+            "Reviewed file content differs from authenticated intent"
+        );
+        self.record_sync_download_file(intent, path, Some(transfer_id))
+    }
+
+    /// Persist before queue admission, then record the verified transfer ID.
     /// A duplicate preparation or confirmation never authorizes a replay.
-    pub(crate) fn record_sync_download_file(
+    fn record_sync_download_file(
         &self,
         intent: &SyncDownloadIntent,
         path: &str,
@@ -4909,15 +4936,31 @@ mod tests {
             .is_err());
         let transfer = uuid::Uuid::new_v4().to_string();
         for token in [&intent, &stale] {
-            db.record_sync_download_file(token, "data.txt", None)
-                .unwrap();
+            db.prepare_sync_download_file(token, "data.txt").unwrap();
+            assert!(db.prepare_sync_download_file(token, "data.txt").is_err());
+            let expected = &remote["data.txt"];
+            let wrong = Node::File {
+                size: 3,
+                sha256: format!("{:x}", Sha256::digest(b"old")),
+            };
+            for (local_node, remote_node) in [(expected, &wrong), (&wrong, expected)] {
+                assert!(db
+                    .confirm_sync_download_file(
+                        token,
+                        "data.txt",
+                        &transfer,
+                        local_node,
+                        remote_node,
+                    )
+                    .is_err());
+            }
             assert!(db
-                .record_sync_download_file(token, "data.txt", None)
+                .commit_sync_download(token, remote.clone(), remote.clone())
                 .is_err());
-            db.record_sync_download_file(token, "data.txt", Some(&transfer))
+            db.confirm_sync_download_file(token, "data.txt", &transfer, expected, expected)
                 .unwrap();
             assert!(db
-                .record_sync_download_file(token, "data.txt", Some(&transfer))
+                .confirm_sync_download_file(token, "data.txt", &transfer, expected, expected)
                 .is_err());
         }
         let checkpoint = db
