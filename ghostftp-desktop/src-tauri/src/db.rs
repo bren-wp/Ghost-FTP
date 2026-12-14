@@ -1462,15 +1462,12 @@ impl Db {
         self.verify_live_continuous_sync(&conn, intent)
     }
 
-    /// The caller has just received a successful delete response. Record
-    /// only the next manifest index; an interrupted response remains unknown.
-    pub(crate) fn acknowledge_continuous_sync_delete(
-        &self,
-        intent: &mut ContinuousSyncIntent,
+    fn next_continuous_sync_delete_results(
+        intent: &ContinuousSyncIntent,
         index: usize,
-    ) -> Result<()> {
+    ) -> Result<ContinuousSyncResults> {
         let (copies, deletes) = intent.record.operation_counts()?;
-        let mut results = intent
+        let results = intent
             .record
             .results
             .context("Continuous sync acknowledgement state is missing")?;
@@ -1480,8 +1477,32 @@ impl Db {
                 && results.copies == copies
                 && results.deletes == index
                 && index < deletes,
-            "Unexpected continuous sync delete acknowledgement"
+            "Unexpected continuous sync delete index"
         );
+        Ok(results)
+    }
+
+    /// Check the exact next destructive operation against the current
+    /// authenticated journal before issuing it. This is not a distributed
+    /// lock: a remote response can still be ambiguous after admission.
+    pub(crate) fn verify_continuous_sync_delete(
+        &self,
+        intent: &ContinuousSyncIntent,
+        index: usize,
+    ) -> Result<()> {
+        Self::next_continuous_sync_delete_results(intent, index)?;
+        let conn = self.conn.lock().unwrap();
+        self.verify_live_continuous_sync(&conn, intent)
+    }
+
+    /// The caller has just received a successful delete response. Record
+    /// only the next manifest index; an interrupted response remains unknown.
+    pub(crate) fn acknowledge_continuous_sync_delete(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        index: usize,
+    ) -> Result<()> {
+        let mut results = Self::next_continuous_sync_delete_results(intent, index)?;
         results.deletes += 1;
         let record = ContinuousSyncRecord {
             results: Some(results),
@@ -4440,6 +4461,7 @@ mod tests {
             );
             assert!(record.validate_plan("profile", &changed_delete).is_err());
         }
+        assert!(db.verify_continuous_sync_delete(&intent, 0).is_err());
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());
@@ -4480,11 +4502,19 @@ mod tests {
                 })
             );
         }
+        assert!(db.verify_continuous_sync_delete(&intent, 1).is_err());
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 1)
             .is_err());
+        db.verify_continuous_sync_delete(&intent, 0).unwrap();
+        let stale = ContinuousSyncIntent {
+            pair_id: intent.pair_id.clone(),
+            record: intent.record.clone(),
+        };
         db.acknowledge_continuous_sync_delete(&mut intent, 0)
             .unwrap();
+        assert!(db.verify_continuous_sync_delete(&stale, 0).is_err());
+        assert!(db.verify_continuous_sync_delete(&intent, 0).is_err());
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());

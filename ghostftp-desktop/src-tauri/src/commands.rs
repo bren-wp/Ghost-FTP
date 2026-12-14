@@ -2742,6 +2742,9 @@ pub(crate) async fn execute_sync_plan_tracked(
             SyncDirection::LocalToRemote => remote_fs.as_ref(),
             SyncDirection::RemoteToLocal => local_fs.as_ref(),
         };
+        if let Some((db, intent)) = intent.as_ref() {
+            db.verify_continuous_sync_delete(intent, index)?;
+        }
         fs.delete(&d.path, false).await?;
         if let Some((db, intent)) = intent.as_mut() {
             db.acknowledge_continuous_sync_delete(intent, index)?;
