@@ -42,6 +42,12 @@ The synchronization wait loop now reads the ordered batch of transfer statuses u
 
 The stable v1.0.4 release remains published; v1.0.5 is a development target only. No user-data migration, journal format, distribution contract or version metadata is changed by these fixes.
 
+The six candidate workflows succeeded on `2112118e9ef88ee18c658745322a63e1b0db6ba7` ([quality #5313](https://github.com/bren-wp/Ghost-FTP/actions/runs/49413480669)); historical README screenshot #235 was skipped. This evidence predates the following changes.
+
+Commit [94811ee](https://github.com/bren-wp/Ghost-FTP/commit/94811ee236dd9607ab4312a3b4e31f664c996252) reuses the authenticated predecessor and matching external witness digest from a single read when preparing the continuous-sync redo within the same immediate SQLite transaction. It retains the later revalidation, witness transition and authenticated readback. A regression assertion rejects a stale predecessor without preparing redo or changing the durable record. The manifest still rewrites on each result transition; no append-only migration or measured resource improvement is claimed.
+
+The folder-sync worker now retains its live session identity in the shared cleanup slot throughout reconciliation and records the registered ID before awaiting session lookup. The stop path can retrieve that identity after abort and join, including cancellation during a reconciliation pass. A Tokio cancellation regression covers the shared slot lifetime; actual FTP/SSH shutdown under cancellation still requires native integration testing. No complete resource-lifecycle acceptance is claimed. Exact-head CI is pending for these changes.
+
 ## High-priority next work
 
 Enforce GitHub branch protection requiring PR reviews and all mandatory status checks; confirm Windows/Linux signing and install/upgrade/rollback evidence; test authorized cloud tenants; verify SSH/FTPS identity and protected vaults under failure; benchmark large concurrent transfers; and complete keyboard/screen-reader/resize QA.
