@@ -193,7 +193,7 @@ pub async fn capture(fs: &dyn RemoteFs, root: &str, session: Option<&Session>) -
         snapshot.insert(path.clone(), Node::Directory);
     }
     for (path, entry) in &before.files {
-        let sha256 = crate::diff::hash_path(session, &entry.absolute)
+        let sha256 = crate::diff::hash_path_verified(session, &entry.absolute, entry.size)
             .await
             .with_context(|| format!("three-way content verification failed for {path}"))?;
         snapshot.insert(

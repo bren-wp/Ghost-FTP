@@ -29,13 +29,15 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::remotefs::RemoteFs;
 use crate::scan::{self, ScanEntry, ScanOptions, ScanTree};
-use crate::session::{FtpSession, ObjectSession, Session, SshSession};
+use crate::session::Session;
+
+mod content_hash;
+pub(crate) use content_hash::{hash_path, hash_path_verified, HashSink};
 
 /// Where a path lives, and whether the two copies match. `A` and `B` are the
 /// two sides passed to [`diff`], in order.
@@ -311,128 +313,6 @@ async fn hash_both(
         .await
         .with_context(|| format!("hashing side B ({path_b})"))?;
     Ok((a, b))
-}
-
-/// A lowercase-hex sha256 of a file's bytes. `session == None` means the local
-/// filesystem. Backends without a byte-read path here (WebDAV/HTTP/cloud/agent)
-/// return an error the caller records as `hash_error`, leaving the size-based
-/// classification intact rather than failing the whole diff.
-///
-/// Shared with [`crate::dedupe`], whose hash mode hashes every same-size file
-/// in one tree through this same path.
-pub(crate) async fn hash_path(session: Option<&Session>, path: &str) -> Result<String> {
-    match session {
-        None => hash_local(path).await,
-        Some(Session::Ssh(ssh)) => hash_ssh(ssh, path).await,
-        Some(Session::Object(obj)) => hash_object(obj, path).await,
-        Some(Session::Ftp(ftp)) => hash_ftp(ftp, path).await,
-        Some(other) => bail!(
-            "--hash is not supported for {} connections yet",
-            other.protocol()
-        ),
-    }
-}
-
-/// POSIX single-quote a path so it survives spaces / shell metacharacters when
-/// interpolated into a remote command.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-async fn hash_reader<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 128 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
-}
-
-async fn hash_local(path: &str) -> Result<String> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("open {path}"))?;
-    hash_reader(file).await
-}
-
-/// SSH: prefer a server-side `sha256sum` (one exec, no byte transfer). Fall back
-/// to streaming the file over SFTP and hashing locally when the tool is missing
-/// or its output doesn't parse.
-async fn hash_ssh(ssh: &Arc<SshSession>, path: &str) -> Result<String> {
-    let cmd = format!("sha256sum -b {}", sh_quote(path));
-    if let Ok(out) = ssh.exec(&cmd).await {
-        if out.exit_code == Some(0) {
-            if let Some(tok) = out.stdout.split_whitespace().next() {
-                if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Ok(tok.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    // Fallback: stream over SFTP.
-    let cell = ssh.ensure_sftp().await?;
-    let sftp = cell.lock().await;
-    let remote = sftp
-        .open(path)
-        .await
-        .with_context(|| format!("open {path} over SFTP"))?;
-    hash_reader(remote).await
-}
-
-async fn hash_object(obj: &Arc<ObjectSession>, path: &str) -> Result<String> {
-    use futures::StreamExt;
-    let key = path.trim_start_matches('/');
-    let p = object_store::path::Path::from(key);
-    let get = obj
-        .store
-        .get(&p)
-        .await
-        .with_context(|| format!("get {key}"))?;
-    let mut stream = get.into_stream();
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        hasher.update(&chunk?);
-    }
-    Ok(hex_encode(&hasher.finalize()))
-}
-
-/// Shared bounded-memory SHA-256 sink for native FTP reads.
-pub(crate) struct HashSink(pub(crate) Sha256);
-
-impl std::io::Write for HashSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// FTP is a blocking API driven from a worker thread; hash into a `Write` sink
-/// as the file streams so we never buffer it whole.
-async fn hash_ftp(ftp: &Arc<FtpSession>, path: &str) -> Result<String> {
-    let path = path.to_string();
-    ftp.with_stream(move |stream| {
-        let mut sink = HashSink(Sha256::new());
-        stream.retr_to_writer(&path, &mut sink)?;
-        Ok(hex_encode(&sink.0.finalize()))
-    })
-    .await
 }
 
 // ---------- GUI diff runner (Plan 6 Phase 4) ----------
@@ -932,11 +812,6 @@ mod tests {
         let eb = entries.iter().find(|e| e.relative == "y.txt").unwrap();
         assert_eq!(ea.a_modified, None); // 0 → None
         assert_eq!(eb.b_modified, Some(1700));
-    }
-
-    #[test]
-    fn hex_encode_is_lowercase_padded() {
-        assert_eq!(hex_encode(&[0x00, 0x0f, 0xff, 0xa0]), "000fffa0");
     }
 
     // The `--hash` pass over real local files: two same-size files whose bytes

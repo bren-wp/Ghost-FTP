@@ -48,6 +48,8 @@ Commit [94811ee](https://github.com/bren-wp/Ghost-FTP/commit/94811ee236dd9607ab4
 
 The folder-sync worker now retains its live session identity in the shared cleanup slot throughout reconciliation and records the registered ID before awaiting session lookup. The stop path can retrieve that identity after abort and join, including cancellation during a reconciliation pass. A Tokio cancellation regression covers the shared slot lifetime; actual FTP/SSH shutdown under cancellation still requires native integration testing. No complete resource-lifecycle acceptance is claimed. Exact-head CI is pending for these changes.
 
+Three-way checkpoint content verification now streams bytes through a separate native hashing module and requires the exact inventoried byte count for local, SFTP, FTP/FTPS and object-store reads. The ordinary diff view retains its server-side SSH digest optimization; checkpoints do not trust that shortcut. Regression tests exercise short, oversized, empty and exact streams and real local-file reads. Unsupported provider hash paths still fail closed. This strengthens existing three-way content evidence, not continuous-sync per-operation durable acknowledgements or full provider acceptance. Exact-head tests and streaming throughput measurements remain pending.
+
 ## High-priority next work
 
 Enforce GitHub branch protection requiring PR reviews and all mandatory status checks; confirm Windows/Linux signing and install/upgrade/rollback evidence; test authorized cloud tenants; verify SSH/FTPS identity and protected vaults under failure; benchmark large concurrent transfers; and complete keyboard/screen-reader/resize QA.
