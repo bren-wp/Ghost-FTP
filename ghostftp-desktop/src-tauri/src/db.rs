@@ -1087,11 +1087,11 @@ impl Db {
         .transpose()
     }
 
-    fn read_continuous_sync(
+    fn read_witnessed_continuous_sync_row(
         &self,
         conn: &Connection,
         pair_id: &str,
-    ) -> Result<Option<ContinuousSyncRecord>> {
+    ) -> Result<Option<(ContinuousSyncRecord, String)>> {
         let account = self.continuous_sync_account(pair_id)?;
         let witness = crate::credentials::vault_get_strict(SYNC_WITNESS_SERVICE, &account)?;
         let row = self.read_continuous_sync_row(conn, pair_id)?;
@@ -1099,7 +1099,17 @@ impl Db {
             row.as_ref().map(|(_, digest)| digest) == witness.as_ref(),
             "Continuous sync journal witness mismatch"
         );
-        Ok(row.map(|(record, _)| record))
+        Ok(row)
+    }
+
+    fn read_continuous_sync(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+    ) -> Result<Option<ContinuousSyncRecord>> {
+        Ok(self
+            .read_witnessed_continuous_sync_row(conn, pair_id)?
+            .map(|(record, _)| record))
     }
 
     fn continuous_sync_redo_evidence(&self, pair_id: &str, payload: &str) -> Result<Vec<u8>> {
@@ -1148,9 +1158,16 @@ impl Db {
         &self,
         conn: &Connection,
         pair_id: &str,
+        expected: Option<&ContinuousSyncRecord>,
         next: &ContinuousSyncRecord,
     ) -> Result<()> {
-        let row = self.read_continuous_sync_row(conn, pair_id)?;
+        // The authenticated predecessor and its digest come from the same
+        // witnessed read. The caller holds the immediate write transaction.
+        let row = self.read_witnessed_continuous_sync_row(conn, pair_id)?;
+        anyhow::ensure!(
+            row.as_ref().map(|(record, _)| record) == expected,
+            "Continuous sync predecessor changed"
+        );
         let old_digest = row.map(|(_, digest)| digest);
         let redo = ContinuousSyncRedoRef { old_digest, next };
         next.validate()?;
@@ -1252,11 +1269,7 @@ impl Db {
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        anyhow::ensure!(
-            self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
-            "Continuous sync predecessor changed"
-        );
-        self.prepare_continuous_sync_redo(&tx, pair_id, next)?;
+        self.prepare_continuous_sync_redo(&tx, pair_id, expected, next)?;
         tx.commit()?;
         #[cfg(test)]
         crate::credentials::recovery_test_checkpoint("continuous-sync-redo-before-witness");
@@ -4515,6 +4528,31 @@ mod tests {
             .unwrap();
         assert!(db.verify_continuous_sync_delete(&stale, 0).is_err());
         assert!(db.verify_continuous_sync_delete(&intent, 0).is_err());
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            assert!(db
+                .prepare_continuous_sync_redo(
+                    &tx,
+                    &intent.pair_id,
+                    Some(&stale.record),
+                    &intent.record,
+                )
+                .is_err());
+            assert!(db
+                .read_continuous_sync_redo(&tx, &intent.pair_id)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                db.read_continuous_sync(&tx, &intent.pair_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&intent.record)
+            );
+            tx.rollback().unwrap();
+        }
         assert!(db
             .acknowledge_continuous_sync_delete(&mut intent, 0)
             .is_err());
@@ -4637,9 +4675,9 @@ mod tests {
         };
         {
             let conn = db.conn.lock().unwrap();
-            db.prepare_continuous_sync_redo(&conn, "unarmed", &next)
+            db.prepare_continuous_sync_redo(&conn, "unarmed", None, &next)
                 .unwrap();
-            db.prepare_continuous_sync_redo(&conn, "armed", &next)
+            db.prepare_continuous_sync_redo(&conn, "armed", None, &next)
                 .unwrap();
         }
         let account = db.continuous_sync_account("armed").unwrap();
