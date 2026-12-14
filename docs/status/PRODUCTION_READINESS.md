@@ -1,9 +1,9 @@
-> **Active development source:** Ghost FTP 1.0.4 Stable (Windows/Linux). Publication is determined by GitHub Releases.
-> **Previous canonical release:** v1.0.3.
+> **Active development source:** Ghost FTP 1.0.5 Stable (Windows/Linux). Publication is determined by GitHub Releases.
+> **Previous canonical release:** v1.0.4.
 
-# Ghost FTP 1.0.4 — desktop production-readiness assessment
+# Ghost FTP 1.0.5 — desktop production-readiness assessment
 
-> **Active source:** Ghost FTP v1.0.4 Stable candidate. **Previously published release:** v1.0.3. Supported platforms: Windows and Linux.
+> **Active source:** Ghost FTP v1.0.5 Stable candidate. **Previously published release:** v1.0.4. Supported platforms: Windows and Linux.
 
 **Status: Stable-channel development candidate; independent production acceptance remains pending.** See [0.99.65 liveness/remote upload audit](../audits/SESSION_LIVENESS_REMOTE_UPLOAD_AUDIT_0.99.65.md) for pending large/parallel transfers and native vault acceptance. Source metadata is not evidence of a published release. Always check the [GitHub Releases index](https://github.com/bren-wp/Ghost-FTP/releases). All 59 owner-approved visual references (30 Windows, 29 Linux) require controlled native exact comparison; responsive and accessibility acceptance remain independent. Current documented reference evidence is 0/59.
 
