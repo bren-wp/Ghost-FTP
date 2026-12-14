@@ -34,6 +34,14 @@ On the starting head `7dec630ecb75629db23cc729c7a41d2125f6870c`, quality #5290, 
 
 On `9ded6388e6248b9b935d4ea356e098a9537a5087`, quality #5293, protocol E2E #5139, Windows hardening #4324, vault integration #287 and vault failure injection #286 succeeded; native build #5129 was running at first inspection. Continuous-sync JSON writes now reject oversized records during serialization, use borrowed manifest data in redo preparation, reuse authenticated evidence when calculating the readback digest and stream witness hashing without a second full evidence buffer. Regression coverage checks exact legacy serialization, encoded UTF-8/escaping byte limits and witness digest equivalence. The existing journal format and vault proof input are preserved. This reduces redundant allocations but still rewrites the manifest for each changed result set; append-only authenticated results, independent SHA-256 content proof and measured memory/write-amplification acceptance remain pending.
 
+## v1.0.5 stabilization — candidate implementation evidence
+
+The owner-approved development [PR #387](https://github.com/bren-wp/Ghost-FTP/pull/387) starts from published v1.0.4 main source `760cfcefa63b2152fd57df5638950008400c57ad`. Commit [b1803be](https://github.com/bren-wp/Ghost-FTP/commit/b1803bef8b95c8dd49ca894a0ba95378474bf09d) revalidates the live authenticated continuous-sync intent and expected operation index before each destructive delete. Regression assertions cover incomplete copies, unexpected indices, stale intents and repeated deletes. This is a fail-closed admission check, not a distributed lock or independent remote content proof. The added authentication read has an unmeasured cost for large manifests.
+
+The synchronization wait loop now reads the ordered batch of transfer statuses under one in-memory lock instead of cloning full transfer records individually. Regression coverage preserves all status variants, input order, duplicates, missing IDs and empty input. This reduces lock acquisitions and metadata copying per poll by construction; runtime CPU, RAM, contention and throughput improvements remain unmeasured. No complete recovery or independent native acceptance is inferred. Both changes require exact-head CI and native validation before release.
+
+The stable v1.0.4 release remains published; v1.0.5 is a development target only. No user-data migration, journal format, distribution contract or version metadata is changed by these fixes.
+
 ## High-priority next work
 
 Enforce GitHub branch protection requiring PR reviews and all mandatory status checks; confirm Windows/Linux signing and install/upgrade/rollback evidence; test authorized cloud tenants; verify SSH/FTPS identity and protected vaults under failure; benchmark large concurrent transfers; and complete keyboard/screen-reader/resize QA.

@@ -1626,6 +1626,16 @@ impl TransferManager {
         self.transfers.lock().await.get(id).cloned()
     }
 
+    /// Read the ordered batch from one in-memory snapshot without cloning
+    /// paths, error messages or other transfer metadata. Missing IDs stay
+    /// explicit; callers must not interpret them as successful transfers.
+    pub(crate) async fn snapshot_statuses(&self, ids: &[String]) -> Vec<Option<TransferStatus>> {
+        let transfers = self.transfers.lock().await;
+        ids.iter()
+            .map(|id| transfers.get(id).map(|transfer| transfer.status))
+            .collect()
+    }
+
     /// Progress and control updates can only modify an active row. A late
     /// transport callback must never turn a terminal record back into a live
     /// transfer, or replace its final byte count. Manual Retry has an explicit

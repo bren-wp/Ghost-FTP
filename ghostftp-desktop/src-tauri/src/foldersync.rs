@@ -1025,10 +1025,7 @@ async fn wait_for_transfers_inner(
     }
     let start = std::time::Instant::now();
     loop {
-        let mut statuses = Vec::with_capacity(ids.len());
-        for id in ids {
-            statuses.push(transfers.snapshot(id).await.map(|t| t.status));
-        }
+        let statuses = transfers.snapshot_statuses(ids).await;
         // Preserve positive observations even if a different transfer failed.
         // The entire current batch must still be Done before any delete.
         if let Some((db, intent)) = journal.as_mut() {
