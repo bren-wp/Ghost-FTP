@@ -84,6 +84,12 @@ async fn hash_path_inner(
             hash_decoded_content(&bytes, expected)
         }
         Some(Session::HubSpot(hub)) => {
+            let normalized = crate::session::gdrive::normalize(path);
+            if let Some(inner) = crate::remotefs::hubspot::hubdb_inner(&normalized) {
+                let mut hash = ContentHash::new(expected);
+                hub.hubdb_write_csv(&inner, &mut hash).await?;
+                return hash.finish();
+            }
             let response = crate::remotefs::hubspot::content_response_for_hash(hub, path).await?;
             hash_http_response(response, expected).await
         }

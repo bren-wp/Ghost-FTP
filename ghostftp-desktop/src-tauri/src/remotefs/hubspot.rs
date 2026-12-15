@@ -134,7 +134,7 @@ fn missing_scope(root: &str, scope: &str) -> anyhow::Error {
 /// The inner path under `/hubdb/` ("" for the hubdb root itself), or `None`
 /// for other roots. The root is flat — a `/` in the inner path never
 /// resolves to a table.
-pub fn hubdb_inner(norm_path: &str) -> Option<String> {
+pub pub(crate) fn hubdb_inner(norm_path: &str) -> Option<String> {
     let t = norm_path.trim_start_matches('/');
     if t == HUBDB_DIR {
         return Some(String::new());

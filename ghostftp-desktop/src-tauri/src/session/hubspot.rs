@@ -3,7 +3,8 @@ use crate::session::http_throttle::{send_retried, trusted_bearer_url, HttpThrott
 use anyhow::{anyhow, Context, Result};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -894,41 +895,57 @@ impl HubSpotSession {
     /// write-back. The published variants (`GET /tables/{id}/rows`) are what
     /// the live site renders; exposing them is a future option.
     pub async fn hubdb_read_csv(&self, file_name: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.hubdb_write_csv(file_name, &mut bytes).await?;
+        Ok(bytes)
+    }
+
+    async fn hubdb_verified_json(&self, path: &str) -> Result<Value> {
+        let response = self.send(Method::GET, path, None).await?;
+        crate::session::http_throttle::verified_cloud_json(response).await
+    }
+
+    /// Download and independent hashing share the same CSV representation.
+    /// No accumulated row bodies: one bounded API page is decoded at a time.
+    /// Reject incomplete pagination rather than silently exporting fewer rows.
+    pub(crate) async fn hubdb_write_csv<W: Write + Send>(
+        &self,
+        file_name: &str,
+        output: &mut W,
+    ) -> Result<()> {
         let name = file_name
             .strip_suffix(".csv")
             .filter(|n| !n.is_empty() && !n.contains('/'))
-            .ok_or_else(|| anyhow!("hubspot /hubdb/{file_name}: not a table (flat .csv list)"))?;
-        let detail = self
-            .get_json(&format!("/cms/v3/hubdb/tables/{}/draft", urlenc_path(name)))
-            .await
-            .with_context(|| format!("hubspot /hubdb/{file_name}: table metadata"))?;
-        let table = hubdb_table_from_json(&detail)
-            .ok_or_else(|| anyhow!("hubspot /hubdb/{file_name}: malformed table metadata"))?;
-        let mut rows = Vec::new();
+            .context("Expected a HubDB table CSV")?;
+        let detail_path = format!("/cms/v3/hubdb/tables/{}/draft", urlenc_path(name));
+        let detail = self.hubdb_verified_json(&detail_path).await?;
+        let table = verified_hubdb_table(&detail, name)?;
+        let mut state = HubDbExportState::default();
+        output.write_all(&hubdb_to_csv(&table.columns, &[]))?;
         let mut after: Option<String> = None;
         loop {
             let mut api_path = format!(
                 "/cms/v3/hubdb/tables/{}/rows/draft?limit=100",
-                urlenc_path(name)
+                urlenc_path(&table.id)
             );
-            if let Some(a) = &after {
-                api_path += &format!("&after={}", urlenc_path(a));
+            if let Some(cursor) = &after {
+                api_path += &format!("&after={}", urlenc_path(cursor));
             }
-            let v = self.get_json(&api_path).await?;
-            if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
-                rows.extend(results.iter().filter_map(hubdb_row_from_json));
-            }
-            match v
-                .get("paging")
-                .and_then(|p| p.get("next"))
-                .and_then(|n| n.get("after"))
-                .and_then(|a| a.as_str())
-            {
-                Some(a) => after = Some(a.to_string()),
-                None => break,
+            let page = self.hubdb_verified_json(&api_path).await?;
+            after = state.write_page(&page, &table.columns, output)?;
+            if after.is_none() {
+                break;
             }
         }
-        Ok(hubdb_to_csv(&table.columns, &rows))
+        let current = self.hubdb_verified_json(&detail_path).await?;
+        let current_table = verified_hubdb_table(&current, name)?;
+        anyhow::ensure!(
+            table.id == current_table.id
+                && table.columns == current_table.columns
+                && detail.get("updatedAt") == current.get("updatedAt"),
+            "HubDB table changed during CSV export"
+        );
+        Ok(())
     }
 }
 
@@ -1156,18 +1173,131 @@ pub fn hubdb_to_csv(columns: &[String], rows: &[HubDbRow]) -> Vec<u8> {
     header.extend(columns.iter().map(String::as_str));
     csv_row(&mut out, &header);
     for row in rows {
-        let mut cells: Vec<String> = Vec::with_capacity(columns.len() + 1);
-        cells.push(row.id.clone());
-        for col in columns {
-            cells.push(match row.values.get(col) {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(v) => v.to_string(), // numbers/bools plain; structured → JSON
-            });
-        }
-        csv_row(&mut out, &cells);
+        hubdb_csv_record(&mut out, columns, row);
     }
     out.into_bytes()
+}
+
+fn hubdb_csv_record(out: &mut String, columns: &[String], row: &HubDbRow) {
+    let mut cells: Vec<String> = Vec::with_capacity(columns.len() + 1);
+    cells.push(row.id.clone());
+    for col in columns {
+        cells.push(match row.values.get(col) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+        });
+    }
+    csv_row(out, &cells);
+}
+
+const MAX_HUBDB_EXPORT_ROWS: usize = 1_000_000;
+const MAX_HUBDB_EXPORT_PAGES: usize = 20_000;
+
+fn verified_hubdb_table(value: &Value, name: &str) -> Result<HubDbTable> {
+    let table = hubdb_table_from_json(value).context("Invalid HubDB table metadata")?;
+    let columns = value
+        .get("columns")
+        .and_then(Value::as_array)
+        .context("Missing HubDB column schema")?;
+    let unique: HashSet<_> = table.columns.iter().collect();
+    anyhow::ensure!(
+        table.name == name
+            && !table.id.is_empty()
+            && table.id.len() <= 128
+            && table.columns.len() == columns.len()
+            && unique.len() == columns.len()
+            && table.columns.iter().all(|column| !column.is_empty()),
+        "Invalid or ambiguous HubDB table identity or schema"
+    );
+    Ok(table)
+}
+
+#[derive(Default)]
+struct HubDbExportState {
+    ids: HashSet<String>,
+    cursors: HashSet<String>,
+    pages: usize,
+    total: Option<u64>,
+}
+
+impl HubDbExportState {
+    fn write_page<W: Write>(
+        &mut self,
+        page: &Value,
+        columns: &[String],
+        output: &mut W,
+    ) -> Result<Option<String>> {
+        self.pages += 1;
+        anyhow::ensure!(
+            self.pages <= MAX_HUBDB_EXPORT_PAGES,
+            "HubDB page limit exceeded"
+        );
+        if let Some(total) = page.get("total") {
+            let total = total.as_u64().context("Invalid HubDB row count")?;
+            anyhow::ensure!(
+                total <= MAX_HUBDB_EXPORT_ROWS as u64
+                    && self.total.is_none_or(|previous| previous == total),
+                "HubDB export row count changed or exceeded its limit"
+            );
+            self.total = Some(total);
+        }
+        let rows = page
+            .get("results")
+            .and_then(Value::as_array)
+            .context("Missing HubDB result page")?;
+        anyhow::ensure!(rows.len() <= 100, "Oversized HubDB result page");
+        for value in rows {
+            anyhow::ensure!(
+                value.get("values").is_some_and(Value::is_object),
+                "Invalid HubDB row values"
+            );
+            let row = hubdb_row_from_json(value).context("Invalid HubDB row identity")?;
+            anyhow::ensure!(
+                !row.id.is_empty()
+                    && row.id.len() <= 128
+                    && self.ids.len() < MAX_HUBDB_EXPORT_ROWS
+                    && self.ids.insert(row.id.clone()),
+                "Duplicate or oversized HubDB row inventory"
+            );
+            let mut record = String::new();
+            hubdb_csv_record(&mut record, columns, &row);
+            output.write_all(record.as_bytes())?;
+        }
+        let next = match page.get("paging") {
+            None | Some(Value::Null) => None,
+            Some(paging) => {
+                anyhow::ensure!(paging.is_object(), "Invalid HubDB paging object");
+                match paging.get("next") {
+                    None | Some(Value::Null) => None,
+                    Some(next) => {
+                        let after = next.get("after").context("Missing HubDB cursor")?;
+                        let cursor = after
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| after.as_u64().map(|value| value.to_string()))
+                            .context("Invalid HubDB cursor")?;
+                        anyhow::ensure!(
+                            !rows.is_empty()
+                                && !cursor.is_empty()
+                                && cursor.len() <= 1024
+                                && self.cursors.insert(cursor.clone()),
+                            "Repeated or invalid HubDB cursor"
+                        );
+                        Some(cursor)
+                    }
+                }
+            }
+        };
+        if let Some(total) = self.total {
+            let count = self.ids.len() as u64;
+            anyhow::ensure!(
+                count <= total && (next.is_some() || count == total),
+                "Incomplete HubDB export"
+            );
+        }
+        Ok(next)
+    }
 }
 
 /// One CSV record: cells joined with commas, RFC-4180 quoted, `\r\n` end.
@@ -1196,4 +1326,59 @@ fn urlenc_path(path: &str) -> String {
         .map(|seg| utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod verified_hubdb_export_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn paged_export_matches_existing_csv_representation() {
+        let columns = vec!["title".to_owned()];
+        let first = json!({"total": 2, "results": [
+            {"id": 1, "values": {"title": "a,b"}}
+        ], "paging": {"next": {"after": "next"}}});
+        let second = json!({"total": 2, "results": [
+            {"id": 2, "values": {"title": "quoted \"text\""}}
+        ]});
+        let mut state = HubDbExportState::default();
+        let mut bytes = hubdb_to_csv(&columns, &[]);
+        assert_eq!(
+            state.write_page(&first, &columns, &mut bytes).unwrap(),
+            Some("next".into())
+        );
+        assert!(state
+            .write_page(&second, &columns, &mut bytes)
+            .unwrap()
+            .is_none());
+        let rows = [
+            hubdb_row_from_json(&first["results"][0]).unwrap(),
+            hubdb_row_from_json(&second["results"][0]).unwrap(),
+        ];
+        assert_eq!(bytes, hubdb_to_csv(&columns, &rows));
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_and_truncated_results() {
+        for page in [
+            json!({}),
+            json!({"total": 2, "results": [{"id": 1, "values": {}}]}),
+            json!({"results": [{"id": 1}]}),
+            json!({"results": [{"id": 1, "values": {}}, {"id": 1, "values": {}}]}),
+            json!({"results": [], "paging": {"next": {}}}),
+        ] {
+            assert!(HubDbExportState::default()
+                .write_page(&page, &[], &mut Vec::new())
+                .is_err());
+        }
+
+        let mut state = HubDbExportState::default();
+        let first = json!({"results": [{"id": 1, "values": {}}],
+            "paging": {"next": {"after": "repeat"}}});
+        let second = json!({"results": [{"id": 2, "values": {}}],
+            "paging": {"next": {"after": "repeat"}}});
+        state.write_page(&first, &[], &mut Vec::new()).unwrap();
+        assert!(state.write_page(&second, &[], &mut Vec::new()).is_err());
+    }
 }
