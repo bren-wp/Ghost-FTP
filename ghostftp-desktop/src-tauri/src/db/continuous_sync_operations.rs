@@ -1,0 +1,202 @@
+//! Append-only acknowledgements for newly admitted continuous-sync plans.
+//!
+//! Each row is scoped to the database, pair, immutable generation, plan digest
+//! and exact operation index. The reconstructed canonical record must still
+//! match the independent vault witness. These are executor acknowledgements,
+//! not independent hashes of source/destination file contents.
+
+use super::{
+    continuous_sync_json, Connection, ContinuousSyncRecord, ContinuousSyncResults, Db, Result,
+    MAX_CONTINUOUS_SYNC_RECORD_BYTES,
+};
+use anyhow::Context;
+use rusqlite::OptionalExtension;
+
+const COPY: i64 = 0;
+const DELETE: i64 = 1;
+const COMPLETE: i64 = 2;
+
+impl Db {
+    fn continuous_sync_operation_evidence(
+        &self,
+        pair_id: &str,
+        record: &ContinuousSyncRecord,
+        kind: i64,
+        index: i64,
+    ) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "ghostftp-continuous-sync-operation-v1",
+            self.recovery_scope()?,
+            pair_id,
+            &record.generation,
+            &record.plan_digest,
+            kind,
+            index,
+        ))?)
+    }
+
+    fn insert_continuous_sync_operation(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        record: &ContinuousSyncRecord,
+        kind: i64,
+        index: i64,
+    ) -> Result<()> {
+        let evidence = self.continuous_sync_operation_evidence(pair_id, record, kind, index)?;
+        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        conn.execute(
+            "INSERT INTO continuous_sync_operations (pair_id, generation, kind, op_index, proof)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![pair_id, record.generation, kind, index, proof],
+        )?;
+        Ok(())
+    }
+
+    /// The caller validates progression and holds the witnessed redo
+    /// transaction. Insert only new acknowledgements, never overwrite a row.
+    pub(super) fn append_continuous_sync_operations(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        old: &ContinuousSyncRecord,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let old_copies = old.copy_observations.as_ref().context("Missing copy observations")?;
+        let new_copies = next.copy_observations.as_ref().context("Missing copy observations")?;
+        for (index, (old_done, new_done)) in old_copies.iter().zip(new_copies).enumerate() {
+            if !old_done && *new_done {
+                self.insert_continuous_sync_operation(conn, pair_id, next, COPY, i64::try_from(index)?)?;
+            }
+        }
+        let old_results = old.results.context("Missing operation results")?;
+        let new_results = next.results.context("Missing operation results")?;
+        if new_results.deletes > old_results.deletes {
+            self.insert_continuous_sync_operation(
+                conn,
+                pair_id,
+                next,
+                DELETE,
+                i64::try_from(old_results.deletes)?,
+            )?;
+        }
+        if next.completed {
+            self.insert_continuous_sync_operation(conn, pair_id, next, COMPLETE, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Stream one bounded receipt at a time. The immutable seed must contain
+    /// no progress, so a deleted, duplicated or transplanted operation cannot
+    /// be hidden by an already populated snapshot.
+    pub(super) fn replay_continuous_sync_operations(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        mut record: ContinuousSyncRecord,
+    ) -> Result<(ContinuousSyncRecord, String)> {
+        record.validate()?;
+        anyhow::ensure!(
+            record.operation_log == Some(1)
+                && !record.completed
+                && record.results == Some(ContinuousSyncResults::default()),
+            "Invalid continuous sync operation seed"
+        );
+        let mut observations = record.copy_observations.take().context("Missing copy observations")?;
+        let (copies, deletes) = record.operation_counts()?;
+        let mut results = ContinuousSyncResults::default();
+        let mut statement = conn.prepare(
+            "SELECT kind, op_index,
+                    CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+             FROM continuous_sync_operations
+             WHERE pair_id = ?1 AND generation = ?2 ORDER BY kind, op_index",
+        )?;
+        let mut rows = statement.query(rusqlite::params![pair_id, record.generation])?;
+        while let Some(row) = rows.next()? {
+            let kind: i64 = row.get(0)?;
+            let index: i64 = row.get(1)?;
+            let proof: Option<String> = row.get(2)?;
+            let proof = proof.context("Oversized or missing continuous sync operation proof")?;
+            let evidence = self.continuous_sync_operation_evidence(pair_id, &record, kind, index)?;
+            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            match kind {
+                COPY => {
+                    let observed = observations
+                        .get_mut(usize::try_from(index)?)
+                        .context("Continuous sync copy outside manifest")?;
+                    anyhow::ensure!(!*observed, "Repeated continuous sync copy");
+                    *observed = true;
+                    results.copies += 1;
+                }
+                DELETE => {
+                    anyhow::ensure!(
+                        results.copies == copies
+                            && results.deletes < deletes
+                            && u64::try_from(index)? == results.deletes,
+                        "Invalid continuous sync delete receipt"
+                    );
+                    results.deletes += 1;
+                }
+                COMPLETE => {
+                    anyhow::ensure!(
+                        index == 0 && !record.completed && results.copies == copies
+                            && results.deletes == deletes,
+                        "Invalid continuous sync completion receipt"
+                    );
+                    record.completed = true;
+                }
+                _ => anyhow::bail!("Unknown continuous sync operation kind"),
+            }
+        }
+        record.results = Some(results);
+        record.copy_observations = Some(observations);
+        record.validate()?;
+        let payload = continuous_sync_json(&record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
+        let digest = self.continuous_sync_digest(pair_id, &payload)?;
+        Ok((record, digest))
+    }
+
+    /// Retain the exact authenticated initial record before the active
+    /// journal row is replaced. No operation receipt is removed.
+    pub(super) fn archive_continuous_sync_operation_seed(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        record: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        let inserted = conn.execute(
+            "INSERT INTO continuous_sync_operation_seeds (pair_id, generation, payload, proof)
+             SELECT pair_id, ?2, payload, proof FROM continuous_sync_journal
+             WHERE pair_id = ?1",
+            rusqlite::params![pair_id, record.generation],
+        )?;
+        anyhow::ensure!(inserted == 1, "Missing continuous sync operation archive seed");
+        Ok(())
+    }
+
+    pub(super) fn verify_continuous_sync_operation_archive(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        expected: &ContinuousSyncRecord,
+        digest: &str,
+    ) -> Result<()> {
+        let (payload, proof): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?3 THEN payload END,
+                        CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                 FROM continuous_sync_operation_seeds WHERE pair_id = ?1 AND generation = ?2",
+                rusqlite::params![pair_id, expected.generation, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .context("Missing continuous sync operation archive seed")?;
+        let (seed, _) = self.decode_continuous_sync_record(pair_id, payload, proof)?;
+        let (actual, actual_digest) = self.replay_continuous_sync_operations(conn, pair_id, seed)?;
+        anyhow::ensure!(
+            actual == *expected && actual_digest == digest,
+            "Continuous sync operation archive mismatch"
+        );
+        Ok(())
+    }
+}

@@ -45,6 +45,9 @@ impl Db {
                 actual == digest && record.completed,
                 "Invalid continuous sync archived generation"
             );
+            if record.operation_log == Some(1) {
+                self.verify_continuous_sync_operation_archive(conn, pair_id, &record, &digest)?;
+            }
             next = record.previous_generation_digest;
             visited += 1;
         }
@@ -112,7 +115,8 @@ impl Db {
                 && previous.plan_digest == next.plan_digest
                 && previous.copy_count == next.copy_count
                 && previous.manifest == next.manifest
-                && previous.previous_generation_digest == next.previous_generation_digest,
+                && previous.previous_generation_digest == next.previous_generation_digest
+                && previous.operation_log == next.operation_log,
             "Continuous sync immutable generation changed"
         );
         match (previous.results, next.results) {
@@ -158,6 +162,20 @@ impl Db {
         record: &ContinuousSyncRecord,
         digest: &str,
     ) -> Result<()> {
+        if record.operation_log == Some(1) {
+            self.archive_continuous_sync_operation_seed(conn, pair_id, record)?;
+            let payload = continuous_sync_json(record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
+            let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+            let proof = crate::transfer::seal_sync_journal(&evidence)?;
+            let actual = self.verify_continuous_sync_payload(pair_id, &payload, &proof)?;
+            anyhow::ensure!(actual == digest, "Continuous sync archive digest mismatch");
+            conn.execute(
+                "INSERT INTO continuous_sync_archive (pair_id, digest, payload, proof)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![pair_id, digest, payload, proof],
+            )?;
+            return Ok(());
+        }
         // Split snapshots retain the seal of the exact canonical full record.
         // Materialize it once at the generation boundary, not per operation.
         if let Some((_, proof)) = self.read_continuous_sync_results(conn, pair_id)? {

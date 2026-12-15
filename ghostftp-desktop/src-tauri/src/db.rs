@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 mod continuous_sync_archive;
 mod continuous_sync_delta;
+mod continuous_sync_operations;
 mod continuous_sync_results;
 
 /// A single bounded snapshot row, including its reservation from the same SQL read.
@@ -243,6 +244,23 @@ const MIGRATIONS: &[&str] = &[
         payload TEXT NOT NULL,
         proof TEXT NOT NULL
     ) WITHOUT ROWID;",
+    // v21 — append-only authenticated operation acknowledgements and retained
+    // initial generation records for independent archive reconstruction.
+    "CREATE TABLE continuous_sync_operations (
+        pair_id TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2),
+        op_index INTEGER NOT NULL CHECK(op_index >= 0),
+        proof TEXT NOT NULL,
+        PRIMARY KEY (pair_id, generation, kind, op_index)
+    ) WITHOUT ROWID;
+    CREATE TABLE continuous_sync_operation_seeds (
+        pair_id TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL,
+        PRIMARY KEY (pair_id, generation)
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -284,6 +302,9 @@ struct ContinuousSyncRecord {
     // every earlier authenticated record and redo encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_generation_digest: Option<String>,
+    // Absence preserves every legacy record and its independent witness bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_log: Option<u8>,
 }
 
 /// Acknowledgements refer to the exact authenticated manifest order.
@@ -384,6 +405,15 @@ impl ContinuousSyncRecord {
         crate::sync::three_way::validate_scope(&self.plan_digest)?;
         if let Some(digest) = &self.previous_generation_digest {
             crate::sync::three_way::validate_scope(digest)?;
+        }
+        if self.operation_log.is_some() {
+            anyhow::ensure!(
+                self.operation_log == Some(1)
+                    && self.manifest.is_some()
+                    && self.results.is_some()
+                    && self.copy_observations.is_some(),
+                "Invalid continuous sync operation log format"
+            );
         }
         if let Some(manifest) = &self.manifest {
             anyhow::ensure!(
@@ -1128,6 +1158,18 @@ impl Db {
         let base = row
             .map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
             .transpose()?;
+        if let Some((record, _)) = base.as_ref() {
+            if record.operation_log == Some(1) {
+                anyhow::ensure!(
+                    self.read_continuous_sync_results(conn, pair_id)?.is_none(),
+                    "Unexpected legacy continuous sync result snapshot"
+                );
+                let (record, _) = base.context("Missing continuous sync operation seed")?;
+                return self
+                    .replay_continuous_sync_operations(conn, pair_id, record)
+                    .map(Some);
+            }
+        }
         self.merge_continuous_sync_results(conn, pair_id, base)
     }
 
@@ -1304,16 +1346,23 @@ impl Db {
                 self.append_continuous_sync_archive(conn, pair_id, record, digest)?;
             }
         }
-        let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
-            .context("Serialize continuous sync journal")?;
-        let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
-        let proof = crate::transfer::seal_sync_journal(&evidence)?;
-        if previous
+        if let Some((record, _)) = previous
             .as_ref()
-            .is_some_and(|(record, _)| record.generation == redo.next.generation)
+            .filter(|(record, _)| record.generation == redo.next.generation)
         {
-            self.write_continuous_sync_results(conn, pair_id, &redo.next, &proof)?;
+            if record.operation_log == Some(1) {
+                self.append_continuous_sync_operations(conn, pair_id, record, &redo.next)?;
+            } else {
+                let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
+                let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+                let proof = crate::transfer::seal_sync_journal(&evidence)?;
+                self.write_continuous_sync_results(conn, pair_id, &redo.next, &proof)?;
+            }
         } else {
+            let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
+                .context("Serialize continuous sync journal")?;
+            let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+            let proof = crate::transfer::seal_sync_journal(&evidence)?;
             // Archive and replace the base, and retire its result snapshot, in
             // this same transaction. An interrupted write cannot mix generations.
             conn.execute(
@@ -1488,6 +1537,7 @@ impl Db {
             completed: false,
             copy_count: Some(copy_count),
             results: manifest.as_ref().map(|_| ContinuousSyncResults::default()),
+            operation_log: manifest.as_ref().map(|_| 1),
             manifest,
             copy_observations,
             previous_generation_digest: previous.as_ref().map(|(_, digest)| digest.clone()),
@@ -4720,16 +4770,19 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(base_payload, unchanged);
-            let result_payload: String = tx
+            assert!(db.read_continuous_sync_results(&tx, "pair").unwrap().is_none());
+            let operation: (i64, i64, String) = tx
                 .query_row(
-                    "SELECT payload FROM continuous_sync_results WHERE pair_id = 'pair'",
+                    "SELECT kind, op_index, proof FROM continuous_sync_operations
+                     WHERE pair_id = 'pair'",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap();
-            assert!(!result_payload.contains("/remote/data.txt"));
+            assert_eq!((operation.0, operation.1), (0, 1));
+            assert!(!operation.2.contains("/remote/data.txt"));
             tx.execute(
-                "DELETE FROM continuous_sync_results WHERE pair_id = 'pair'",
+                "DELETE FROM continuous_sync_operations WHERE pair_id = 'pair'",
                 [],
             )
             .unwrap();
@@ -4737,7 +4790,7 @@ mod tests {
             tx.rollback().unwrap();
             let tx = conn.transaction().unwrap();
             tx.execute(
-                "UPDATE continuous_sync_results SET proof = 'tampered' WHERE pair_id = 'pair'",
+                "UPDATE continuous_sync_operations SET proof = 'tampered' WHERE pair_id = 'pair'",
                 [],
             )
             .unwrap();
@@ -5030,6 +5083,7 @@ mod tests {
             results: None,
             copy_observations: None,
             previous_generation_digest: None,
+            operation_log: None,
         };
         {
             let conn = db.conn.lock().unwrap();
@@ -5189,8 +5243,12 @@ mod tests {
             db.prepare_continuous_sync_redo(&conn, pair, Some(&intent.record), &completed)
                 .unwrap();
             // The old schema has the base and redo tables, but no split results.
-            conn.execute("DROP TABLE continuous_sync_results", [])
-                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE continuous_sync_operations;
+                 DROP TABLE continuous_sync_operation_seeds;
+                 DROP TABLE continuous_sync_results;",
+            )
+            .unwrap();
             conn.pragma_update(None, "user_version", 19).unwrap();
             original
         };
