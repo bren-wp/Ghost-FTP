@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const version = "1.0.5"
+const version = "1.0.6"
 const runtimeKind = "compatibility-fallback"
 
 //go:embed site/* site/assets/*

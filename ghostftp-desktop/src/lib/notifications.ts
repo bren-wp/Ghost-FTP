@@ -21,6 +21,7 @@ import { useSync } from "@/stores/syncStore";
 import { onTransferEvent, onEditError } from "@/lib/ipc";
 import { useLayout } from "@/stores/layoutStore";
 import { redactSensitiveText } from "@/lib/redact";
+import { tr } from "@/lib/i18n";
 
 type Permission = "unknown" | "granted" | "denied";
 let permission: Permission = "unknown";
@@ -65,36 +66,36 @@ async function windowFocused(): Promise<boolean> {
   }
 }
 
-// The panel to open if the just-sent notification is clicked. Notifications are
-// rare and the user clicks the one they just saw, so tracking the latest route
-// is enough (and robust across the platforms' varied toast-click support).
-let lastRoute: (() => void) | null = null;
-
-async function notify(title: string, body: string, route?: () => void): Promise<boolean> {
-  const settings = useSettings.getState().notifications;
-  if (!settings.enabled) return false;
-  if (settings.unfocusedOnly && (await windowFocused())) return false;
-  if (!(await ensurePermission())) return false;
-  lastRoute = route ?? null;
-  try {
-    sendNotification({
-      title: redactSensitiveText(title, 120),
-      body: redactSensitiveText(body, 280),
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Wire the curated events. Returns a cleanup that removes every listener. */
 export function initNotifications(): () => void {
   const cleanups: Array<() => void> = [];
-  // The event subscriptions resolve asynchronously, but React (StrictMode in the
-  // main window) can run cleanup *before* they resolve. Guard with a flag so a
-  // subscription that lands after teardown immediately unsubscribes — otherwise
-  // the double-mount leaks a listener and every toast fires twice.
   let cancelled = false;
+  // A route belongs to this subscription lifecycle, never a disposed mount.
+  let lastRoute: (() => void) | null = null;
+
+  async function notify(title: string, body: string, route?: () => void): Promise<boolean> {
+    if (cancelled || !useSettings.getState().notifications.enabled) return false;
+    if (!(await ensurePermission())) return false;
+    // Permission and focus calls cross native await points. Recheck the live
+    // preference and ownership so a disposed listener cannot send a toast.
+    const settings = useSettings.getState().notifications;
+    if (cancelled || !settings.enabled) return false;
+    if (settings.unfocusedOnly && (await windowFocused())) return false;
+    const latest = useSettings.getState().notifications;
+    if (cancelled || !latest.enabled ||
+        (latest.unfocusedOnly && !settings.unfocusedOnly)) return false;
+    try {
+      sendNotification({
+        title: redactSensitiveText(title, 120),
+        body: redactSensitiveText(body, 280),
+      });
+      lastRoute = route ?? null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   const track = (p: Promise<() => void>) => {
     void p
       .then((un) => {
@@ -106,70 +107,46 @@ export function initNotifications(): () => void {
       });
   };
 
-  // ---- Transfer batches: notify when the active queue drains ----
-  // Track in-flight transfer ids; when the last one finishes, summarise the
-  // batch (done / failed counts) as a single toast — never one-per-file.
+  // Track only actual live transfers; terminal events can arrive through
+  // either the dedicated event or an updated row. Remove each ID once.
   const active = new Set<string>();
-  let batchTotal = 0;
-  let batchDone = 0;
-  let batchFailed = 0;
+  const counts = { done: 0, error: 0, skipped: 0, canceled: 0 };
 
   const flushBatch = () => {
-    if (batchTotal === 0) return;
-    const done = batchDone;
-    const failed = batchFailed;
-    batchTotal = batchDone = batchFailed = 0;
-    const route = () => {
+    const body = [
+      [counts.done, "Done"],
+      [counts.error, "Failed"],
+      [counts.skipped, "Skipped"],
+      [counts.canceled, "Canceled"],
+    ] as const;
+    const summary = body.filter(([count]) => count > 0)
+      .map(([count, label]) => `${tr(label)}: ${count}`).join(" · ");
+    counts.done = counts.error = counts.skipped = counts.canceled = 0;
+    if (!summary) return;
+    void notify(tr("Transfers"), summary, () => {
       try {
         useLayout.getState().openDialog("transferCenter");
       } catch (error) {
         console.warn("Couldn't route a transfer notification to Transfers", redactSensitiveText(error, 240));
       }
-    };
-    if (failed > 0) {
-      void notify(
-        "Transfers finished with errors",
-        `${done} done · ${failed} failed`,
-        route
-      );
-    } else {
-      void notify(
-        "Transfers complete",
-        `${done} file${done === 1 ? "" : "s"} transferred`,
-        route
-      );
-    }
+    });
   };
 
   track(onTransferEvent((kind, t) => {
+    if (cancelled) return;
     const id = t.id;
-    switch (kind) {
-      case "added":
-      case "progress":
-        // `added` is the entry point; `progress` also catches a transfer whose
-        // `added` we missed (listener attached mid-flight).
-        if (!active.has(id)) {
-          active.add(id);
-          batchTotal++;
-        }
+    switch (t.status) {
+      case "queued":
+      case "transferring":
+      case "paused":
+        if (kind === "added" || kind === "progress" || kind === "updated") active.add(id);
         break;
       case "done":
-        if (active.delete(id)) {
-          batchDone++;
-          if (active.size === 0) flushBatch();
-        }
-        break;
       case "error":
+      case "skipped":
+      case "canceled":
         if (active.delete(id)) {
-          batchFailed++;
-          if (active.size === 0) flushBatch();
-        }
-        break;
-      case "updated":
-        // Canceled rows emit no terminal event — without this they'd wedge the
-        // batch forever. A paused row is still in flight, so it stays in
-        // `active` (it emits nothing until resumed).
-        if (t.status === "canceled" && active.delete(id)) {
+          counts[t.status]++;
           if (active.size === 0) flushBatch();
         }
         break;
@@ -178,8 +155,9 @@ export function initNotifications(): () => void {
 
   // ---- Edit-in-place save failures ----
   track(onEditError((e) => {
+    if (cancelled) return;
     const name = e.remotePath.split(/[\\/]/).pop() || e.remotePath;
-    void notify("Couldn't save edit", `${name}: ${e.message}`);
+    void notify(tr("Couldn't save edit"), `${name}: ${e.message}`);
   }));
 
   // ---- Folder-sync pairs entering their error state ----
@@ -190,13 +168,19 @@ export function initNotifications(): () => void {
   // fire a stale toast.
   for (const p of useSync.getState().pairs ?? []) prevErr.set(p.id, p.state === "error");
   const unsubSync = useSync.subscribe((state) => {
-    for (const p of state.pairs ?? []) {
+    if (cancelled) return;
+    const pairs = state.pairs ?? [];
+    const currentIds = new Set(pairs.map((pair) => pair.id));
+    for (const id of prevErr.keys()) {
+      if (!currentIds.has(id)) prevErr.delete(id);
+    }
+    for (const p of pairs) {
       const was = prevErr.get(p.id) ?? false;
       const now = p.state === "error";
       if (now && !was) {
         void notify(
-          "Folder sync error",
-          `${p.name}: ${p.lastError ?? "sync failed"}`,
+          tr("Folder sync error"),
+          `${p.name}: ${p.lastError ?? tr("Sync failed")}`,
           () => {
             try {
               useLayout.getState().openDialog("settings");
@@ -213,6 +197,7 @@ export function initNotifications(): () => void {
 
   // ---- Click-to-focus (best-effort; toast-click support varies by OS) ----
   void onAction(() => {
+    if (cancelled) return;
     void getCurrentWindow().setFocus().catch((error) => {
       console.warn("Couldn't focus Ghost FTP from a notification action", redactSensitiveText(error, 240));
     });
@@ -236,8 +221,12 @@ export function initNotifications(): () => void {
     });
 
   return () => {
+    if (cancelled) return;
     cancelled = true;
-    for (const c of cleanups) {
+    lastRoute = null;
+    active.clear();
+    prevErr.clear();
+    for (const c of cleanups.splice(0)) {
       try {
         c();
       } catch (error) {

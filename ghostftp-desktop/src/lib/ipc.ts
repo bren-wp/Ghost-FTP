@@ -746,13 +746,53 @@ export async function onDeepLink(
 
 /** Disk-usage scan lifecycle. `progress` carries live counts; the terminal
  *  events (`done`/`error`/`canceled`) carry a full ScanSnapshot with the tree. */
+async function collectEventListeners(
+  registrations: Promise<UnlistenFn>[]
+): Promise<UnlistenFn> {
+  const results = await Promise.allSettled(registrations);
+  const unsubs = results.flatMap((result) =>
+    result.status === "fulfilled" ? [result.value] : []
+  );
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    const failures: unknown[] = [];
+    for (const unsubscribe of unsubs.splice(0)) {
+      try {
+        unsubscribe();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, "Couldn't release event listeners");
+    }
+  };
+  const failed = results.filter((result) => result.status === "rejected");
+  if (failed.length > 0) {
+    // Registration can fail before the remaining native promises resolve.
+    // Wait for every result and release all successful registrations.
+    try {
+      close();
+    } catch (error) {
+      throw new AggregateError(
+        [...failed.map((result) => result.reason), error],
+        "Couldn't register and release event listeners"
+      );
+    }
+    throw failed[0].reason;
+  }
+  return close;
+}
+
 export async function onDiskScanEvent(
   cb: (
     kind: "progress" | "done" | "error" | "canceled",
     payload: DiskScanProgress | ScanSnapshot
   ) => void
 ): Promise<UnlistenFn> {
-  const unsubs = await Promise.all([
+  return collectEventListeners([
     listen<DiskScanProgress>("diskscan://progress", (e) =>
       cb("progress", e.payload)
     ),
@@ -762,9 +802,6 @@ export async function onDiskScanEvent(
       cb("canceled", e.payload)
     ),
   ]);
-  return () => {
-    unsubs.forEach((u) => u());
-  };
 }
 
 /** Directory-diff lifecycle. `progress` carries live file counts + phase; the
@@ -775,15 +812,12 @@ export async function onDiffEvent(
     payload: DiffProgress | DiffSnapshot
   ) => void
 ): Promise<UnlistenFn> {
-  const unsubs = await Promise.all([
+  return collectEventListeners([
     listen<DiffProgress>("diff://progress", (e) => cb("progress", e.payload)),
     listen<DiffSnapshot>("diff://done", (e) => cb("done", e.payload)),
     listen<DiffSnapshot>("diff://error", (e) => cb("error", e.payload)),
     listen<DiffSnapshot>("diff://canceled", (e) => cb("canceled", e.payload)),
   ]);
-  return () => {
-    unsubs.forEach((u) => u());
-  };
 }
 
 /** Dedupe lifecycle. `progress` carries live counts + phase; the terminal
@@ -794,15 +828,12 @@ export async function onDedupeEvent(
     payload: DedupeProgress | DedupeSnapshot
   ) => void
 ): Promise<UnlistenFn> {
-  const unsubs = await Promise.all([
+  return collectEventListeners([
     listen<DedupeProgress>("dedupe://progress", (e) => cb("progress", e.payload)),
     listen<DedupeSnapshot>("dedupe://done", (e) => cb("done", e.payload)),
     listen<DedupeSnapshot>("dedupe://error", (e) => cb("error", e.payload)),
     listen<DedupeSnapshot>("dedupe://canceled", (e) => cb("canceled", e.payload)),
   ]);
-  return () => {
-    unsubs.forEach((u) => u());
-  };
 }
 
 /** Fleet-search lifecycle. `progress` carries live counts + strategy, `hit`
@@ -814,25 +845,13 @@ export async function onSearchEvent(
     payload: SearchProgress | SearchHitBatch | SearchSnapshot
   ) => void
 ): Promise<UnlistenFn> {
-  const results = await Promise.allSettled([
+  return collectEventListeners([
     listen<SearchProgress>("search://progress", (e) => cb("progress", e.payload)),
     listen<SearchHitBatch>("search://hit", (e) => cb("hit", e.payload)),
     listen<SearchSnapshot>("search://done", (e) => cb("done", e.payload)),
     listen<SearchSnapshot>("search://error", (e) => cb("error", e.payload)),
     listen<SearchSnapshot>("search://canceled", (e) => cb("canceled", e.payload)),
   ]);
-  const unsubs: UnlistenFn[] = [];
-  for (const result of results) {
-    if (result.status === "fulfilled") unsubs.push(result.value);
-  }
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure?.status === "rejected") {
-    unsubs.forEach((u) => u());
-    throw failure.reason;
-  }
-  return () => {
-    unsubs.forEach((u) => u());
-  };
 }
 
 export async function onTransferEvent(
@@ -841,16 +860,13 @@ export async function onTransferEvent(
     t: Transfer
   ) => void
 ): Promise<UnlistenFn> {
-  const unsubs = await Promise.all([
+  return collectEventListeners([
     listen<Transfer>("transfer://added", (e) => cb("added", e.payload)),
     listen<Transfer>("transfer://progress", (e) => cb("progress", e.payload)),
     listen<Transfer>("transfer://done", (e) => cb("done", e.payload)),
     listen<Transfer>("transfer://error", (e) => cb("error", e.payload)),
     listen<Transfer>("transfer://updated", (e) => cb("updated", e.payload)),
   ]);
-  return () => {
-    unsubs.forEach((u) => u());
-  };
 }
 
 export async function onTransferQueue(

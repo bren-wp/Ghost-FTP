@@ -356,11 +356,39 @@ impl DynamicsSession {
             .and_then(resource_from_json))
     }
 
+    /// A content proof must resolve exactly one complete, matching resource.
+    pub(crate) async fn resource_lookup_verified(&self, name: &str) -> Result<WebResource> {
+        let escaped = name.replace('\'', "''");
+        let path = format!(
+            "/webresourceset?$filter=name%20eq%20'{}'&$select=name,webresourceid,webresourcetype,modifiedon,ismanaged",
+            urlenc(&escaped)
+        );
+        let response = self.send(Method::GET, &path, None).await?;
+        let value = crate::session::http_throttle::verified_cloud_json(response).await?;
+        Self::unique_verified_resource(&value, name)
+    }
+
+    fn unique_verified_resource(value: &Value, name: &str) -> Result<WebResource> {
+        let rows = value
+            .get("value")
+            .and_then(Value::as_array)
+            .context("Invalid Dynamics resource lookup")?;
+        anyhow::ensure!(
+            rows.len() == 1 && value.get("@odata.nextLink").is_none(),
+            "Dynamics resource identity is missing or ambiguous"
+        );
+        let resource = resource_from_json(&rows[0]).context("Invalid Dynamics resource")?;
+        anyhow::ensure!(
+            resource.name == name && uuid::Uuid::parse_str(&resource.id).is_ok(),
+            "Dynamics resource verification identity mismatch"
+        );
+        Ok(resource)
+    }
+
     /// Read one web resource's bytes (`GET …({id})?$select=content` → base64
     /// `content`). Caches the decoded length under `name` for transfer
     /// planning (size needs a content fetch — there is no metadata size).
     pub async fn content_get(&self, id: &str, name: &str) -> Result<Vec<u8>> {
-        use base64::Engine as _;
         let v = self
             .rpc(
                 Method::GET,
@@ -368,6 +396,30 @@ impl DynamicsSession {
                 None,
             )
             .await?;
+        self.decode_content(&v, name)
+    }
+
+    /// Fetch actual resource bytes through a bounded JSON response for hashing.
+    pub(crate) async fn content_get_verified(&self, id: &str, name: &str) -> Result<Vec<u8>> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/webresourceset({id})?$select=content"),
+                None,
+            )
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Dynamics content verification failed (HTTP {})",
+            response.status().as_u16()
+        );
+        let value = crate::session::http_throttle::verified_cloud_json(response).await?;
+        self.decode_content(&value, name)
+    }
+
+    fn decode_content(&self, v: &Value, name: &str) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+
         let b64 = v
             .get("content")
             .and_then(|c| c.as_str())
@@ -695,5 +747,34 @@ mod cloud_guard_tests {
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert!(!can_retry_method(&method));
         }
+    }
+}
+
+#[cfg(test)]
+mod verified_content_tests {
+    use super::DynamicsSession;
+
+    #[test]
+    fn verified_resource_lookup_rejects_ambiguous_or_mismatched_results() {
+        let row = serde_json::json!({
+            "name": "new_file.js",
+            "webresourceid": "00000000-0000-4000-8000-000000000001",
+            "webresourcetype": 3
+        });
+        let value = serde_json::json!({ "value": [row.clone()] });
+        assert!(DynamicsSession::unique_verified_resource(&value, "new_file.js").is_ok());
+        assert!(DynamicsSession::unique_verified_resource(&value, "other.js").is_err());
+        let duplicate = serde_json::json!({ "value": [row.clone(), row.clone()] });
+        assert!(DynamicsSession::unique_verified_resource(&duplicate, "new_file.js").is_err());
+        let paged = serde_json::json!({ "value": [row], "@odata.nextLink": "next" });
+        assert!(DynamicsSession::unique_verified_resource(&paged, "new_file.js").is_err());
+        let invalid = serde_json::json!({
+            "value": [{
+                "name": "new_file.js",
+                "webresourceid": "invalid",
+                "webresourcetype": 3
+            }]
+        });
+        assert!(DynamicsSession::unique_verified_resource(&invalid, "new_file.js").is_err());
     }
 }

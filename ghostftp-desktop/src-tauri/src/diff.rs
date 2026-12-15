@@ -37,7 +37,7 @@ use crate::scan::{self, ScanEntry, ScanOptions, ScanTree};
 use crate::session::Session;
 
 mod content_hash;
-pub(crate) use content_hash::{hash_path, hash_path_verified, HashSink};
+pub(crate) use content_hash::{hash_path, hash_path_independent, hash_path_verified, HashSink};
 
 /// Where a path lives, and whether the two copies match. `A` and `B` are the
 /// two sides passed to [`diff`], in order.

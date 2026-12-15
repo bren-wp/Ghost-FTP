@@ -1160,9 +1160,10 @@ const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final stat
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
 
 mod integrity;
+pub(crate) use self::integrity::declared_full_http_download_length;
 use self::integrity::{
     checked_http_download_progress, checked_object_download_progress, completed_transfer_size,
-    declared_full_http_download_length, verify_plain_http_download_length,
+    verify_plain_http_download_length,
 };
 
 mod download_staging;
@@ -1179,6 +1180,27 @@ pub(crate) fn seal_sync_journal(payload: &[u8]) -> Result<String> {
 pub(crate) fn verify_sync_journal(payload: &[u8], proof: &str) -> Result<()> {
     let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
     recovery_authorization::verify(payload, &proof)
+}
+
+/// Load the existing key once per synchronous batch of operation receipts.
+/// The underlying key is zeroized when this context leaves scope.
+pub(crate) struct SyncJournalAuthenticator(recovery_authorization::JournalAuthenticator);
+
+impl SyncJournalAuthenticator {
+    pub(crate) fn load_existing() -> Result<Self> {
+        Ok(Self(
+            recovery_authorization::JournalAuthenticator::load_existing()?,
+        ))
+    }
+
+    pub(crate) fn seal(&self, payload: &[u8]) -> Result<String> {
+        Ok(serde_json::to_string(&self.0.seal(payload)?)?)
+    }
+
+    pub(crate) fn verify(&self, payload: &[u8], proof: &str) -> Result<()> {
+        let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
+        self.0.verify(payload, &proof)
+    }
 }
 mod remote_upload_staging;
 mod retry_gate;
