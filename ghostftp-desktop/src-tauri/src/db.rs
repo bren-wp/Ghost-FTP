@@ -4999,7 +4999,9 @@ mod tests {
                 [&completed_generation],
             )
             .unwrap();
-            assert!(db.verify_continuous_sync_archive(&tx, "pair", head).is_err());
+            assert!(db
+                .verify_continuous_sync_archive(&tx, "pair", head)
+                .is_err());
             tx.rollback().unwrap();
 
             let tx = conn.transaction().unwrap();
@@ -5009,7 +5011,9 @@ mod tests {
                 [&completed_generation],
             )
             .unwrap();
-            assert!(db.verify_continuous_sync_archive(&tx, "pair", head).is_err());
+            assert!(db
+                .verify_continuous_sync_archive(&tx, "pair", head)
+                .is_err());
             tx.rollback().unwrap();
 
             let tx = conn.transaction().unwrap();

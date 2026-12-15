@@ -176,7 +176,8 @@ impl Db {
             let index: i64 = row.get(1)?;
             let proof: Option<String> = row.get(2)?;
             let proof = proof.context("Oversized or missing continuous sync operation proof")?;
-            let evidence = self.continuous_sync_operation_evidence(pair_id, &record, kind, index)?;
+            let evidence =
+                self.continuous_sync_operation_evidence(pair_id, &record, kind, index)?;
             authenticator.verify(&evidence, &proof)?;
             match kind {
                 COPY => {
@@ -231,7 +232,10 @@ impl Db {
              WHERE pair_id = ?1",
             rusqlite::params![pair_id, record.generation],
         )?;
-        anyhow::ensure!(inserted == 1, "Missing continuous sync operation archive seed");
+        anyhow::ensure!(
+            inserted == 1,
+            "Missing continuous sync operation archive seed"
+        );
         Ok(())
     }
 
@@ -247,13 +251,18 @@ impl Db {
                 "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?3 THEN payload END,
                         CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
                  FROM continuous_sync_operation_seeds WHERE pair_id = ?1 AND generation = ?2",
-                rusqlite::params![pair_id, expected.generation, MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64],
+                rusqlite::params![
+                    pair_id,
+                    expected.generation,
+                    MAX_CONTINUOUS_SYNC_RECORD_BYTES as i64
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .context("Missing continuous sync operation archive seed")?;
         let (seed, _) = self.decode_continuous_sync_record(pair_id, payload, proof)?;
-        let (actual, actual_digest) = self.replay_continuous_sync_operations(conn, pair_id, seed)?;
+        let (actual, actual_digest) =
+            self.replay_continuous_sync_operations(conn, pair_id, seed)?;
         anyhow::ensure!(
             actual == *expected && actual_digest == digest,
             "Continuous sync operation archive mismatch"
