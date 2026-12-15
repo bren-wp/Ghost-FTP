@@ -82,6 +82,7 @@ impl Db {
                 return Ok(());
             }
             anyhow::ensure!(record.completed, "Cannot archive an incomplete generation");
+            self.validate_new_continuous_sync_operation_seed(conn, pair_id, next)?;
             let legacy = allow_legacy_redo
                 && record.previous_generation_digest.is_none()
                 && next.previous_generation_digest.is_none();
@@ -95,6 +96,7 @@ impl Db {
                 record.previous_generation_digest.as_deref(),
             )?;
         } else {
+            self.validate_new_continuous_sync_operation_seed(conn, pair_id, next)?;
             anyhow::ensure!(
                 next.previous_generation_digest.is_none(),
                 "Initial continuous sync generation has an archive predecessor"

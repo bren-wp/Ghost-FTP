@@ -1158,19 +1158,17 @@ impl Db {
         let base = row
             .map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
             .transpose()?;
-        if let Some((record, _)) = base.as_ref() {
-            if record.operation_log == Some(1) {
+        match base {
+            Some((record, _)) if record.operation_log == Some(1) => {
                 anyhow::ensure!(
                     self.read_continuous_sync_results(conn, pair_id)?.is_none(),
                     "Unexpected legacy continuous sync result snapshot"
                 );
-                let (record, _) = base.context("Missing continuous sync operation seed")?;
-                return self
-                    .replay_continuous_sync_operations(conn, pair_id, record)
-                    .map(Some);
+                self.replay_continuous_sync_operations(conn, pair_id, record)
+                    .map(Some)
             }
+            legacy => self.merge_continuous_sync_results(conn, pair_id, legacy),
         }
-        self.merge_continuous_sync_results(conn, pair_id, base)
     }
 
     fn decode_continuous_sync_record(
@@ -4770,7 +4768,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(base_payload, unchanged);
-            assert!(db.read_continuous_sync_results(&tx, "pair").unwrap().is_none());
+            assert!(db
+                .read_continuous_sync_results(&tx, "pair")
+                .unwrap()
+                .is_none());
             let operation: (i64, i64, String) = tx
                 .query_row(
                     "SELECT kind, op_index, proof FROM continuous_sync_operations
@@ -4809,6 +4810,8 @@ mod tests {
             changed_profile.manifest.as_mut().unwrap().profile_id = "other".into();
             let mut changed_digest = intent.record.clone();
             changed_digest.plan_digest = "b".repeat(64);
+            let mut downgraded = intent.record.clone();
+            downgraded.operation_log = None;
             let mut regressed = intent.record.clone();
             regressed.copy_observations = Some(vec![false, false]);
             regressed.results = Some(ContinuousSyncResults::default());
@@ -4825,6 +4828,7 @@ mod tests {
                 changed_plan,
                 changed_profile,
                 changed_digest,
+                downgraded,
                 regressed,
                 swapped,
                 synthesized,
@@ -4956,6 +4960,7 @@ mod tests {
         db.replace_continuous_sync_state_snapshot(&intent, &empty, 2)
             .unwrap();
         assert!(db.load_sync_state("pair").unwrap().is_empty());
+        let completed_generation = intent.record.generation.clone();
         db.complete_continuous_sync(intent).unwrap();
         drop(db);
 
@@ -4964,6 +4969,60 @@ mod tests {
         let pending = db
             .begin_continuous_sync("pair", &"a".repeat(64), "profile", &plan)
             .unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let count: u64 = tx
+                .query_row(
+                    "SELECT count(*) FROM continuous_sync_operations
+                     WHERE pair_id = 'pair' AND generation = ?1",
+                    [&completed_generation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 4);
+            let seed: String = tx
+                .query_row(
+                    "SELECT payload FROM continuous_sync_operation_seeds
+                     WHERE pair_id = 'pair' AND generation = ?1",
+                    [&completed_generation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(seed, base_payload);
+            let head = pending.record.previous_generation_digest.as_deref();
+            db.verify_continuous_sync_archive(&tx, "pair", head)
+                .unwrap();
+            tx.execute(
+                "DELETE FROM continuous_sync_operations
+                 WHERE pair_id = 'pair' AND generation = ?1 AND kind = 0 AND op_index = 1",
+                [&completed_generation],
+            )
+            .unwrap();
+            assert!(db.verify_continuous_sync_archive(&tx, "pair", head).is_err());
+            tx.rollback().unwrap();
+
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_operation_seeds SET proof = 'tampered'
+                 WHERE pair_id = 'pair' AND generation = ?1",
+                [&completed_generation],
+            )
+            .unwrap();
+            assert!(db.verify_continuous_sync_archive(&tx, "pair", head).is_err());
+            tx.rollback().unwrap();
+
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO continuous_sync_operations (pair_id, generation, kind, op_index, proof)
+                 SELECT pair_id, ?1, kind, op_index, proof FROM continuous_sync_operations
+                 WHERE pair_id = 'pair' AND generation = ?2 AND kind = 0 AND op_index = 1",
+                rusqlite::params![pending.record.generation, completed_generation],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&tx, "pair").is_err());
+            tx.rollback().unwrap();
+        }
         assert_ne!(pending.transfer_id(0).unwrap(), id);
         // No acknowledgement can be synthesized from a live token alone.
         assert!(db

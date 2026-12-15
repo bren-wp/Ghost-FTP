@@ -62,11 +62,23 @@ impl Db {
         old: &ContinuousSyncRecord,
         next: &ContinuousSyncRecord,
     ) -> Result<()> {
-        let old_copies = old.copy_observations.as_ref().context("Missing copy observations")?;
-        let new_copies = next.copy_observations.as_ref().context("Missing copy observations")?;
+        let old_copies = old
+            .copy_observations
+            .as_ref()
+            .context("Missing copy observations")?;
+        let new_copies = next
+            .copy_observations
+            .as_ref()
+            .context("Missing copy observations")?;
         for (index, (old_done, new_done)) in old_copies.iter().zip(new_copies).enumerate() {
             if !old_done && *new_done {
-                self.insert_continuous_sync_operation(conn, pair_id, next, COPY, i64::try_from(index)?)?;
+                self.insert_continuous_sync_operation(
+                    conn,
+                    pair_id,
+                    next,
+                    COPY,
+                    i64::try_from(index)?,
+                )?;
             }
         }
         let old_results = old.results.context("Missing operation results")?;
@@ -86,6 +98,43 @@ impl Db {
         Ok(())
     }
 
+    fn validate_continuous_sync_operation_seed(record: &ContinuousSyncRecord) -> Result<()> {
+        record.validate()?;
+        anyhow::ensure!(
+            record.operation_log == Some(1)
+                && !record.completed
+                && record.results == Some(ContinuousSyncResults::default()),
+            "Invalid continuous sync operation seed"
+        );
+        Ok(())
+    }
+
+    /// Reject a nonempty or reused generation before publishing its witness.
+    pub(super) fn validate_new_continuous_sync_operation_seed(
+        &self,
+        conn: &Connection,
+        pair_id: &str,
+        record: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        if record.operation_log.is_none() {
+            return Ok(());
+        }
+        Self::validate_continuous_sync_operation_seed(record)?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM continuous_sync_operations
+                           WHERE pair_id = ?1 AND generation = ?2)
+                 OR EXISTS(SELECT 1 FROM continuous_sync_operation_seeds
+                           WHERE pair_id = ?1 AND generation = ?2)",
+            rusqlite::params![pair_id, record.generation],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !exists,
+            "Continuous sync operation generation already exists"
+        );
+        Ok(())
+    }
+
     /// Stream one bounded receipt at a time. The immutable seed must contain
     /// no progress, so a deleted, duplicated or transplanted operation cannot
     /// be hidden by an already populated snapshot.
@@ -95,14 +144,11 @@ impl Db {
         pair_id: &str,
         mut record: ContinuousSyncRecord,
     ) -> Result<(ContinuousSyncRecord, String)> {
-        record.validate()?;
-        anyhow::ensure!(
-            record.operation_log == Some(1)
-                && !record.completed
-                && record.results == Some(ContinuousSyncResults::default()),
-            "Invalid continuous sync operation seed"
-        );
-        let mut observations = record.copy_observations.take().context("Missing copy observations")?;
+        Self::validate_continuous_sync_operation_seed(&record)?;
+        let mut observations = record
+            .copy_observations
+            .take()
+            .context("Missing copy observations")?;
         let (copies, deletes) = record.operation_counts()?;
         let mut results = ContinuousSyncResults::default();
         let mut statement = conn.prepare(
@@ -139,7 +185,9 @@ impl Db {
                 }
                 COMPLETE => {
                     anyhow::ensure!(
-                        index == 0 && !record.completed && results.copies == copies
+                        index == 0
+                            && !record.completed
+                            && results.copies == copies
                             && results.deletes == deletes,
                         "Invalid continuous sync completion receipt"
                     );
