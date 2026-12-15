@@ -363,10 +363,9 @@ mod tests {
             hash_http_response(response, Some(3)).await.unwrap(),
             format!("{:x}", Sha256::digest(b"abc"))
         );
-        let response = loopback_response(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
+        let response =
+            loopback_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
         assert_eq!(
             hash_http_response(response, Some(0)).await.unwrap(),
             format!("{:x}", Sha256::digest(b""))
