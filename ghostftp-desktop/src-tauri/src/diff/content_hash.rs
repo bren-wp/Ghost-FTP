@@ -246,7 +246,6 @@ async fn hash_object(
     path: &str,
     expected: Option<u64>,
 ) -> Result<String> {
-    use futures::StreamExt;
     let key = path.trim_start_matches('/');
     let p = object_store::path::Path::from(key);
     let get = obj
@@ -254,8 +253,26 @@ async fn hash_object(
         .get(&p)
         .await
         .with_context(|| format!("get {key}"))?;
+    hash_object_response(get, expected).await
+}
+
+/// A full GET must describe the entire object, even when the inventory
+/// did not provide a size. Reject partial ranges and conflicting metadata
+/// before accepting any bytes as independent content evidence.
+async fn hash_object_response(get: object_store::GetResult, expected: Option<u64>) -> Result<String> {
+    use futures::StreamExt;
+
+    let declared = u64::try_from(get.meta.size).context("Invalid object content length")?;
+    anyhow::ensure!(
+        get.range.start == 0 && get.range.end == get.meta.size,
+        "Content verification requires a complete object range"
+    );
+    anyhow::ensure!(
+        expected.is_none_or(|size| size == declared),
+        "Content verification object length differs from inventory"
+    );
     let mut stream = get.into_stream();
-    let mut hash = ContentHash::new(expected);
+    let mut hash = ContentHash::new(Some(declared));
     while let Some(chunk) = stream.next().await {
         hash.write_all(&chunk?)?;
     }
@@ -439,6 +456,60 @@ mod tests {
         assert_eq!(bounded.bytes, 0);
         hash_agent_chunk(&mut bounded, &encode(&vec![0; AGENT_HASH_CHUNK]), false).unwrap();
         assert_eq!(bounded.bytes, AGENT_HASH_CHUNK as u64);
+    }
+
+    #[tokio::test]
+    async fn verified_object_hash_checks_full_range_and_declared_length() {
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+
+        let store = InMemory::new();
+        let path = Path::from("hash-test");
+        store
+            .put(&path, bytes::Bytes::from_static(b"abc").into())
+            .await
+            .unwrap();
+
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        assert_eq!(
+            hash_object_response(store.get(&path).await.unwrap(), None)
+                .await
+                .unwrap(),
+            digest
+        );
+        assert_eq!(
+            hash_object_response(store.get(&path).await.unwrap(), Some(3))
+                .await
+                .unwrap(),
+            digest
+        );
+        assert!(
+            hash_object_response(store.get(&path).await.unwrap(), Some(4))
+                .await
+                .is_err()
+        );
+
+        let mut partial = store.get(&path).await.unwrap();
+        partial.range.start = 1;
+        assert!(hash_object_response(partial, None).await.is_err());
+
+        let mut short = store.get(&path).await.unwrap();
+        short.meta.size = 4;
+        short.range.end = 4;
+        assert!(hash_object_response(short, None).await.is_err());
+
+        let mut oversized = store.get(&path).await.unwrap();
+        oversized.meta.size = 2;
+        oversized.range.end = 2;
+        assert!(hash_object_response(oversized, None).await.is_err());
+
+        let empty = Path::from("empty");
+        store.put(&empty, bytes::Bytes::new().into()).await.unwrap();
+        assert_eq!(
+            hash_object_response(store.get(&empty).await.unwrap(), None)
+                .await
+                .unwrap(),
+            format!("{:x}", Sha256::digest(b""))
+        );
     }
 
     async fn loopback_response(bytes: &'static [u8]) -> reqwest::Response {
