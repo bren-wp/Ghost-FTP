@@ -1,12 +1,13 @@
 # Ghost FTP — current releases
 
-Current development edition: **1.0.5 Stable candidate**. Latest published canonical release: **v1.0.4**.
+Current development edition: **1.0.6 Stable candidate**. Latest published canonical release: **v1.0.5**.
 
-[GitHub Releases](https://github.com/bren-wp/Ghost-FTP/releases) is authoritative. A development candidate is not a downloadable release. Latest publication metadata was verified on 14 December 2026; older entries retain their historical publication evidence.
+[GitHub Releases](https://github.com/bren-wp/Ghost-FTP/releases) is authoritative. A development candidate is not a downloadable release. Latest publication metadata was verified on 15 December 2026; older entries retain their historical publication evidence.
 
 | Edition | Status | Release notes |
 | --- | --- | --- |
-| v1.0.5 | Development candidate; publication pending | [Notes](1.0.5.md) |
+| v1.0.6 | Development candidate; publication pending | [Notes](1.0.6.md) |
+| [v1.0.5](https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.5) | Published Stable; 19 listed assets | [Notes](1.0.5.md) |
 | [v1.0.4](https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.4) | Published Stable; 19 listed assets | [Notes](1.0.4.md) |
 | [v1.0.3](https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.3) | Published Stable; 19 listed assets | [Notes](1.0.3.md) |
 | [v1.0.2](https://github.com/bren-wp/Ghost-FTP/releases/tag/v1.0.2) | Published Stable (historical release evidence) | [Notes](1.0.2.md) |
