@@ -260,9 +260,26 @@ impl ShopifySession {
     /// Read one asset: text comes back as `value`, binary as base64
     /// `attachment`.
     pub async fn asset_get(&self, theme_id: u64, key: &str) -> Result<Vec<u8>> {
-        use base64::Engine as _;
         let path = format!("/themes/{theme_id}/assets.json?asset[key]={}", urlenc(key));
         let v = self.rpc(Method::GET, &path, None).await?;
+        Self::decode_asset(&v, key)
+    }
+
+    /// Independent content verification uses a bounded JSON envelope rather
+    /// than the unbounded legacy asset download reader.
+    pub(crate) async fn asset_get_verified(&self, theme_id: u64, key: &str) -> Result<Vec<u8>> {
+        let path = format!("/themes/{theme_id}/assets.json?asset[key]={}", urlenc(key));
+        let response = self.send(Method::GET, &path, None).await?;
+        if !response.status().is_success() {
+            return Err(shopify_http_error("asset verification", response.status()));
+        }
+        let value = crate::session::http_throttle::bounded_cloud_json(response).await?;
+        Self::decode_asset(&value, key)
+    }
+
+    fn decode_asset(v: &Value, key: &str) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+
         let asset = v
             .get("asset")
             .ok_or_else(|| anyhow!("shopify asset {key}: empty response"))?;

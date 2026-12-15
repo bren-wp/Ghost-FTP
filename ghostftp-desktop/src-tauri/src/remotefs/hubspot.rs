@@ -202,6 +202,26 @@ pub async fn read_file(session: &HubSpotSession, ghostftp_path: &str) -> Result<
     session.content_get(env, &path).await
 }
 
+/// Read a real content stream for independent hashing. HubDB is a generated
+/// CSV representation, not a byte-addressable remote file.
+pub(crate) async fn content_response_for_hash(
+    session: &HubSpotSession,
+    ghostftp_path: &str,
+) -> Result<reqwest::Response> {
+    let normalized = normalize(ghostftp_path);
+    anyhow::ensure!(
+        hubdb_inner(&normalized).is_none(),
+        "HubDB virtual CSV requires a separately verified export"
+    );
+    if let Some(inner) = files_inner(&normalized) {
+        anyhow::ensure!(!inner.is_empty(), "Expected a HubSpot file");
+        return session.files_response(&inner).await;
+    }
+    let (env, path) = split_path(ghostftp_path)?;
+    anyhow::ensure!(!path.is_empty(), "Expected a HubSpot source file");
+    session.content_response(env, &path).await
+}
+
 /// Write one file's bytes, for the transfer + editor arms. `/files/` uploads
 /// skip the Design Manager extension whitelist (the Files API accepts
 /// arbitrary types) and default to `PUBLIC_NOT_INDEXABLE`. `/hubdb/` is

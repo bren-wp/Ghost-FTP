@@ -68,10 +68,28 @@ async fn hash_path_inner(
             let response = bx.get_stream(&format!("/files/{id}/content")).await?;
             hash_http_response(response, expected).await
         }
-        Some(other) => bail!(
-            "--hash is not supported for {} connections yet",
-            other.protocol()
-        ),
+        Some(Session::Shopify(shop)) => {
+            let (theme, key) = crate::remotefs::shopify::resolve(shop, path)?;
+            anyhow::ensure!(!key.is_empty(), "Expected a Shopify asset");
+            let bytes = shop.asset_get_verified(theme.id, &key).await?;
+            hash_decoded_content(&bytes, expected)
+        }
+        Some(Session::Dynamics(dynamics)) => {
+            let name = crate::remotefs::dynamics::name_of(path);
+            anyhow::ensure!(!name.is_empty(), "Expected a Dynamics web resource");
+            let resource = dynamics
+                .resource_lookup(&name)
+                .await?
+                .context("Web resource not found")?;
+            let bytes = dynamics
+                .content_get_verified(&resource.id, &resource.name)
+                .await?;
+            hash_decoded_content(&bytes, expected)
+        }
+        Some(Session::HubSpot(hub)) => {
+            let response = crate::remotefs::hubspot::content_response_for_hash(hub, path).await?;
+            hash_http_response(response, expected).await
+        }
     }
 }
 
@@ -148,6 +166,13 @@ impl Write for ContentHash {
     fn flush(&mut self) -> std::io::Result<()> {
         self.sink.flush()
     }
+}
+
+/// Hash decoded provider file bytes, not the JSON envelope or base64 text.
+fn hash_decoded_content(bytes: &[u8], expected: Option<u64>) -> Result<String> {
+    let mut hash = ContentHash::new(expected);
+    hash.write_all(bytes)?;
+    hash.finish()
 }
 
 async fn hash_reader<R: tokio::io::AsyncRead + Unpin>(
@@ -342,6 +367,21 @@ mod tests {
     }
 
     #[test]
+    fn decoded_provider_bytes_require_exact_length() {
+        let bytes = b"\0\xffabc";
+        assert_eq!(
+            hash_decoded_content(bytes, Some(5)).unwrap(),
+            format!("{:x}", Sha256::digest(bytes))
+        );
+        assert!(hash_decoded_content(bytes, Some(4)).is_err());
+        assert!(hash_decoded_content(bytes, Some(6)).is_err());
+        assert_eq!(
+            hash_decoded_content(b"", Some(0)).unwrap(),
+            format!("{:x}", Sha256::digest(b""))
+        );
+    }
+
+    #[test]
     fn agent_hash_validates_chunk_bounds_and_exact_content() {
         use base64::Engine as _;
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -378,12 +418,7 @@ mod tests {
         )
         .is_err());
         assert_eq!(bounded.bytes, 0);
-        hash_agent_chunk(
-            &mut bounded,
-            &encode(&vec![0; AGENT_HASH_CHUNK]),
-            false,
-        )
-        .unwrap();
+        hash_agent_chunk(&mut bounded, &encode(&vec![0; AGENT_HASH_CHUNK]), false).unwrap();
         assert_eq!(bounded.bytes, AGENT_HASH_CHUNK as u64);
     }
 

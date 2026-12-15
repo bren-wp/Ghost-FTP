@@ -360,6 +360,15 @@ impl HubSpotSession {
 
     /// Read one file's bytes (`Accept: application/octet-stream`).
     pub async fn content_get(&self, env: &str, path: &str) -> Result<Vec<u8>> {
+        let resp = self.content_response(env, path).await?;
+        Ok(resp
+            .bytes()
+            .await
+            .with_context(|| format!("read hubspot {env}/{path}"))?
+            .to_vec())
+    }
+
+    pub(crate) async fn content_response(&self, env: &str, path: &str) -> Result<reqwest::Response> {
         let api_path = format!("/cms/v3/source-code/{env}/content/{}", urlenc_path(path));
         let resp = self.send(Method::GET, &api_path, None).await?;
         let status = resp.status();
@@ -367,15 +376,12 @@ impl HubSpotSession {
             return Err(anyhow!("hubspot {env}/{path}: not found"));
         }
         if !status.is_success() {
-            let code = status.as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("hubspot {api_path} failed ({code}): {text}"));
+            return Err(anyhow!(
+                "HubSpot content request failed (HTTP {})",
+                status.as_u16()
+            ));
         }
-        Ok(resp
-            .bytes()
-            .await
-            .with_context(|| format!("read hubspot {env}/{path}"))?
-            .to_vec())
+        Ok(resp)
     }
 
     /// Write one file (create and update are the same multipart PUT), after
@@ -559,6 +565,15 @@ impl HubSpotSession {
     /// and CDN traffic doesn't touch the API quota); `PRIVATE` files go
     /// through `GET /files/v3/files/{id}/signed-url` first.
     pub async fn files_read(&self, path: &str) -> Result<Vec<u8>> {
+        let resp = self.files_response(path).await?;
+        Ok(resp
+            .bytes()
+            .await
+            .with_context(|| format!("read hubspot /files/{path}"))?
+            .to_vec())
+    }
+
+    pub(crate) async fn files_response(&self, path: &str) -> Result<reqwest::Response> {
         let entry = self
             .files_stat(path)
             .await
@@ -570,15 +585,12 @@ impl HubSpotSession {
             let api_path = format!("/files/v3/files/{}/signed-url", entry.id);
             let resp = self.send(Method::GET, &api_path, None).await?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(anyhow!(
-                    "hubspot {api_path} failed ({}): {text}",
-                    status.as_u16()
-                ));
-            }
-            let v: Value =
-                serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))?;
+            anyhow::ensure!(
+                status.is_success(),
+                "HubSpot signed URL request failed (HTTP {})",
+                status.as_u16()
+            );
+            let v = crate::session::http_throttle::bounded_cloud_json(resp).await?;
             v.get("url")
                 .and_then(|u| u.as_str())
                 .map(str::to_string)
@@ -592,9 +604,11 @@ impl HubSpotSession {
         let resp = self
             .client
             .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await
-            .with_context(|| format!("download hubspot /files/{path}"))?;
+            .map_err(|error| error.without_url())
+            .context("Download HubSpot File Manager content")?;
         let status = resp.status();
         if !status.is_success() {
             return Err(anyhow!(
@@ -602,11 +616,7 @@ impl HubSpotSession {
                 status.as_u16()
             ));
         }
-        Ok(resp
-            .bytes()
-            .await
-            .with_context(|| format!("read hubspot /files/{path}"))?
-            .to_vec())
+        Ok(resp)
     }
 
     /// Write one File Manager file: replace in place (`PUT …/{id}`) when the

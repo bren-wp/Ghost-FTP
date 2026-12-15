@@ -360,7 +360,6 @@ impl DynamicsSession {
     /// `content`). Caches the decoded length under `name` for transfer
     /// planning (size needs a content fetch — there is no metadata size).
     pub async fn content_get(&self, id: &str, name: &str) -> Result<Vec<u8>> {
-        use base64::Engine as _;
         let v = self
             .rpc(
                 Method::GET,
@@ -368,6 +367,30 @@ impl DynamicsSession {
                 None,
             )
             .await?;
+        self.decode_content(&v, name)
+    }
+
+    /// Fetch actual resource bytes through a bounded JSON response for hashing.
+    pub(crate) async fn content_get_verified(&self, id: &str, name: &str) -> Result<Vec<u8>> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/webresourceset({id})?$select=content"),
+                None,
+            )
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Dynamics content verification failed (HTTP {})",
+            response.status().as_u16()
+        );
+        let value = crate::session::http_throttle::bounded_cloud_json(response).await?;
+        self.decode_content(&value, name)
+    }
+
+    fn decode_content(&self, v: &Value, name: &str) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+
         let b64 = v
             .get("content")
             .and_then(|c| c.as_str())
