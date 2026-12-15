@@ -259,7 +259,10 @@ async fn hash_object(
 /// A full GET must describe the entire object, even when the inventory
 /// did not provide a size. Reject partial ranges and conflicting metadata
 /// before accepting any bytes as independent content evidence.
-async fn hash_object_response(get: object_store::GetResult, expected: Option<u64>) -> Result<String> {
+async fn hash_object_response(
+    get: object_store::GetResult,
+    expected: Option<u64>,
+) -> Result<String> {
     use futures::StreamExt;
 
     let declared = u64::try_from(get.meta.size).context("Invalid object content length")?;
