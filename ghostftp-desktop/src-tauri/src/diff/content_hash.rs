@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::session::{FtpSession, ObjectSession, Session, SshSession};
+use crate::session::{AgentSession, FtpSession, ObjectSession, Session, SshSession};
 
 /// Best-effort content comparison; SSH may use the server's SHA-256 tool.
 pub(crate) async fn hash_path(session: Option<&Session>, path: &str) -> Result<String> {
@@ -32,6 +32,7 @@ async fn hash_path_inner(
         Some(Session::Ssh(ssh)) => hash_ssh(ssh, path, expected).await,
         Some(Session::Object(obj)) => hash_object(obj, path, expected).await,
         Some(Session::Ftp(ftp)) => hash_ftp(ftp, path, expected).await,
+        Some(Session::Agent(agent)) => hash_agent(agent, path, expected).await,
         Some(Session::Http(http)) => {
             hash_http_request(
                 http.request(reqwest::Method::GET, http.url_for(path, false)),
@@ -251,6 +252,52 @@ async fn hash_http_response(response: reqwest::Response, expected: Option<u64>) 
     hash.finish()
 }
 
+const AGENT_HASH_CHUNK: usize = 128 * 1024;
+
+/// Decode only the requested range. Never accept an empty non-final chunk,
+/// an oversized response or a reported digest in place of actual bytes.
+fn hash_agent_chunk(hash: &mut ContentHash, data: &str, eof: bool) -> Result<()> {
+    use base64::Engine as _;
+
+    anyhow::ensure!(
+        data.len() <= AGENT_HASH_CHUNK.div_ceil(3) * 4,
+        "Agent hash response exceeds requested range"
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .context("Invalid Agent hash chunk encoding")?;
+    anyhow::ensure!(
+        bytes.len() <= AGENT_HASH_CHUNK && (!bytes.is_empty() || eof),
+        "Invalid Agent hash chunk length"
+    );
+    hash.write_all(&bytes)?;
+    Ok(())
+}
+
+async fn hash_agent(agent: &Arc<AgentSession>, path: &str, expected: Option<u64>) -> Result<String> {
+    use ghostftp_agent_proto::msg::{Request, Response};
+
+    let mut hash = ContentHash::new(expected);
+    loop {
+        let response = agent
+            .request(Request::ReadChunk {
+                path: path.to_owned(),
+                offset: hash.bytes,
+                len: AGENT_HASH_CHUNK as u64,
+            })
+            .await?;
+        let Response::Chunk { data, eof } = response else {
+            bail!("Agent did not return a content chunk");
+        };
+        hash_agent_chunk(&mut hash, &data, eof)?;
+        // Reaching the inventory size is not EOF. A final request must still
+        // detect appended bytes (including an unexpectedly nonempty file).
+        if eof {
+            return hash.finish();
+        }
+    }
+}
+
 async fn hash_ftp(ftp: &Arc<FtpSession>, path: &str, expected: Option<u64>) -> Result<String> {
     let path = path.to_string();
     ftp.with_stream(move |stream| {
@@ -292,6 +339,52 @@ mod tests {
             empty.finish().unwrap(),
             format!("{:x}", Sha256::digest(b""))
         );
+    }
+
+    #[test]
+    fn agent_hash_validates_chunk_bounds_and_exact_content() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let mut hash = ContentHash::new(Some(6));
+        hash_agent_chunk(&mut hash, "YWJj", false).unwrap();
+        hash_agent_chunk(&mut hash, "ZGVm", false).unwrap();
+        assert_eq!(hash.bytes, 6);
+        hash_agent_chunk(&mut hash, "", true).unwrap();
+        assert_eq!(
+            hash.finish().unwrap(),
+            format!("{:x}", Sha256::digest(b"abcdef"))
+        );
+
+        let mut short = ContentHash::new(Some(4));
+        hash_agent_chunk(&mut short, "YWJj", true).unwrap();
+        assert!(short.finish().is_err());
+
+        let mut exact = ContentHash::new(Some(3));
+        hash_agent_chunk(&mut exact, "YWJj", false).unwrap();
+        assert!(hash_agent_chunk(&mut exact, "ZA==", true).is_err());
+        assert_eq!(exact.bytes, 3);
+
+        let mut empty = ContentHash::new(Some(0));
+        assert!(hash_agent_chunk(&mut empty, "", false).is_err());
+        assert!(hash_agent_chunk(&mut empty, "!", true).is_err());
+        assert!(hash_agent_chunk(&mut empty, "YQ==", true).is_err());
+
+        let mut bounded = ContentHash::new(None);
+        assert!(hash_agent_chunk(
+            &mut bounded,
+            &encode(&vec![0; AGENT_HASH_CHUNK + 1]),
+            false
+        )
+        .is_err());
+        assert_eq!(bounded.bytes, 0);
+        hash_agent_chunk(
+            &mut bounded,
+            &encode(&vec![0; AGENT_HASH_CHUNK]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(bounded.bytes, AGENT_HASH_CHUNK as u64);
     }
 
     async fn loopback_response(bytes: &'static [u8]) -> reqwest::Response {
