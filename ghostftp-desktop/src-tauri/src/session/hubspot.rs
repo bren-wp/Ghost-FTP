@@ -368,7 +368,11 @@ impl HubSpotSession {
             .to_vec())
     }
 
-    pub(crate) async fn content_response(&self, env: &str, path: &str) -> Result<reqwest::Response> {
+    pub(crate) async fn content_response(
+        &self,
+        env: &str,
+        path: &str,
+    ) -> Result<reqwest::Response> {
         let api_path = format!("/cms/v3/source-code/{env}/content/{}", urlenc_path(path));
         let resp = self.send(Method::GET, &api_path, None).await?;
         let status = resp.status();

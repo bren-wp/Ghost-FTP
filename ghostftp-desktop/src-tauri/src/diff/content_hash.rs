@@ -296,7 +296,11 @@ fn hash_agent_chunk(hash: &mut ContentHash, data: &str, eof: bool) -> Result<()>
     Ok(())
 }
 
-async fn hash_agent(agent: &Arc<AgentSession>, path: &str, expected: Option<u64>) -> Result<String> {
+async fn hash_agent(
+    agent: &Arc<AgentSession>,
+    path: &str,
+    expected: Option<u64>,
+) -> Result<String> {
     use ghostftp_agent_proto::msg::{Request, Response};
 
     let mut hash = ContentHash::new(expected);
@@ -408,12 +412,9 @@ mod tests {
         assert!(hash_agent_chunk(&mut empty, "YQ==", true).is_err());
 
         let mut bounded = ContentHash::new(None);
-        assert!(hash_agent_chunk(
-            &mut bounded,
-            &encode(&vec![0; AGENT_HASH_CHUNK + 1]),
-            false
-        )
-        .is_err());
+        assert!(
+            hash_agent_chunk(&mut bounded, &encode(&vec![0; AGENT_HASH_CHUNK + 1]), false).is_err()
+        );
         assert_eq!(bounded.bytes, 0);
         hash_agent_chunk(&mut bounded, &encode(&vec![0; AGENT_HASH_CHUNK]), false).unwrap();
         assert_eq!(bounded.bytes, AGENT_HASH_CHUNK as u64);
