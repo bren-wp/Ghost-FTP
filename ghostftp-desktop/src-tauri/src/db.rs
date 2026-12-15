@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 mod continuous_sync_archive;
 mod continuous_sync_delta;
+mod continuous_sync_results;
 
 /// A single bounded snapshot row, including its reservation from the same SQL read.
 pub(crate) struct DownloadRecoverySnapshot {
@@ -234,6 +235,13 @@ const MIGRATIONS: &[&str] = &[
         payload TEXT NOT NULL,
         proof TEXT NOT NULL,
         PRIMARY KEY (pair_id, digest)
+    ) WITHOUT ROWID;",
+    // v20 — separate mutable results from the admitted manifest. The existing
+    // exact record seal and external witness continue to bind both together.
+    "CREATE TABLE continuous_sync_results (
+        pair_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL
     ) WITHOUT ROWID;",
 ];
 
@@ -1117,8 +1125,10 @@ impl Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        row.map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
-            .transpose()
+        let base = row
+            .map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
+            .transpose()?;
+        self.merge_continuous_sync_results(conn, pair_id, base)
     }
 
     fn decode_continuous_sync_record(
@@ -1283,19 +1293,32 @@ impl Db {
             if record.generation != redo.next.generation
                 && redo.next.previous_generation_digest.as_ref() == Some(digest)
             {
-                self.append_continuous_sync_archive(conn, pair_id, digest)?;
+                self.append_continuous_sync_archive(conn, pair_id, record, digest)?;
             }
         }
         let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
             .context("Serialize continuous sync journal")?;
         let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
-        conn.execute(
-            "INSERT INTO continuous_sync_journal (pair_id, payload, proof)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(pair_id) DO UPDATE SET payload = excluded.payload, proof = excluded.proof",
-            rusqlite::params![pair_id, payload, proof],
-        )?;
+        if previous
+            .as_ref()
+            .is_some_and(|(record, _)| record.generation == redo.next.generation)
+        {
+            self.write_continuous_sync_results(conn, pair_id, &redo.next, &proof)?;
+        } else {
+            // Archive and replace the base, and retire its result snapshot, in
+            // this same transaction. An interrupted write cannot mix generations.
+            conn.execute(
+                "DELETE FROM continuous_sync_results WHERE pair_id = ?1",
+                [pair_id],
+            )?;
+            conn.execute(
+                "INSERT INTO continuous_sync_journal (pair_id, payload, proof)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(pair_id) DO UPDATE SET payload = excluded.payload, proof = excluded.proof",
+                rusqlite::params![pair_id, payload, proof],
+            )?;
+        }
         anyhow::ensure!(
             self.read_continuous_sync(conn, pair_id)?.as_ref() == Some(&redo.next),
             "Continuous sync journal readback failed"
@@ -4666,8 +4689,53 @@ mod tests {
                 Some(expected)
             );
         }
+        let base_payload: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM continuous_sync_journal WHERE pair_id = 'pair'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         db.observe_continuous_sync_copies(&mut intent, &ids, &[false, true])
             .unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let unchanged: String = tx
+                .query_row(
+                    "SELECT payload FROM continuous_sync_journal WHERE pair_id = 'pair'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(base_payload, unchanged);
+            let result_payload: String = tx
+                .query_row(
+                    "SELECT payload FROM continuous_sync_results WHERE pair_id = 'pair'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!result_payload.contains("/remote/data.txt"));
+            tx.execute(
+                "DELETE FROM continuous_sync_results WHERE pair_id = 'pair'",
+                [],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&tx, "pair").is_err());
+            tx.rollback().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_results SET proof = 'tampered' WHERE pair_id = 'pair'",
+                [],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&tx, "pair").is_err());
+            tx.rollback().unwrap();
+        }
         assert!(db.verify_continuous_sync_admission(&intent).is_err());
         {
             let mut conn = db.conn.lock().unwrap();

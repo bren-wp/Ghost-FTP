@@ -4,7 +4,10 @@
 //! digest links to the previous exact sealed record. Archive insertion and
 //! current-record replacement share the existing redo SQLite transaction.
 
-use super::{Connection, ContinuousSyncRecord, Db, Result, MAX_CONTINUOUS_SYNC_RECORD_BYTES};
+use super::{
+    continuous_sync_json, Connection, ContinuousSyncRecord, Db, Result,
+    MAX_CONTINUOUS_SYNC_RECORD_BYTES,
+};
 use anyhow::Context;
 use rusqlite::OptionalExtension;
 
@@ -151,8 +154,30 @@ impl Db {
         &self,
         conn: &Connection,
         pair_id: &str,
+        record: &ContinuousSyncRecord,
         digest: &str,
     ) -> Result<()> {
+        // Split snapshots retain the seal of the exact canonical full record.
+        // Materialize it once at the generation boundary, not per operation.
+        if let Some((_, proof)) = self.read_continuous_sync_results(conn, pair_id)? {
+            let payload = continuous_sync_json(record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
+            let (_, actual) = self.decode_continuous_sync_record(
+                pair_id,
+                Some(payload.clone()),
+                Some(proof.clone()),
+            )?;
+            anyhow::ensure!(actual == digest, "Continuous sync archive digest mismatch");
+            let inserted = conn.execute(
+                "INSERT INTO continuous_sync_archive (pair_id, digest, payload, proof)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![pair_id, digest, payload, proof],
+            )?;
+            anyhow::ensure!(
+                inserted == 1,
+                "Continuous sync archive predecessor disappeared"
+            );
+            return Ok(());
+        }
         let inserted = conn.execute(
             "INSERT INTO continuous_sync_archive (pair_id, digest, payload, proof)
              SELECT pair_id, ?2, payload, proof FROM continuous_sync_journal
