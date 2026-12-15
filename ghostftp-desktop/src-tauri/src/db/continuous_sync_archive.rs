@@ -128,8 +128,7 @@ impl Db {
         match (&previous.copy_observations, &next.copy_observations) {
             (Some(old), Some(new)) => {
                 anyhow::ensure!(
-                    old.len() == new.len()
-                        && old.iter().zip(new).all(|(old, new)| !*old || *new),
+                    old.len() == new.len() && old.iter().zip(new).all(|(old, new)| !*old || *new),
                     "Continuous sync copy evidence regressed"
                 );
             }
