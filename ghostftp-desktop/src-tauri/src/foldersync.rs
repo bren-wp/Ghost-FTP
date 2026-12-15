@@ -614,9 +614,8 @@ impl FolderSync {
         let task_batch = batch.clone();
         let poll = Duration::from_secs(pair.poll_interval_secs.max(1));
         let task = tauri::async_runtime::spawn(async move {
-            // A live session for this pair, connected lazily and rebuilt on error.
-            let mut session_id = task_session_id.lock().await.take();
-            // Reconcile once immediately on start.
+            // Reconcile once immediately on start. The session identity stays
+            // in the shared slot even if the worker is canceled mid-pass.
             let mut pending = true;
             loop {
                 if !pending {
@@ -648,6 +647,7 @@ impl FolderSync {
                 }
                 pending = false;
                 let mut pending_batch = task_batch.lock().await;
+                let mut session_id = task_session_id.lock().await;
                 reconcile(
                     &task_app,
                     &task_pair,
@@ -656,7 +656,6 @@ impl FolderSync {
                     &mut pending_batch,
                 )
                 .await;
-                *task_session_id.lock().await = session_id.clone();
             }
         });
 
@@ -745,10 +744,11 @@ async fn reconcile(
             // Keep the session while an admitted batch may still use it.
             // Otherwise retire it through the manager, not just its ID.
             if pending_batch.is_empty() {
-                if let Some(id) = session_id.take() {
-                    if let Err(error) = state.sessions.disconnect(&id).await {
+                if let Some(id) = session_id.as_deref() {
+                    if let Err(error) = state.sessions.disconnect(id).await {
                         tracing::debug!("folder sync session cleanup failed: {error:#}");
                     }
+                    *session_id = None;
                 }
             }
             let msg = format!("{e:#}");
@@ -950,13 +950,14 @@ async fn ensure_session(
         .connect(profile, app.clone())
         .await
         .context("connecting to the sync target")?;
-    let session = state
+    // Publish the registered identity before the next await. stop_pair
+    // aborts and joins the worker before taking this shared slot for cleanup.
+    *session_id = Some(id.clone());
+    state
         .sessions
         .get(&id)
         .await
-        .ok_or_else(|| anyhow::anyhow!("session vanished right after connect"))?;
-    *session_id = Some(id);
-    Ok(session)
+        .ok_or_else(|| anyhow::anyhow!("session vanished right after connect"))
 }
 
 /// Keep every admitted ID after failure, including timeouts and missing
@@ -1025,10 +1026,7 @@ async fn wait_for_transfers_inner(
     }
     let start = std::time::Instant::now();
     loop {
-        let mut statuses = Vec::with_capacity(ids.len());
-        for id in ids {
-            statuses.push(transfers.snapshot(id).await.map(|t| t.status));
-        }
+        let statuses = transfers.snapshot_statuses(ids).await;
         // Preserve positive observations even if a different transfer failed.
         // The entire current batch must still be Done before any delete.
         if let Some((db, intent)) = journal.as_mut() {
@@ -1315,6 +1313,27 @@ mod tests {
         assert!(batch.try_lock().is_err());
         drop(idle);
         assert!(batch.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_session_identity_survives_worker_cancellation() {
+        let session = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let worker_session = session.clone();
+        let (ready, registered) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let mut slot = worker_session.lock().await;
+            *slot = Some("registered-session".to_string());
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(slot);
+        });
+        registered.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            session.lock().await.take().as_deref(),
+            Some("registered-session")
+        );
     }
 
     #[test]

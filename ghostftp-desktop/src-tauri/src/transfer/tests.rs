@@ -1097,6 +1097,41 @@ fn terminal_race_test_row(id: &str, status: TransferStatus) -> Transfer {
 }
 
 #[tokio::test]
+async fn batch_status_snapshot_preserves_order_duplicates_and_missing_ids() {
+    let mgr = TransferManager::new();
+    for (id, status) in [
+        ("done", TransferStatus::Done),
+        ("queued", TransferStatus::Queued),
+        ("running", TransferStatus::Transferring),
+        ("paused", TransferStatus::Paused),
+        ("skipped", TransferStatus::Skipped),
+        ("error", TransferStatus::Error),
+        ("canceled", TransferStatus::Canceled),
+    ] {
+        mgr.insert(terminal_race_test_row(id, status)).await;
+    }
+    let ids = [
+        "missing", "paused", "done", "queued", "running", "skipped", "error", "canceled", "done",
+    ]
+    .map(str::to_string);
+    assert_eq!(
+        mgr.snapshot_statuses(&ids).await,
+        vec![
+            None,
+            Some(TransferStatus::Paused),
+            Some(TransferStatus::Done),
+            Some(TransferStatus::Queued),
+            Some(TransferStatus::Transferring),
+            Some(TransferStatus::Skipped),
+            Some(TransferStatus::Error),
+            Some(TransferStatus::Canceled),
+            Some(TransferStatus::Done),
+        ]
+    );
+    assert!(mgr.snapshot_statuses(&[]).await.is_empty());
+}
+
+#[tokio::test]
 async fn canceled_transfer_is_never_resurrected_by_late_completion_or_progress() {
     let mgr = TransferManager::new();
     mgr.insert(terminal_race_test_row(
