@@ -148,8 +148,9 @@ impl Db {
         Ok(())
     }
 
-    /// Preserve the original bytes and seal, not a reconstructed equivalent.
-    /// No UPDATE, DELETE, or replace is used for archive entries.
+    /// Preserve the exact authenticated canonical bytes and existing seal.
+    /// Legacy rows are copied verbatim; split records are reconstructed and
+    /// verified against the original digest. Archive entries are append-only.
     pub(super) fn append_continuous_sync_archive(
         &self,
         conn: &Connection,
@@ -161,11 +162,7 @@ impl Db {
         // Materialize it once at the generation boundary, not per operation.
         if let Some((_, proof)) = self.read_continuous_sync_results(conn, pair_id)? {
             let payload = continuous_sync_json(record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
-            let (_, actual) = self.decode_continuous_sync_record(
-                pair_id,
-                Some(payload.clone()),
-                Some(proof.clone()),
-            )?;
+            let actual = self.verify_continuous_sync_payload(pair_id, &payload, &proof)?;
             anyhow::ensure!(actual == digest, "Continuous sync archive digest mismatch");
             let inserted = conn.execute(
                 "INSERT INTO continuous_sync_archive (pair_id, digest, payload, proof)

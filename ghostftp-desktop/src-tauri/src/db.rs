@@ -1139,14 +1139,22 @@ impl Db {
     ) -> Result<(ContinuousSyncRecord, String)> {
         let payload = payload.context("Oversized or missing continuous sync journal payload")?;
         let proof = proof.context("Oversized or missing continuous sync journal proof")?;
-        let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
-        crate::transfer::verify_sync_journal(&evidence, &proof)?;
-        use sha2::{Digest, Sha256};
-        let digest = format!("{:x}", Sha256::digest(&evidence));
-        drop(evidence);
+        let digest = self.verify_continuous_sync_payload(pair_id, &payload, &proof)?;
         let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
         record.validate()?;
         Ok((record, digest))
+    }
+
+    fn verify_continuous_sync_payload(
+        &self,
+        pair_id: &str,
+        payload: &str,
+        proof: &str,
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let evidence = self.continuous_sync_evidence(pair_id, payload)?;
+        crate::transfer::verify_sync_journal(&evidence, proof)?;
+        Ok(format!("{:x}", Sha256::digest(&evidence)))
     }
 
     fn read_witnessed_continuous_sync_row(
@@ -5150,6 +5158,93 @@ mod tests {
             crate::credentials::clear_recovery_test_vault();
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn continuous_sync_v19_armed_redo_upgrades_without_changing_witness() {
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-continuous-v19-upgrade-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let pair = "legacy-upgrade";
+        let db = Db::open(&path).unwrap();
+        let intent = db
+            .begin_continuous_sync_record(pair, &"a".repeat(64), 0, None)
+            .unwrap();
+        let mut completed = intent.record.clone();
+        completed.completed = true;
+        let payload = continuous_sync_json(&completed, MAX_CONTINUOUS_SYNC_RECORD_BYTES).unwrap();
+        let digest = db.continuous_sync_digest(pair, &payload).unwrap();
+        let original: String = {
+            let conn = db.conn.lock().unwrap();
+            let original = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_journal WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.prepare_continuous_sync_redo(&conn, pair, Some(&intent.record), &completed)
+                .unwrap();
+            // The old schema has the base and redo tables, but no split results.
+            conn.execute("DROP TABLE continuous_sync_results", [])
+                .unwrap();
+            conn.pragma_update(None, "user_version", 19).unwrap();
+            original
+        };
+        db.write_sync_witness(&db.continuous_sync_account(pair).unwrap(), &digest)
+            .unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        db.ensure_continuous_sync_idle(pair).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            assert_eq!(
+                db.read_witnessed_continuous_sync_row(&conn, pair)
+                    .unwrap()
+                    .unwrap(),
+                (completed.clone(), digest.clone())
+            );
+            let unchanged: String = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_journal WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(original, unchanged);
+            assert!(db
+                .read_continuous_sync_results(&conn, pair)
+                .unwrap()
+                .is_some());
+        }
+        let next = db
+            .begin_continuous_sync_record(pair, &"b".repeat(64), 0, None)
+            .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let archived: String = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_archive WHERE pair_id = ?1 AND digest = ?2",
+                    rusqlite::params![pair, digest],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(archived, payload);
+            assert!(db
+                .read_continuous_sync_results(&conn, pair)
+                .unwrap()
+                .is_none());
+        }
+        db.complete_continuous_sync(next).unwrap();
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -62,9 +62,10 @@ impl Db {
         record.completed = snapshot.completed;
         record.results = snapshot.results;
         record.copy_observations = snapshot.copy_observations;
+        record.validate()?;
         let payload = continuous_sync_json(&record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
-        self.decode_continuous_sync_record(pair_id, Some(payload), Some(proof))
-            .map(Some)
+        let digest = self.verify_continuous_sync_payload(pair_id, &payload, &proof)?;
+        Ok(Some((record, digest)))
     }
 
     pub(super) fn write_continuous_sync_results(
