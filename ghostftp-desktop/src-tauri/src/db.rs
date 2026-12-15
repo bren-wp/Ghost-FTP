@@ -343,6 +343,33 @@ fn continuous_sync_json<T: Serialize>(value: &T, limit: usize) -> Result<String>
     Ok(String::from_utf8(buffer.bytes)?)
 }
 
+/// Count the exact JSON encoding without retaining a full serialized manifest.
+struct ContinuousSyncJsonLength {
+    bytes: usize,
+    limit: usize,
+}
+
+impl std::io::Write for ContinuousSyncJsonLength {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(buf.len())
+            .filter(|needed| *needed <= self.limit)
+            .ok_or_else(|| std::io::Error::other("Oversized continuous sync JSON"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn continuous_sync_json_len<T: Serialize>(value: &T, limit: usize) -> Result<usize> {
+    let mut counter = ContinuousSyncJsonLength { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.bytes)
+}
+
 impl ContinuousSyncRecord {
     fn validate(&self) -> Result<()> {
         uuid::Uuid::parse_str(&self.generation)?;
@@ -1211,13 +1238,20 @@ impl Db {
         } else {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
-        // Keep the existing size/headroom contract for the reconstructed
-        // full record. Use a sparse delta only when it is actually smaller.
-        let full_payload =
-            continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
-        let payload = compact
-            .filter(|payload| payload.len() < full_payload.len())
-            .unwrap_or(full_payload);
+        // Keep the same full-record size/headroom contract without allocating
+        // the full JSON when a compact delta is smaller.
+        let compact = match compact {
+            Some(payload) => {
+                let full_len = continuous_sync_json_len(&redo, limit)
+                    .context("Measure continuous sync redo")?;
+                (payload.len() < full_len).then_some(payload)
+            }
+            None => None,
+        };
+        let payload = match compact {
+            Some(payload) => payload,
+            None => continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?,
+        };
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -1326,10 +1360,22 @@ impl Db {
         let redo = self
             .read_continuous_sync_redo(&tx, pair_id)?
             .context("Continuous sync redo was interrupted")?;
+        let previous = self.read_witnessed_continuous_sync_row(&tx, pair_id)?;
         anyhow::ensure!(
-            &redo.next == next && self.read_continuous_sync(&tx, pair_id)?.as_ref() == expected,
+            &redo.next == next
+                && previous.as_ref().map(|(record, _)| record) == expected
+                && previous.as_ref().map(|(_, digest)| digest) == redo.old_digest.as_ref(),
             "Continuous sync redo changed"
         );
+        // A separate writer could alter archive history between prepare
+        // and witness publication. Reject it before advancing the vault.
+        self.validate_continuous_sync_archive_transition(
+            &tx,
+            pair_id,
+            previous.as_ref(),
+            &redo.next,
+            false,
+        )?;
         let digest = self.continuous_sync_digest(
             pair_id,
             &continuous_sync_json(next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?,
@@ -4843,6 +4889,19 @@ mod tests {
         );
         assert!(continuous_sync_json(&value, expected.len() - 1).is_err());
         assert!(continuous_sync_json(&value, 0).is_err());
+        assert_eq!(
+            continuous_sync_json_len(&value, expected.len()).unwrap(),
+            expected.len()
+        );
+        assert!(continuous_sync_json_len(&value, expected.len() - 1).is_err());
+        assert!(continuous_sync_json_len(&value, 0).is_err());
+        let inventory = vec!["folder/Ž\\\"\nfile"; 4096];
+        let serialized = serde_json::to_string(&inventory).unwrap();
+        assert_eq!(
+            continuous_sync_json_len(&inventory, serialized.len()).unwrap(),
+            serialized.len()
+        );
+        assert!(continuous_sync_json_len(&inventory, serialized.len() - 1).is_err());
     }
 
     #[test]
