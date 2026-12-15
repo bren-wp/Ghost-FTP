@@ -38,7 +38,7 @@ pub(super) fn checked_object_download_progress(
 /// unsolicited 206 has a valid *partial* Content-Length, which must not be
 /// treated as the entire file. Other 2xx statuses (for example 204) do not
 /// provide a complete representation either. Check before creating staging.
-pub(super) fn declared_full_http_download_length(
+pub(crate) fn declared_full_http_download_length(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) -> Result<Option<u64>> {

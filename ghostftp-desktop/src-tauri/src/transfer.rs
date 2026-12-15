@@ -1160,9 +1160,10 @@ const PENDING_TERMINAL_MESSAGE: &str = "The transfer stopped, but its final stat
 const INTERRUPTED_TRANSFER_MESSAGE: &str = "Transfer was interrupted by the previous Ghost FTP process. Retry will reconnect the saved profile and restart safely from byte zero because cross-process file identity was not verified.";
 
 mod integrity;
+pub(crate) use self::integrity::declared_full_http_download_length;
 use self::integrity::{
     checked_http_download_progress, checked_object_download_progress, completed_transfer_size,
-    declared_full_http_download_length, verify_plain_http_download_length,
+    verify_plain_http_download_length,
 };
 
 mod download_staging;

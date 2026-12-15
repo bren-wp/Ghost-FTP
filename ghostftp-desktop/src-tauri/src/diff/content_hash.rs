@@ -32,6 +32,43 @@ async fn hash_path_inner(
         Some(Session::Ssh(ssh)) => hash_ssh(ssh, path, expected).await,
         Some(Session::Object(obj)) => hash_object(obj, path, expected).await,
         Some(Session::Ftp(ftp)) => hash_ftp(ftp, path, expected).await,
+        Some(Session::Http(http)) => {
+            let response = http
+                .request(reqwest::Method::GET, http.url_for(path, false))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await?;
+            hash_http_response(response, expected).await
+        }
+        Some(Session::Webdav(dav)) => {
+            let response = dav
+                .request(reqwest::Method::GET, dav.url_for(path, false))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await?;
+            hash_http_response(response, expected).await
+        }
+        Some(Session::Dropbox(dbx)) => {
+            let path = crate::remotefs::dropbox::dropbox_api_path(path);
+            let arg = serde_json::json!({ "path": path }).to_string();
+            let response = dbx.content_get("/2/files/download", &arg).await?;
+            hash_http_response(response, expected).await
+        }
+        Some(Session::OneDrive(od)) => {
+            let content = crate::remotefs::onedrive::content_ref(path);
+            let response = od.get_stream(&content).await?;
+            hash_http_response(response, expected).await
+        }
+        Some(Session::GDrive(gd)) => {
+            let (id, _) = gd.resolve_item(path).await?.context("File not found")?;
+            let response = gd.get_stream(&format!("/files/{id}?alt=media")).await?;
+            hash_http_response(response, expected).await
+        }
+        Some(Session::Box(bx)) => {
+            let (id, _) = bx.resolve_item(path).await?.context("File not found")?;
+            let response = bx.get_stream(&format!("/files/{id}/content")).await?;
+            hash_http_response(response, expected).await
+        }
         Some(other) => bail!(
             "--hash is not supported for {} connections yet",
             other.protocol()
@@ -183,6 +220,31 @@ async fn hash_object(
     hash.finish()
 }
 
+/// Independently read a complete identity-encoded HTTP representation.
+/// The reviewed inventory size and declared wire length must agree whenever
+/// both exist. The stream is still counted and hashed through EOF.
+async fn hash_http_response(
+    response: reqwest::Response,
+    expected: Option<u64>,
+) -> Result<String> {
+    use futures::StreamExt;
+
+    let declared =
+        crate::transfer::declared_full_http_download_length(response.status(), response.headers())?;
+    if let (Some(expected), Some(declared)) = (expected, declared) {
+        anyhow::ensure!(
+            expected == declared,
+            "Content verification HTTP length differs from inventory"
+        );
+    }
+    let mut hash = ContentHash::new(expected.or(declared));
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        hash.write_all(&chunk?)?;
+    }
+    hash.finish()
+}
+
 async fn hash_ftp(ftp: &Arc<FtpSession>, path: &str, expected: Option<u64>) -> Result<String> {
     let path = path.to_string();
     ftp.with_stream(move |stream| {
@@ -224,6 +286,65 @@ mod tests {
             empty.finish().unwrap(),
             format!("{:x}", Sha256::digest(b""))
         );
+    }
+
+    async fn loopback_response(bytes: &'static [u8]) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/content", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = peer.read(&mut request).await.unwrap();
+            peer.write_all(bytes).await.unwrap();
+        });
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn verified_http_hash_counts_actual_bytes_and_rejects_partial_content() {
+        let response = loopback_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+        )
+        .await;
+        assert_eq!(
+            hash_http_response(response, Some(3)).await.unwrap(),
+            format!("{:x}", Sha256::digest(b"abc"))
+        );
+
+        let response = loopback_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+        )
+        .await;
+        assert!(hash_http_response(response, Some(4)).await.is_err());
+
+        let response = loopback_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/9\r\nConnection: close\r\n\r\nabc",
+        )
+        .await;
+        assert!(hash_http_response(response, Some(3)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_http_hash_accepts_chunked_exact_bytes_and_rejects_wrong_size() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let response = loopback_response(RESPONSE).await;
+        assert_eq!(
+            hash_http_response(response, Some(3)).await.unwrap(),
+            format!("{:x}", Sha256::digest(b"abc"))
+        );
+        let response = loopback_response(RESPONSE).await;
+        assert!(hash_http_response(response, Some(2)).await.is_err());
+        let response = loopback_response(RESPONSE).await;
+        assert!(hash_http_response(response, Some(4)).await.is_err());
     }
 
     #[tokio::test]
