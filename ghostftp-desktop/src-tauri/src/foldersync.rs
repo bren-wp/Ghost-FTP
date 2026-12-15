@@ -1384,9 +1384,8 @@ mod tests {
         let digest = crate::diff::hash_path_independent(None, source, Some(3))
             .await
             .unwrap();
-        let verify = || {
-            super::verify_copy_content((None, source), (None, destination), Some(3), &digest)
-        };
+        let verify =
+            || super::verify_copy_content((None, source), (None, destination), Some(3), &digest);
         assert_eq!(verify().await.unwrap(), digest);
         write(&root, "destination.txt", "xyz");
         assert!(verify().await.is_err());
