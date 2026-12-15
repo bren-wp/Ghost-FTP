@@ -2716,13 +2716,14 @@ pub(crate) async fn execute_sync_plan_tracked(
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for_session(&session);
 
-    // Capture source content before admitting any worker. The verified
-    // continuous executor later reads both paths independently before recording
-    // a copy acknowledgement or allowing any Mirror deletion.
+    // Capture source content before admitting any worker. Manual/bridge
+    // Mirror must also verify actual copied bytes before destructive work.
+    let manual_mirror = intent.is_none() && !plan.deletes.is_empty();
     let mut source_hashes = Vec::new();
-    if intent
-        .as_ref()
-        .is_some_and(|(_, intent)| intent.requires_content_evidence())
+    if manual_mirror
+        || intent
+            .as_ref()
+            .is_some_and(|(_, intent)| intent.requires_content_evidence())
     {
         let source = match plan.direction {
             SyncDirection::LocalToRemote => None,
@@ -2793,8 +2794,16 @@ pub(crate) async fn execute_sync_plan_tracked(
         )
         .await?;
         db.acknowledge_continuous_sync_copies(intent, ids)?;
-    } else if !plan.deletes.is_empty() {
+    } else if manual_mirror {
         crate::foldersync::wait_for_transfers(transfers, ids).await?;
+        crate::foldersync::verify_manual_mirror_copies(
+            transfers,
+            ids,
+            &session,
+            &plan,
+            &source_hashes,
+        )
+        .await?;
     }
     if !plan.deletes.is_empty() {
         sync::validate_pending_deletes(

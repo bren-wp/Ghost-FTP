@@ -1030,6 +1030,58 @@ pub(crate) fn sync_content_size(
     }
 }
 
+/// Re-read both paths independently; a successful transfer status or equal
+/// file length alone is not evidence that the admitted content survived.
+async fn verify_copy_content(
+    source: (Option<&crate::session::Session>, &str),
+    destination: (Option<&crate::session::Session>, &str),
+    expected: Option<u64>,
+    admitted_digest: &str,
+) -> Result<String> {
+    let source_digest = crate::diff::hash_path_independent(source.0, source.1, expected).await?;
+    let destination_digest =
+        crate::diff::hash_path_independent(destination.0, destination.1, expected).await?;
+    anyhow::ensure!(
+        source_digest == admitted_digest && destination_digest == admitted_digest,
+        "Sync content differs from the admitted source"
+    );
+    Ok(destination_digest)
+}
+
+/// Gate manual and Agent Bridge Mirror deletions on independent content
+/// reads, without changing asynchronous non-destructive sync behavior.
+/// This is an in-process guard, not a persistent recovery receipt.
+pub(crate) async fn verify_manual_mirror_copies(
+    transfers: &crate::transfer::TransferManager,
+    ids: &[String],
+    session: &crate::session::Session,
+    plan: &SyncPlan,
+    source_hashes: &[String],
+) -> Result<()> {
+    anyhow::ensure!(
+        ids.len() == plan.copies.len() && ids.len() == source_hashes.len(),
+        "Incomplete verified sync batch"
+    );
+    let (source, destination) = match plan.direction {
+        SyncDirection::LocalToRemote => (None, Some(session)),
+        SyncDirection::RemoteToLocal => (Some(session), None),
+    };
+    for (copy, digest) in plan.copies.iter().zip(source_hashes) {
+        verify_copy_content(
+            (source, &copy.source_path),
+            (destination, &copy.destination_path),
+            sync_content_size(session, copy, plan.direction),
+            digest,
+        )
+        .await?;
+    }
+    anyhow::ensure!(
+        transfer_batch_complete(&transfers.snapshot_statuses(ids).await)?,
+        "Sync transfer state changed during content verification"
+    );
+    Ok(())
+}
+
 pub(crate) async fn wait_for_continuous_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
@@ -1059,16 +1111,17 @@ pub(crate) async fn wait_for_continuous_transfers(
                 SyncDirection::LocalToRemote => (None, Some(session)),
                 SyncDirection::RemoteToLocal => (Some(session), None),
             };
-            let current_source =
-                crate::diff::hash_path_independent(source, &copy.source_path, expected).await?;
-            let current_destination =
-                crate::diff::hash_path_independent(destination, &copy.destination_path, expected)
-                    .await?;
+            let current_destination = verify_copy_content(
+                (source, &copy.source_path),
+                (destination, &copy.destination_path),
+                expected,
+                &source_hashes[index],
+            )
+            .await?;
             anyhow::ensure!(
-                current_source == source_hashes[index]
-                    && transfers.snapshot_statuses(&ids[index..=index]).await
-                        == [Some(TransferStatus::Done)],
-                "Sync source or transfer state changed during content verification"
+                transfers.snapshot_statuses(&ids[index..=index]).await
+                    == [Some(TransferStatus::Done)],
+                "Sync transfer state changed during content verification"
             );
             db.observe_verified_continuous_copy(
                 intent,
@@ -1317,6 +1370,32 @@ mod tests {
     fn ex(rel: &str, pats: &[&str]) -> bool {
         let pats: Vec<String> = pats.iter().map(|s| s.to_string()).collect();
         is_excluded(rel, &pats)
+    }
+
+    #[tokio::test]
+    async fn mirror_content_guard_rejects_same_size_corruption_and_source_drift() {
+        let root = scratch("mirror-content-guard");
+        write(&root, "source.txt", "abc");
+        write(&root, "destination.txt", "abc");
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        let source = source.to_str().unwrap();
+        let destination = destination.to_str().unwrap();
+        let digest = crate::diff::hash_path_independent(None, source, Some(3))
+            .await
+            .unwrap();
+        let verify = || {
+            super::verify_copy_content((None, source), (None, destination), Some(3), &digest)
+        };
+        assert_eq!(verify().await.unwrap(), digest);
+        write(&root, "destination.txt", "xyz");
+        assert!(verify().await.is_err());
+        write(&root, "source.txt", "xyz");
+        assert!(verify().await.is_err());
+        write(&root, "source.txt", "abc");
+        std::fs::remove_file(destination).unwrap();
+        assert!(verify().await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
