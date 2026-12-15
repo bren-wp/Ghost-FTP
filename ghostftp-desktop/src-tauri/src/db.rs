@@ -4744,6 +4744,210 @@ mod tests {
     }
 
     #[test]
+    fn continuous_sync_verified_copy_evidence_survives_armed_redo_and_archive() {
+        use crate::sync::{SyncDirection, SyncFile, SyncPlan, SyncReason, SyncStrategy};
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-continuous-content-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let plan = SyncPlan {
+            direction: SyncDirection::LocalToRemote,
+            strategy: SyncStrategy::Additive,
+            local_root: "/local".into(),
+            remote_root: "/remote".into(),
+            copies: vec![SyncFile {
+                relative: "data.txt".into(),
+                source_path: "/local/data.txt".into(),
+                destination_path: "/remote/data.txt".into(),
+                size: 3,
+                reason: SyncReason::Missing,
+            }],
+            deletes: Vec::new(),
+            total_bytes: 3,
+            inventory_fingerprint: String::new(),
+            preview_session_id: None,
+        };
+        let pair = "verified-copy";
+        let db = Db::open(&path).unwrap();
+
+        // Simulate an existing v21 generation before the additive migration.
+        let mut legacy = db
+            .begin_continuous_sync("legacy-copy", &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        let legacy_id = legacy.transfer_id(0).unwrap();
+        db.observe_continuous_sync_copies(&mut legacy, &[legacy_id], &[true])
+            .unwrap();
+        db.complete_continuous_sync(legacy).unwrap();
+        let legacy_record = {
+            let conn = db.conn.lock().unwrap();
+            let record = db
+                .read_witnessed_continuous_sync_row(&conn, "legacy-copy")
+                .unwrap()
+                .unwrap();
+            conn.execute(
+                "ALTER TABLE continuous_sync_operations DROP COLUMN content_sha256",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 21).unwrap();
+            record
+        };
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            assert_eq!(
+                db.read_witnessed_continuous_sync_row(&conn, "legacy-copy")
+                    .unwrap()
+                    .unwrap(),
+                legacy_record
+            );
+        }
+
+        let mut intent = db
+            .begin_verified_continuous_sync(pair, &"b".repeat(64), "profile", &plan)
+            .unwrap();
+        let id = intent.transfer_id(0).unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        let wrong = format!("{:x}", Sha256::digest(b"xyz"));
+        assert!(db
+            .observe_continuous_sync_copies(&mut intent, std::slice::from_ref(&id), &[true])
+            .is_err());
+        assert!(db
+            .observe_verified_continuous_copy(&mut intent, 0, &id, &digest, &wrong)
+            .is_err());
+        assert!(db
+            .observe_verified_continuous_copy(&mut intent, 0, "wrong-id", &digest, &digest)
+            .is_err());
+        assert!(!intent.has_verified_copy(0));
+        assert!(db
+            .acknowledge_continuous_sync_copies(&intent, std::slice::from_ref(&id))
+            .is_err());
+
+        // Arm a compact content-evidence redo, then restart before SQLite apply.
+        let mut next = intent.record.clone();
+        next.copy_hashes.as_mut().unwrap().insert(0, digest.clone());
+        next.copy_observations.as_mut().unwrap()[0] = true;
+        next.results.as_mut().unwrap().copies = 1;
+        let generation = next.generation.clone();
+        let base_payload: String = {
+            let conn = db.conn.lock().unwrap();
+            let base = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_journal WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.prepare_continuous_sync_redo(&conn, pair, Some(&intent.record), &next)
+                .unwrap();
+            let payload: String = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_redo WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(payload.starts_with("{\"compact_v1\":"));
+            assert!(payload.contains(&digest));
+            assert!(!payload.contains("/remote/data.txt"));
+            base
+        };
+        let payload = continuous_sync_json(&next, MAX_CONTINUOUS_SYNC_RECORD_BYTES).unwrap();
+        let witness = db.continuous_sync_digest(pair, &payload).unwrap();
+        db.write_sync_witness(&db.continuous_sync_account(pair).unwrap(), &witness)
+            .unwrap();
+        drop(db);
+
+        let db = Db::open(&path).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let recovered = db
+                .read_witnessed_continuous_sync_row(&conn, pair)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered, (next.clone(), witness));
+            let original: String = conn
+                .query_row(
+                    "SELECT payload FROM continuous_sync_journal WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(original, base_payload);
+            let stored: String = conn
+                .query_row(
+                    "SELECT content_sha256 FROM continuous_sync_operations
+                     WHERE pair_id = ?1 AND generation = ?2 AND kind = 0 AND op_index = 0",
+                    rusqlite::params![pair, generation],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, digest);
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_operations SET content_sha256 = ?1 WHERE pair_id = ?2",
+                rusqlite::params![wrong, pair],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&tx, pair).is_err());
+            tx.rollback().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_operations SET content_sha256 = NULL WHERE pair_id = ?1",
+                [pair],
+            )
+            .unwrap();
+            assert!(db.read_continuous_sync(&tx, pair).is_err());
+            tx.rollback().unwrap();
+        }
+
+        // Test-only token reconstruction; production never resumes an
+        // interrupted executor from a deserialized live intent.
+        let mut intent = ContinuousSyncIntent {
+            pair_id: pair.into(),
+            record: next,
+        };
+        db.observe_verified_continuous_copy(&mut intent, 0, &id, &digest, &digest)
+            .unwrap();
+        assert!(db
+            .observe_verified_continuous_copy(&mut intent, 0, &id, &wrong, &wrong)
+            .is_err());
+        db.acknowledge_continuous_sync_copies(&intent, &[id])
+            .unwrap();
+        db.complete_continuous_sync(intent).unwrap();
+        let active = db
+            .begin_verified_continuous_sync(pair, &"c".repeat(64), "profile", &plan)
+            .unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let head = active.record.previous_generation_digest.as_deref();
+            db.verify_continuous_sync_archive(&conn, pair, head, Some(&active.record))
+                .unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_operations SET content_sha256 = ?1
+                 WHERE pair_id = ?2 AND generation = ?3 AND kind = 0",
+                rusqlite::params![wrong, pair, generation],
+            )
+            .unwrap();
+            assert!(db
+                .verify_continuous_sync_archive(&tx, pair, head, Some(&active.record))
+                .is_err());
+            tx.rollback().unwrap();
+        }
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn continuous_sync_manifest_binds_plan_and_profile_across_reopen() {
         use crate::remotefs::FileKind;
         use crate::sync::{
