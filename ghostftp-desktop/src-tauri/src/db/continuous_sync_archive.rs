@@ -65,10 +65,7 @@ impl Db {
     ) -> Result<()> {
         if let Some((record, digest)) = previous {
             if record.generation == next.generation {
-                anyhow::ensure!(
-                    record.previous_generation_digest == next.previous_generation_digest,
-                    "Continuous sync archive head changed within a generation"
-                );
+                Self::validate_continuous_sync_progress(record, next)?;
                 if next.completed {
                     self.verify_continuous_sync_archive(
                         conn,
@@ -97,6 +94,54 @@ impl Db {
                 "Initial continuous sync generation has an archive predecessor"
             );
             self.verify_continuous_sync_archive(conn, pair_id, None)?;
+        }
+        Ok(())
+    }
+
+    /// Result transitions cannot replace an admitted plan or revoke evidence.
+    /// Apply the same rules to freshly prepared and recovered redo records.
+    fn validate_continuous_sync_progress(
+        previous: &ContinuousSyncRecord,
+        next: &ContinuousSyncRecord,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !previous.completed
+                && previous.plan_digest == next.plan_digest
+                && previous.copy_count == next.copy_count
+                && previous.manifest == next.manifest
+                && previous.previous_generation_digest == next.previous_generation_digest,
+            "Continuous sync immutable generation changed"
+        );
+        match (previous.results, next.results) {
+            (Some(old), Some(new)) => {
+                anyhow::ensure!(
+                    new.copies >= old.copies
+                        && new.deletes >= old.deletes
+                        && new.deletes - old.deletes <= 1
+                        && (new.deletes == old.deletes || new.copies == old.copies),
+                    "Invalid continuous sync result progression"
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("Continuous sync acknowledgement format changed"),
+        }
+        match (&previous.copy_observations, &next.copy_observations) {
+            (Some(old), Some(new)) => {
+                anyhow::ensure!(
+                    old.len() == new.len()
+                        && old.iter().zip(new).all(|(old, new)| !*old || *new),
+                    "Continuous sync copy evidence regressed"
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("Continuous sync copy evidence format changed"),
+        }
+        if next.completed {
+            anyhow::ensure!(
+                previous.results == next.results
+                    && previous.copy_observations == next.copy_observations,
+                "Continuous sync completion cannot create operation evidence"
+            );
         }
         Ok(())
     }

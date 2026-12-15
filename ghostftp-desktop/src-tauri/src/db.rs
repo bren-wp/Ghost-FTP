@@ -4535,6 +4535,59 @@ mod tests {
         db.observe_continuous_sync_copies(&mut intent, &ids, &[false, true])
             .unwrap();
         assert!(db.verify_continuous_sync_admission(&intent).is_err());
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let mut changed_plan = intent.record.clone();
+            changed_plan.manifest.as_mut().unwrap().plan = changed.clone();
+            let mut changed_profile = intent.record.clone();
+            changed_profile.manifest.as_mut().unwrap().profile_id = "other".into();
+            let mut changed_digest = intent.record.clone();
+            changed_digest.plan_digest = "b".repeat(64);
+            let mut regressed = intent.record.clone();
+            regressed.copy_observations = Some(vec![false, false]);
+            regressed.results = Some(ContinuousSyncResults::default());
+            let mut swapped = intent.record.clone();
+            swapped.copy_observations = Some(vec![true, false]);
+            let mut synthesized = intent.record.clone();
+            synthesized.copy_observations = Some(vec![true, true]);
+            synthesized.results = Some(ContinuousSyncResults {
+                copies: 2,
+                deletes: 1,
+            });
+            synthesized.completed = true;
+            for invalid in [
+                changed_plan,
+                changed_profile,
+                changed_digest,
+                regressed,
+                swapped,
+                synthesized,
+            ] {
+                invalid.validate().unwrap();
+                assert!(db
+                    .prepare_continuous_sync_redo(
+                        &tx,
+                        &intent.pair_id,
+                        Some(&intent.record),
+                        &invalid,
+                    )
+                    .is_err());
+                assert!(db
+                    .read_continuous_sync_redo(&tx, &intent.pair_id)
+                    .unwrap()
+                    .is_none());
+            }
+            assert_eq!(
+                db.read_continuous_sync(&tx, &intent.pair_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&intent.record)
+            );
+            tx.rollback().unwrap();
+        }
         drop(db);
 
         let db = Db::open(&path).unwrap();
