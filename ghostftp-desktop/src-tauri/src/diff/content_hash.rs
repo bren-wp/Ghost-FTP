@@ -77,10 +77,7 @@ async fn hash_path_inner(
         Some(Session::Dynamics(dynamics)) => {
             let name = crate::remotefs::dynamics::name_of(path);
             anyhow::ensure!(!name.is_empty(), "Expected a Dynamics web resource");
-            let resource = dynamics
-                .resource_lookup(&name)
-                .await?
-                .context("Web resource not found")?;
+            let resource = dynamics.resource_lookup_verified(&name).await?;
             let bytes = dynamics
                 .content_get_verified(&resource.id, &resource.name)
                 .await?;

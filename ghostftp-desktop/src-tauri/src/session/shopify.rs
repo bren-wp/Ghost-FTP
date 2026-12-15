@@ -273,7 +273,15 @@ impl ShopifySession {
         if !response.status().is_success() {
             return Err(shopify_http_error("asset verification", response.status()));
         }
-        let value = crate::session::http_throttle::bounded_cloud_json(response).await?;
+        let value = crate::session::http_throttle::verified_cloud_json(response).await?;
+        anyhow::ensure!(
+            value
+                .get("asset")
+                .and_then(|asset| asset.get("key"))
+                .and_then(Value::as_str)
+                == Some(key),
+            "Shopify asset verification identity mismatch"
+        );
         Self::decode_asset(&value, key)
     }
 

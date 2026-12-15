@@ -136,6 +136,13 @@ pub fn trusted_bearer_url(base: &str, target: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// Evidence-bearing API reads must receive a complete representation, not
+/// an unsolicited range or another successful but bodyless HTTP status.
+pub(crate) async fn verified_cloud_json(response: reqwest::Response) -> Result<serde_json::Value> {
+    crate::transfer::declared_full_http_download_length(response.status(), response.headers())?;
+    bounded_cloud_json(response).await
+}
+
 const MAX_CLOUD_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// A bounded JSON reader shared by cloud API adapters. No provider response
