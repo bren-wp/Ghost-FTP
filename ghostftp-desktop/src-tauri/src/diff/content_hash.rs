@@ -9,7 +9,7 @@ use crate::session::{AgentSession, FtpSession, ObjectSession, Session, SshSessio
 
 /// Best-effort content comparison; SSH may use the server's SHA-256 tool.
 pub(crate) async fn hash_path(session: Option<&Session>, path: &str) -> Result<String> {
-    hash_path_inner(session, path, None).await
+    hash_path_inner(session, path, None, false).await
 }
 
 /// Checkpoint evidence must hash the actual byte stream and its exact length.
@@ -19,17 +19,27 @@ pub(crate) async fn hash_path_verified(
     path: &str,
     expected_size: u64,
 ) -> Result<String> {
-    hash_path_inner(session, path, Some(expected_size)).await
+    hash_path_inner(session, path, Some(expected_size), true).await
+}
+
+/// Independent read for inventories where the provider does not know size.
+pub(crate) async fn hash_path_independent(
+    session: Option<&Session>,
+    path: &str,
+    expected: Option<u64>,
+) -> Result<String> {
+    hash_path_inner(session, path, expected, true).await
 }
 
 async fn hash_path_inner(
     session: Option<&Session>,
     path: &str,
     expected: Option<u64>,
+    independent: bool,
 ) -> Result<String> {
     match session {
         None => hash_local(path, expected).await,
-        Some(Session::Ssh(ssh)) => hash_ssh(ssh, path, expected).await,
+        Some(Session::Ssh(ssh)) => hash_ssh(ssh, path, expected, independent).await,
         Some(Session::Object(obj)) => hash_object(obj, path, expected).await,
         Some(Session::Ftp(ftp)) => hash_ftp(ftp, path, expected).await,
         Some(Session::Agent(agent)) => hash_agent(agent, path, expected).await,
@@ -202,10 +212,15 @@ async fn hash_local(path: &str, expected: Option<u64>) -> Result<String> {
     hash_reader(file, expected).await
 }
 
-async fn hash_ssh(ssh: &Arc<SshSession>, path: &str, expected: Option<u64>) -> Result<String> {
+async fn hash_ssh(
+    ssh: &Arc<SshSession>,
+    path: &str,
+    expected: Option<u64>,
+    independent: bool,
+) -> Result<String> {
     // A server-side digest is acceptable only for the ordinary diff view.
     // Avoid option injection and the special stdin operand "-".
-    if expected.is_none() && path != "-" {
+    if !independent && expected.is_none() && path != "-" {
         let cmd = format!("sha256sum -b -- {}", sh_quote(path));
         if let Ok(out) = ssh.exec(&cmd).await {
             if out.exit_code == Some(0) {

@@ -853,7 +853,7 @@ async fn reconcile_inner(
     let digest = continuous_plan_digest(pair, &plan)?;
     let mut intent = state
         .db
-        .begin_continuous_sync(&pair.id, &digest, &pair.profile_id, &plan)?;
+        .begin_verified_continuous_sync(&pair.id, &digest, &pair.profile_id, &plan)?;
     crate::commands::execute_sync_plan_tracked(
         session,
         plan,
@@ -1007,13 +1007,84 @@ pub(crate) async fn wait_for_transfers(
     wait_for_transfers_inner(transfers, ids, None).await
 }
 
+/// A zero inventory length can mean unknown for virtual/cloud files. It
+/// never substitutes for a digest: both sides are still read through EOF.
+pub(crate) fn sync_content_size(
+    session: &crate::session::Session,
+    copy: &crate::sync::SyncFile,
+    direction: SyncDirection,
+) -> Option<u64> {
+    if copy.size == 0
+        && matches!(direction, SyncDirection::RemoteToLocal)
+        && matches!(
+            session,
+            crate::session::Session::Http(_)
+                | crate::session::Session::HubSpot(_)
+                | crate::session::Session::Dynamics(_)
+        )
+    {
+        None
+    } else {
+        Some(copy.size)
+    }
+}
+
 pub(crate) async fn wait_for_continuous_transfers(
     transfers: &crate::transfer::TransferManager,
     ids: &[String],
     db: &crate::db::Db,
     intent: &mut crate::db::ContinuousSyncIntent,
+    session: &crate::session::Session,
+    plan: &SyncPlan,
+    source_hashes: &[String],
 ) -> Result<()> {
-    wait_for_transfers_inner(transfers, ids, Some((db, intent))).await
+    if !intent.requires_content_evidence() {
+        return wait_for_transfers_inner(transfers, ids, Some((db, intent))).await;
+    }
+    anyhow::ensure!(
+        ids.len() == plan.copies.len() && ids.len() == source_hashes.len(),
+        "Incomplete verified sync batch"
+    );
+    let start = std::time::Instant::now();
+    loop {
+        let statuses = transfers.snapshot_statuses(ids).await;
+        for (index, status) in statuses.iter().enumerate() {
+            if *status != Some(TransferStatus::Done) || intent.has_verified_copy(index) {
+                continue;
+            }
+            let copy = &plan.copies[index];
+            let expected = sync_content_size(session, copy, plan.direction);
+            let (source, destination) = match plan.direction {
+                SyncDirection::LocalToRemote => (None, Some(session)),
+                SyncDirection::RemoteToLocal => (Some(session), None),
+            };
+            let current_source =
+                crate::diff::hash_path_independent(source, &copy.source_path, expected).await?;
+            let current_destination =
+                crate::diff::hash_path_independent(destination, &copy.destination_path, expected)
+                    .await?;
+            anyhow::ensure!(
+                current_source == source_hashes[index]
+                    && transfers.snapshot_statuses(&ids[index..=index]).await
+                        == [Some(TransferStatus::Done)],
+                "Sync source or transfer state changed during content verification"
+            );
+            db.observe_verified_continuous_copy(
+                intent,
+                index,
+                &ids[index],
+                &source_hashes[index],
+                &current_destination,
+            )?;
+        }
+        if transfer_batch_complete(&statuses)? {
+            return Ok(());
+        }
+        if start.elapsed() > TRANSFER_WAIT_CAP {
+            anyhow::bail!("sync transfer wait timed out; source index was not advanced");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 async fn wait_for_transfers_inner(

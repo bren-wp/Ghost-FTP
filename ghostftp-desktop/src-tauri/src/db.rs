@@ -261,6 +261,8 @@ const MIGRATIONS: &[&str] = &[
         proof TEXT NOT NULL,
         PRIMARY KEY (pair_id, generation)
     ) WITHOUT ROWID;",
+    // v22 — authenticated copy-content receipts, without rewriting v21 rows.
+    "ALTER TABLE continuous_sync_operations ADD COLUMN content_sha256 TEXT;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -305,6 +307,8 @@ struct ContinuousSyncRecord {
     // Absence preserves every legacy record and its independent witness bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_log: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_hashes: Option<std::collections::BTreeMap<usize, String>>,
 }
 
 /// Acknowledgements refer to the exact authenticated manifest order.
@@ -408,7 +412,7 @@ impl ContinuousSyncRecord {
         }
         if self.operation_log.is_some() {
             anyhow::ensure!(
-                self.operation_log == Some(1)
+                matches!(self.operation_log, Some(1 | 2))
                     && self.manifest.is_some()
                     && self.results.is_some()
                     && self.copy_observations.is_some(),
@@ -446,6 +450,31 @@ impl ContinuousSyncRecord {
                     }),
                 "Invalid continuous sync copy observations"
             );
+        }
+        match (self.operation_log, &self.copy_hashes) {
+            (Some(2), Some(hashes)) => {
+                let observations = self
+                    .copy_observations
+                    .as_ref()
+                    .context("Missing verified copy observations")?;
+                anyhow::ensure!(
+                    self.results.is_some_and(|results| {
+                        usize::try_from(results.copies).ok() == Some(hashes.len())
+                    }),
+                    "Incomplete continuous sync content evidence"
+                );
+                for (index, digest) in hashes {
+                    anyhow::ensure!(
+                        observations.get(*index) == Some(&true),
+                        "Content evidence is outside the acknowledged copy set"
+                    );
+                    crate::sync::three_way::validate_scope(digest)?;
+                }
+            }
+            (Some(2), None) | (_, Some(_)) => {
+                anyhow::bail!("Invalid continuous sync content evidence format")
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -513,6 +542,17 @@ impl ContinuousSyncIntent {
 
     pub(crate) fn transfer_id(&self, index: usize) -> Result<String> {
         self.record.transfer_id(index)
+    }
+
+    pub(crate) fn requires_content_evidence(&self) -> bool {
+        self.record.operation_log == Some(2)
+    }
+
+    pub(crate) fn has_verified_copy(&self, index: usize) -> bool {
+        self.record
+            .copy_hashes
+            .as_ref()
+            .is_some_and(|hashes| hashes.contains_key(&index))
     }
 }
 
@@ -1159,7 +1199,7 @@ impl Db {
             .map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
             .transpose()?;
         match base {
-            Some((record, _)) if record.operation_log == Some(1) => {
+            Some((record, _)) if record.operation_log.is_some() => {
                 anyhow::ensure!(
                     self.read_continuous_sync_results(conn, pair_id)?.is_none(),
                     "Unexpected legacy continuous sync result snapshot"
@@ -1348,7 +1388,7 @@ impl Db {
             .as_ref()
             .filter(|(record, _)| record.generation == redo.next.generation)
         {
-            if record.operation_log == Some(1) {
+            if record.operation_log.is_some() {
                 self.append_continuous_sync_operations(conn, pair_id, record, &redo.next)?;
             } else {
                 let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
@@ -1485,6 +1525,7 @@ impl Db {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_continuous_sync(
         &self,
         pair_id: &str,
@@ -1503,6 +1544,26 @@ impl Db {
         )
     }
 
+    pub(crate) fn begin_verified_continuous_sync(
+        &self,
+        pair_id: &str,
+        plan_digest: &str,
+        profile_id: &str,
+        plan: &crate::sync::SyncPlan,
+    ) -> Result<ContinuousSyncIntent> {
+        self.begin_continuous_sync_record_with_evidence(
+            pair_id,
+            plan_digest,
+            u64::try_from(plan.copies.len())?,
+            Some(ContinuousSyncManifest {
+                profile_id: profile_id.to_string(),
+                plan: plan.clone(),
+            }),
+            true,
+        )
+    }
+
+    #[cfg(test)]
     fn begin_continuous_sync_record(
         &self,
         pair_id: &str,
@@ -1510,7 +1571,28 @@ impl Db {
         copy_count: u64,
         manifest: Option<ContinuousSyncManifest>,
     ) -> Result<ContinuousSyncIntent> {
+        self.begin_continuous_sync_record_with_evidence(
+            pair_id,
+            plan_digest,
+            copy_count,
+            manifest,
+            false,
+        )
+    }
+
+    fn begin_continuous_sync_record_with_evidence(
+        &self,
+        pair_id: &str,
+        plan_digest: &str,
+        copy_count: u64,
+        manifest: Option<ContinuousSyncManifest>,
+        verified: bool,
+    ) -> Result<ContinuousSyncIntent> {
         crate::sync::three_way::validate_scope(plan_digest)?;
+        anyhow::ensure!(
+            !verified || manifest.is_some(),
+            "Verified sync requires a manifest"
+        );
         self.recover_continuous_sync(pair_id)?;
         let previous = {
             let conn = self.conn.lock().unwrap();
@@ -1536,11 +1618,25 @@ impl Db {
             completed: false,
             copy_count: Some(copy_count),
             results: manifest.as_ref().map(|_| ContinuousSyncResults::default()),
-            operation_log: manifest.as_ref().map(|_| 1),
+            operation_log: manifest.as_ref().map(|_| if verified { 2 } else { 1 }),
+            copy_hashes: verified.then(std::collections::BTreeMap::new),
             manifest,
             copy_observations,
             previous_generation_digest: previous.as_ref().map(|(_, digest)| digest.clone()),
         };
+        if verified {
+            // Reserve canonical-record space for every future digest before
+            // any transfer admission, including map keys and punctuation.
+            let initial = continuous_sync_json_len(&record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
+            let reserve = usize::try_from(copy_count)?
+                .checked_mul(96)
+                .context("Continuous sync hash inventory overflow")?;
+            anyhow::ensure!(
+                initial.saturating_add(reserve).saturating_add(512)
+                    <= MAX_CONTINUOUS_SYNC_RECORD_BYTES,
+                "Continuous sync content evidence exceeds journal capacity"
+            );
+        }
         self.persist_continuous_sync(
             pair_id,
             previous.as_ref().map(|(record, _)| record),
@@ -1589,6 +1685,10 @@ impl Db {
         ids: &[String],
         done: &[bool],
     ) -> Result<()> {
+        anyhow::ensure!(
+            !intent.requires_content_evidence(),
+            "Status alone cannot acknowledge a verified copy"
+        );
         let (copies, _) = intent.record.operation_counts()?;
         anyhow::ensure!(
             !intent.record.completed
@@ -1624,6 +1724,55 @@ impl Db {
         }
         results.copies = u64::try_from(observations.iter().filter(|done| **done).count())?;
         record.results = Some(results);
+        self.persist_continuous_sync_result_record(intent, record)
+    }
+
+    /// Admit matching source and independently read destination digests.
+    /// The live executor also rechecks source bytes after the transfer.
+    pub(crate) fn observe_verified_continuous_copy(
+        &self,
+        intent: &mut ContinuousSyncIntent,
+        index: usize,
+        id: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<()> {
+        crate::sync::three_way::validate_scope(source)?;
+        crate::sync::three_way::validate_scope(destination)?;
+        anyhow::ensure!(
+            intent.requires_content_evidence()
+                && !intent.record.completed
+                && intent.transfer_id(index)? == id
+                && source == destination,
+            "Continuous sync copy content evidence mismatch"
+        );
+        let mut record = intent.record.clone();
+        let hashes = record
+            .copy_hashes
+            .as_mut()
+            .context("Missing copy content evidence")?;
+        if let Some(previous) = hashes.get(&index) {
+            anyhow::ensure!(
+                previous == source,
+                "Continuous sync content evidence changed"
+            );
+            return Ok(());
+        }
+        hashes.insert(index, source.to_string());
+        let observations = record
+            .copy_observations
+            .as_mut()
+            .context("Missing copy observations")?;
+        let observed = observations
+            .get_mut(index)
+            .context("Copy evidence outside admitted manifest")?;
+        anyhow::ensure!(
+            !*observed,
+            "Copy was already acknowledged without content evidence"
+        );
+        *observed = true;
+        let results = record.results.as_mut().context("Missing copy results")?;
+        results.copies += 1;
         self.persist_continuous_sync_result_record(intent, record)
     }
 
@@ -5178,6 +5327,7 @@ mod tests {
             copy_observations: None,
             previous_generation_digest: None,
             operation_log: None,
+            copy_hashes: None,
         };
         {
             let conn = db.conn.lock().unwrap();

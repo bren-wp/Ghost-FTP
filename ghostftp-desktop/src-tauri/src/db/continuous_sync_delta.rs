@@ -27,6 +27,8 @@ struct CompactRedo {
     observed: Vec<usize>,
     deletes: u64,
     completed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    content_hashes: Vec<(usize, String)>,
 }
 
 impl Db {
@@ -58,12 +60,23 @@ impl Db {
                 observed.push(index);
             }
         }
+        let mut content_hashes = Vec::new();
+        if let Some(hashes) = &next.copy_hashes {
+            if observed.len() > 512 {
+                return Ok(None);
+            }
+            for index in &observed {
+                let digest = hashes.get(index).context("Missing compact copy digest")?;
+                content_hashes.push((*index, digest.clone()));
+            }
+        }
         let delta = CompactRedoEnvelope {
             compact_v1: CompactRedo {
                 old_digest: digest.clone(),
                 observed,
                 deletes: results.deletes,
                 completed: next.completed,
+                content_hashes,
             },
         };
         Ok(Some(continuous_sync_json(&delta, MAX_COMPACT_REDO_BYTES)?))
@@ -99,6 +112,27 @@ impl Db {
             digest == delta.old_digest && !next.completed,
             "Compact continuous sync predecessor mismatch"
         );
+        match &mut next.copy_hashes {
+            Some(hashes) => {
+                anyhow::ensure!(
+                    delta.content_hashes.len() == delta.observed.len()
+                        && delta.content_hashes.len() <= 512,
+                    "Incomplete compact copy content evidence"
+                );
+                for (expected, (index, digest)) in delta.observed.iter().zip(delta.content_hashes) {
+                    anyhow::ensure!(
+                        *expected == index && !hashes.contains_key(&index),
+                        "Invalid compact copy content evidence order"
+                    );
+                    crate::sync::three_way::validate_scope(&digest)?;
+                    hashes.insert(index, digest);
+                }
+            }
+            None => anyhow::ensure!(
+                delta.content_hashes.is_empty(),
+                "Unexpected legacy compact content evidence"
+            ),
+        }
         let observations = next
             .copy_observations
             .as_mut()

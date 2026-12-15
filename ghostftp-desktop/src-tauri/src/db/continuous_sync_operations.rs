@@ -2,8 +2,8 @@
 //!
 //! Each row is scoped to the database, pair, immutable generation, plan digest
 //! and exact operation index. The reconstructed canonical record must still
-//! match the independent vault witness. These are executor acknowledgements,
-//! not independent hashes of source/destination file contents.
+//! match the independent vault witness. v1 receipts retain executor-only
+//! observations; v2 copy receipts also authenticate matching content hashes.
 
 use super::{
     continuous_sync_json, Connection, ContinuousSyncRecord, ContinuousSyncResults, Db, Result,
@@ -24,7 +24,31 @@ impl Db {
         record: &ContinuousSyncRecord,
         kind: i64,
         index: i64,
+        content_sha256: Option<&str>,
     ) -> Result<Vec<u8>> {
+        if record.operation_log == Some(2) {
+            anyhow::ensure!(
+                (kind == COPY) == content_sha256.is_some(),
+                "Missing or unexpected copy content digest"
+            );
+            if let Some(digest) = content_sha256 {
+                crate::sync::three_way::validate_scope(digest)?;
+            }
+            return Ok(serde_json::to_vec(&(
+                "ghostftp-continuous-sync-operation-v2",
+                self.recovery_scope()?,
+                pair_id,
+                &record.generation,
+                &record.plan_digest,
+                kind,
+                index,
+                content_sha256,
+            ))?);
+        }
+        anyhow::ensure!(
+            content_sha256.is_none(),
+            "Unexpected legacy content digest"
+        );
         Ok(serde_json::to_vec(&(
             "ghostftp-continuous-sync-operation-v1",
             self.recovery_scope()?,
@@ -45,12 +69,23 @@ impl Db {
         kind: i64,
         index: i64,
     ) -> Result<()> {
-        let evidence = self.continuous_sync_operation_evidence(pair_id, record, kind, index)?;
+        let content_sha256 = if kind == COPY {
+            record
+                .copy_hashes
+                .as_ref()
+                .and_then(|hashes| usize::try_from(index).ok().and_then(|i| hashes.get(&i)))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        let evidence =
+            self.continuous_sync_operation_evidence(pair_id, record, kind, index, content_sha256)?;
         let proof = authenticator.seal(&evidence)?;
         conn.execute(
-            "INSERT INTO continuous_sync_operations (pair_id, generation, kind, op_index, proof)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![pair_id, record.generation, kind, index, proof],
+            "INSERT INTO continuous_sync_operations
+             (pair_id, generation, kind, op_index, proof, content_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![pair_id, record.generation, kind, index, proof, content_sha256],
         )?;
         Ok(())
     }
@@ -113,7 +148,7 @@ impl Db {
     fn validate_continuous_sync_operation_seed(record: &ContinuousSyncRecord) -> Result<()> {
         record.validate()?;
         anyhow::ensure!(
-            record.operation_log == Some(1)
+            record.operation_log.is_some()
                 && !record.completed
                 && record.results == Some(ContinuousSyncResults::default()),
             "Invalid continuous sync operation seed"
@@ -165,7 +200,9 @@ impl Db {
         let mut results = ContinuousSyncResults::default();
         let mut statement = conn.prepare(
             "SELECT kind, op_index,
-                    CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END
+                    CASE WHEN length(CAST(proof AS BLOB)) <= 4096 THEN proof END,
+                    CASE WHEN length(CAST(content_sha256 AS BLOB)) = 64 THEN content_sha256 END,
+                    content_sha256 IS NOT NULL
              FROM continuous_sync_operations
              WHERE pair_id = ?1 AND generation = ?2 ORDER BY kind, op_index",
         )?;
@@ -176,8 +213,19 @@ impl Db {
             let index: i64 = row.get(1)?;
             let proof: Option<String> = row.get(2)?;
             let proof = proof.context("Oversized or missing continuous sync operation proof")?;
-            let evidence =
-                self.continuous_sync_operation_evidence(pair_id, &record, kind, index)?;
+            let content_sha256: Option<String> = row.get(3)?;
+            let digest_present: bool = row.get(4)?;
+            anyhow::ensure!(
+                digest_present == content_sha256.is_some(),
+                "Invalid stored content digest length"
+            );
+            let evidence = self.continuous_sync_operation_evidence(
+                pair_id,
+                &record,
+                kind,
+                index,
+                content_sha256.as_deref(),
+            )?;
             authenticator.verify(&evidence, &proof)?;
             match kind {
                 COPY => {
@@ -186,6 +234,13 @@ impl Db {
                         .context("Continuous sync copy outside manifest")?;
                     anyhow::ensure!(!*observed, "Repeated continuous sync copy");
                     *observed = true;
+                    if let Some(digest) = content_sha256 {
+                        record
+                            .copy_hashes
+                            .as_mut()
+                            .context("Missing verified copy evidence")?
+                            .insert(usize::try_from(index)?, digest);
+                    }
                     results.copies += 1;
                 }
                 DELETE => {

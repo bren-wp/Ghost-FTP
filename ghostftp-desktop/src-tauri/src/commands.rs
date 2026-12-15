@@ -2716,7 +2716,27 @@ pub(crate) async fn execute_sync_plan_tracked(
     let local_fs: Box<dyn RemoteFs> = Box::new(crate::remotefs::local::LocalFs);
     let remote_fs = fs_for_session(&session);
 
-    for (index, copy) in plan.copies.into_iter().enumerate() {
+    // Capture source content before admitting any worker. The verified
+    // continuous executor later reads both paths independently before recording
+    // a copy acknowledgement or allowing any Mirror deletion.
+    let mut source_hashes = Vec::new();
+    if intent
+        .as_ref()
+        .is_some_and(|(_, intent)| intent.requires_content_evidence())
+    {
+        let source = match plan.direction {
+            SyncDirection::LocalToRemote => None,
+            SyncDirection::RemoteToLocal => Some(session.as_ref()),
+        };
+        for copy in &plan.copies {
+            let expected = crate::foldersync::sync_content_size(&session, copy, plan.direction);
+            source_hashes.push(
+                crate::diff::hash_path_independent(source, &copy.source_path, expected).await?,
+            );
+        }
+    }
+
+    for (index, copy) in plan.copies.iter().enumerate() {
         let policy = sync_copy_policy(copy.reason);
         let dest_parent = parent_of(&copy.destination_path);
         let id = match intent.as_ref() {
@@ -2731,7 +2751,7 @@ pub(crate) async fn execute_sync_plan_tracked(
                 transfers
                     .start_sync_upload(
                         session.clone(),
-                        copy.source_path,
+                        copy.source_path.clone(),
                         dest_parent,
                         policy,
                         app.clone(),
@@ -2743,7 +2763,7 @@ pub(crate) async fn execute_sync_plan_tracked(
                 transfers
                     .start_sync_download(
                         session.clone(),
-                        copy.source_path,
+                        copy.source_path.clone(),
                         dest_parent,
                         policy,
                         app.clone(),
@@ -2762,7 +2782,16 @@ pub(crate) async fn execute_sync_plan_tracked(
     // missing or still-running copy. The same completion predicate is used
     // by the background reconciler before advancing its source index.
     if let Some((db, intent)) = intent.as_mut() {
-        crate::foldersync::wait_for_continuous_transfers(transfers, ids, db, intent).await?;
+        crate::foldersync::wait_for_continuous_transfers(
+            transfers,
+            ids,
+            db,
+            intent,
+            &session,
+            &plan,
+            &source_hashes,
+        )
+        .await?;
         db.acknowledge_continuous_sync_copies(intent, ids)?;
     } else if !plan.deletes.is_empty() {
         crate::foldersync::wait_for_transfers(transfers, ids).await?;

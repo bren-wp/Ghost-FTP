@@ -47,7 +47,7 @@ impl Db {
                 actual == digest && record.completed,
                 "Invalid continuous sync archived generation"
             );
-            if record.operation_log == Some(1) {
+            if record.operation_log.is_some() {
                 self.verify_continuous_sync_operation_archive(conn, pair_id, &record, &digest)?;
                 operation_generations += 1;
             }
@@ -73,7 +73,7 @@ impl Db {
         // Every receipt must belong to a verified archived generation or the
         // authenticated active seed. Do not silently ignore detached receipts.
         let active_generation = active
-            .filter(|record| record.operation_log == Some(1))
+            .filter(|record| record.operation_log.is_some())
             .map(|record| record.generation.as_str());
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(
@@ -180,10 +180,19 @@ impl Db {
             (None, None) => {}
             _ => anyhow::bail!("Continuous sync copy evidence format changed"),
         }
+        match (&previous.copy_hashes, &next.copy_hashes) {
+            (Some(old), Some(new)) => anyhow::ensure!(
+                old.iter().all(|(index, digest)| new.get(index) == Some(digest)),
+                "Continuous sync content evidence regressed"
+            ),
+            (None, None) => {}
+            _ => anyhow::bail!("Continuous sync content evidence format changed"),
+        }
         if next.completed {
             anyhow::ensure!(
                 previous.results == next.results
-                    && previous.copy_observations == next.copy_observations,
+                    && previous.copy_observations == next.copy_observations
+                    && previous.copy_hashes == next.copy_hashes,
                 "Continuous sync completion cannot create operation evidence"
             );
         }
@@ -200,7 +209,7 @@ impl Db {
         record: &ContinuousSyncRecord,
         digest: &str,
     ) -> Result<()> {
-        if record.operation_log == Some(1) {
+        if record.operation_log.is_some() {
             self.archive_continuous_sync_operation_seed(conn, pair_id, record)?;
             let payload = continuous_sync_json(record, MAX_CONTINUOUS_SYNC_RECORD_BYTES)?;
             let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
