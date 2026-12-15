@@ -4880,8 +4880,10 @@ mod tests {
 
     #[test]
     fn continuous_sync_archive_recovers_and_rejects_missing_history() {
-        let root = std::env::temp_dir()
-            .join(format!("ghostftp-continuous-archive-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-continuous-archive-{}",
+            uuid::Uuid::new_v4()
+        ));
         crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
         let path = root.join("ghostftp.db");
         let pair = "archive-pair";

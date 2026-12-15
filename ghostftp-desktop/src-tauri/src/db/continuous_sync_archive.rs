@@ -78,10 +78,7 @@ impl Db {
                 }
                 return Ok(());
             }
-            anyhow::ensure!(
-                record.completed,
-                "Cannot archive an incomplete generation"
-            );
+            anyhow::ensure!(record.completed, "Cannot archive an incomplete generation");
             let legacy = allow_legacy_redo
                 && record.previous_generation_digest.is_none()
                 && next.previous_generation_digest.is_none();
