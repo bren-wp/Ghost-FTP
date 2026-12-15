@@ -9,6 +9,7 @@ use super::{
     continuous_sync_json, Connection, ContinuousSyncRecord, ContinuousSyncResults, Db, Result,
     MAX_CONTINUOUS_SYNC_RECORD_BYTES,
 };
+use crate::transfer::SyncJournalAuthenticator;
 use anyhow::Context;
 use rusqlite::OptionalExtension;
 
@@ -38,13 +39,14 @@ impl Db {
     fn insert_continuous_sync_operation(
         &self,
         conn: &Connection,
+        authenticator: &SyncJournalAuthenticator,
         pair_id: &str,
         record: &ContinuousSyncRecord,
         kind: i64,
         index: i64,
     ) -> Result<()> {
         let evidence = self.continuous_sync_operation_evidence(pair_id, record, kind, index)?;
-        let proof = crate::transfer::seal_sync_journal(&evidence)?;
+        let proof = authenticator.seal(&evidence)?;
         conn.execute(
             "INSERT INTO continuous_sync_operations (pair_id, generation, kind, op_index, proof)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -62,6 +64,7 @@ impl Db {
         old: &ContinuousSyncRecord,
         next: &ContinuousSyncRecord,
     ) -> Result<()> {
+        let authenticator = SyncJournalAuthenticator::load_existing()?;
         let old_copies = old
             .copy_observations
             .as_ref()
@@ -74,6 +77,7 @@ impl Db {
             if !old_done && *new_done {
                 self.insert_continuous_sync_operation(
                     conn,
+                    &authenticator,
                     pair_id,
                     next,
                     COPY,
@@ -86,6 +90,7 @@ impl Db {
         if new_results.deletes > old_results.deletes {
             self.insert_continuous_sync_operation(
                 conn,
+                &authenticator,
                 pair_id,
                 next,
                 DELETE,
@@ -93,7 +98,14 @@ impl Db {
             )?;
         }
         if next.completed {
-            self.insert_continuous_sync_operation(conn, pair_id, next, COMPLETE, 0)?;
+            self.insert_continuous_sync_operation(
+                conn,
+                &authenticator,
+                pair_id,
+                next,
+                COMPLETE,
+                0,
+            )?;
         }
         Ok(())
     }
@@ -158,13 +170,14 @@ impl Db {
              WHERE pair_id = ?1 AND generation = ?2 ORDER BY kind, op_index",
         )?;
         let mut rows = statement.query(rusqlite::params![pair_id, record.generation])?;
+        let authenticator = SyncJournalAuthenticator::load_existing()?;
         while let Some(row) = rows.next()? {
             let kind: i64 = row.get(0)?;
             let index: i64 = row.get(1)?;
             let proof: Option<String> = row.get(2)?;
             let proof = proof.context("Oversized or missing continuous sync operation proof")?;
             let evidence = self.continuous_sync_operation_evidence(pair_id, &record, kind, index)?;
-            crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            authenticator.verify(&evidence, &proof)?;
             match kind {
                 COPY => {
                     let observed = observations

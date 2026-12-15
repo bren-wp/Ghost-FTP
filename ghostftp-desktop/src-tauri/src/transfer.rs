@@ -1180,6 +1180,27 @@ pub(crate) fn verify_sync_journal(payload: &[u8], proof: &str) -> Result<()> {
     let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
     recovery_authorization::verify(payload, &proof)
 }
+
+/// Load the existing key once per synchronous batch of operation receipts.
+/// The underlying key is zeroized when this context leaves scope.
+pub(crate) struct SyncJournalAuthenticator(recovery_authorization::JournalAuthenticator);
+
+impl SyncJournalAuthenticator {
+    pub(crate) fn load_existing() -> Result<Self> {
+        Ok(Self(
+            recovery_authorization::JournalAuthenticator::load_existing()?,
+        ))
+    }
+
+    pub(crate) fn seal(&self, payload: &[u8]) -> Result<String> {
+        Ok(serde_json::to_string(&self.0.seal(payload)?)?)
+    }
+
+    pub(crate) fn verify(&self, payload: &[u8], proof: &str) -> Result<()> {
+        let proof = serde_json::from_str(proof).context("Invalid synchronization journal proof")?;
+        self.0.verify(payload, &proof)
+    }
+}
 mod remote_upload_staging;
 mod retry_gate;
 use download_staging::{

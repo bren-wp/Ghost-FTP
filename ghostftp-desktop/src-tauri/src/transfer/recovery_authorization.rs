@@ -121,6 +121,26 @@ pub(super) fn verify(payload: &[u8], proof: &Authorization) -> Result<()> {
     verify_with_key(payload, proof, &key)
 }
 
+/// A short-lived authentication context for a single journal operation.
+/// Never cache a vault key globally or recreate a missing recovery key.
+pub(super) struct JournalAuthenticator(Zeroizing<[u8; 32]>);
+
+impl JournalAuthenticator {
+    pub(super) fn load_existing() -> Result<Self> {
+        Ok(Self(load_key(false)?))
+    }
+
+    pub(super) fn seal(&self, payload: &[u8]) -> Result<Authorization> {
+        let mut proof = seal(payload, &self.0)?;
+        proof.catalog = Some(3);
+        Ok(proof)
+    }
+
+    pub(super) fn verify(&self, payload: &[u8], proof: &Authorization) -> Result<()> {
+        verify_with_key(payload, proof, &self.0)
+    }
+}
+
 // The vault, not SQLite, is the authority for one recovery admission.
 // Scope to the data directory and bind the receipt to the exact proof.
 // Never recreate a missing receipt during recovery.
