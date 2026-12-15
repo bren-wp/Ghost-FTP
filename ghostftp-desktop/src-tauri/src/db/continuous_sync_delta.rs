@@ -4,7 +4,9 @@
 //! original encoding. A delta references the exact authenticated predecessor;
 //! its proof uses the existing pair- and database-scoped redo domain.
 
-use super::{continuous_sync_json, Connection, ContinuousSyncRecord, ContinuousSyncRedo, Db, Result};
+use super::{
+    continuous_sync_json, Connection, ContinuousSyncRecord, ContinuousSyncRedo, Db, Result,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +107,10 @@ impl Db {
             let observation = observations
                 .get_mut(index)
                 .context("Compact continuous sync observation outside manifest")?;
-            anyhow::ensure!(!*observation, "Repeated compact continuous sync observation");
+            anyhow::ensure!(
+                !*observation,
+                "Repeated compact continuous sync observation"
+            );
             *observation = true;
         }
         let results = next
