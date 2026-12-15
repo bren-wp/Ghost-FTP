@@ -29,6 +29,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 mod continuous_sync_archive;
+mod continuous_sync_delta;
 
 /// A single bounded snapshot row, including its reservation from the same SQL read.
 pub(crate) struct DownloadRecoverySnapshot {
@@ -1168,6 +1169,10 @@ impl Db {
             let proof = proof.context("Oversized or missing continuous sync redo proof")?;
             let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
             crate::transfer::verify_sync_journal(&evidence, &proof)?;
+            drop(evidence);
+            if let Some(redo) = self.decode_compact_continuous_sync_redo(conn, pair_id, &payload)? {
+                return Ok(redo);
+            }
             let redo: ContinuousSyncRedo = serde_json::from_str(&payload)?;
             redo.next.validate()?;
             if let Some(old) = &redo.old_digest {
@@ -1194,6 +1199,7 @@ impl Db {
         );
         next.validate()?;
         self.validate_continuous_sync_archive_transition(conn, pair_id, row.as_ref(), next, false)?;
+        let compact = Self::encode_compact_continuous_sync_redo(row.as_ref(), next)?;
         let old_digest = row.map(|(_, digest)| digest);
         let redo = ContinuousSyncRedoRef { old_digest, next };
         // The first generation can have no predecessor digest. Reserve space
@@ -1205,8 +1211,13 @@ impl Db {
         } else {
             MAX_CONTINUOUS_SYNC_RECORD_BYTES - 128
         };
-        let payload =
+        // Keep the existing size/headroom contract for the reconstructed
+        // full record. Use a sparse delta only when it is actually smaller.
+        let full_payload =
             continuous_sync_json(&redo, limit).context("Serialize continuous sync redo")?;
+        let payload = compact
+            .filter(|payload| payload.len() < full_payload.len())
+            .unwrap_or(full_payload);
         let evidence = self.continuous_sync_redo_evidence(pair_id, &payload)?;
         let proof = crate::transfer::seal_sync_journal(&evidence)?;
         conn.execute(
@@ -4532,6 +4543,83 @@ mod tests {
                 &[true, true],
             )
             .is_err());
+        // Exercise both witness outcomes for a compact redo independently
+        // of the ordinary live copy-observation path below.
+        let compact_pair = "compact-pair";
+        let compact_intent = db
+            .begin_continuous_sync(compact_pair, &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        let mut compact_next = compact_intent.record.clone();
+        compact_next.copy_observations = Some(vec![false, true]);
+        compact_next.results = Some(ContinuousSyncResults {
+            copies: 1,
+            deletes: 0,
+        });
+        for armed in [false, true] {
+            {
+                let mut conn = db.conn.lock().unwrap();
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                db.prepare_continuous_sync_redo(
+                    &tx,
+                    compact_pair,
+                    Some(&compact_intent.record),
+                    &compact_next,
+                )
+                .unwrap();
+                let payload: String = tx
+                    .query_row(
+                        "SELECT payload FROM continuous_sync_redo WHERE pair_id = ?1",
+                        [compact_pair],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(payload.starts_with("{\"compact_v1\":"));
+                let redo = db
+                    .read_continuous_sync_redo(&tx, compact_pair)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(redo.next, compact_next);
+                assert!(payload.len() < serde_json::to_string(&redo).unwrap().len());
+                for invalid_indices in ["[1,1]", "[2]"] {
+                    let invalid = payload.replace("[1]", invalid_indices);
+                    assert_ne!(invalid, payload);
+                    assert!(db
+                        .decode_compact_continuous_sync_redo(&tx, compact_pair, &invalid)
+                        .is_err());
+                }
+                tx.commit().unwrap();
+            }
+            if armed {
+                let digest = db
+                    .continuous_sync_digest(
+                        compact_pair,
+                        &serde_json::to_string(&compact_next).unwrap(),
+                    )
+                    .unwrap();
+                db.write_sync_witness(&db.continuous_sync_account(compact_pair).unwrap(), &digest)
+                    .unwrap();
+            }
+            db.recover_continuous_sync(compact_pair).unwrap();
+            db.recover_continuous_sync(compact_pair).unwrap();
+            let conn = db.conn.lock().unwrap();
+            assert!(db
+                .read_continuous_sync_redo(&conn, compact_pair)
+                .unwrap()
+                .is_none());
+            let expected = if armed {
+                &compact_next
+            } else {
+                &compact_intent.record
+            };
+            assert_eq!(
+                db.read_continuous_sync(&conn, compact_pair)
+                    .unwrap()
+                    .as_ref(),
+                Some(expected)
+            );
+        }
         db.observe_continuous_sync_copies(&mut intent, &ids, &[false, true])
             .unwrap();
         assert!(db.verify_continuous_sync_admission(&intent).is_err());
