@@ -33,20 +33,18 @@ async fn hash_path_inner(
         Some(Session::Object(obj)) => hash_object(obj, path, expected).await,
         Some(Session::Ftp(ftp)) => hash_ftp(ftp, path, expected).await,
         Some(Session::Http(http)) => {
-            let response = http
-                .request(reqwest::Method::GET, http.url_for(path, false))
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await?;
-            hash_http_response(response, expected).await
+            hash_http_request(
+                http.request(reqwest::Method::GET, http.url_for(path, false)),
+                expected,
+            )
+            .await
         }
         Some(Session::Webdav(dav)) => {
-            let response = dav
-                .request(reqwest::Method::GET, dav.url_for(path, false))
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await?;
-            hash_http_response(response, expected).await
+            hash_http_request(
+                dav.request(reqwest::Method::GET, dav.url_for(path, false)),
+                expected,
+            )
+            .await
         }
         Some(Session::Dropbox(dbx)) => {
             let path = crate::remotefs::dropbox::dropbox_api_path(path);
@@ -220,13 +218,21 @@ async fn hash_object(
     hash.finish()
 }
 
+async fn hash_http_request(
+    request: reqwest::RequestBuilder,
+    expected: Option<u64>,
+) -> Result<String> {
+    let response = request
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await?;
+    hash_http_response(response, expected).await
+}
+
 /// Independently read a complete identity-encoded HTTP representation.
 /// The reviewed inventory size and declared wire length must agree whenever
 /// both exist. The stream is still counted and hashed through EOF.
-async fn hash_http_response(
-    response: reqwest::Response,
-    expected: Option<u64>,
-) -> Result<String> {
+async fn hash_http_response(response: reqwest::Response, expected: Option<u64>) -> Result<String> {
     use futures::StreamExt;
 
     let declared =
@@ -345,6 +351,26 @@ mod tests {
         assert!(hash_http_response(response, Some(2)).await.is_err());
         let response = loopback_response(RESPONSE).await;
         assert!(hash_http_response(response, Some(4)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_http_hash_distinguishes_same_size_and_checks_empty_objects() {
+        let response = loopback_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz",
+        )
+        .await;
+        assert_ne!(
+            hash_http_response(response, Some(3)).await.unwrap(),
+            format!("{:x}", Sha256::digest(b"abc"))
+        );
+        let response = loopback_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            hash_http_response(response, Some(0)).await.unwrap(),
+            format!("{:x}", Sha256::digest(b""))
+        );
     }
 
     #[tokio::test]
