@@ -182,7 +182,8 @@ impl Db {
         }
         match (&previous.copy_hashes, &next.copy_hashes) {
             (Some(old), Some(new)) => anyhow::ensure!(
-                old.iter().all(|(index, digest)| new.get(index) == Some(digest)),
+                old.iter()
+                    .all(|(index, digest)| new.get(index) == Some(digest)),
                 "Continuous sync content evidence regressed"
             ),
             (None, None) => {}

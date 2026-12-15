@@ -45,10 +45,7 @@ impl Db {
                 content_sha256,
             ))?);
         }
-        anyhow::ensure!(
-            content_sha256.is_none(),
-            "Unexpected legacy content digest"
-        );
+        anyhow::ensure!(content_sha256.is_none(), "Unexpected legacy content digest");
         Ok(serde_json::to_vec(&(
             "ghostftp-continuous-sync-operation-v1",
             self.recovery_scope()?,
@@ -85,7 +82,14 @@ impl Db {
             "INSERT INTO continuous_sync_operations
              (pair_id, generation, kind, op_index, proof, content_sha256)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![pair_id, record.generation, kind, index, proof, content_sha256],
+            rusqlite::params![
+                pair_id,
+                record.generation,
+                kind,
+                index,
+                proof,
+                content_sha256
+            ],
         )?;
         Ok(())
     }
