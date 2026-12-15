@@ -28,6 +28,8 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+mod continuous_sync_archive;
+
 /// A single bounded snapshot row, including its reservation from the same SQL read.
 pub(crate) struct DownloadRecoverySnapshot {
     pub(crate) id: String,
@@ -223,6 +225,15 @@ const MIGRATIONS: &[&str] = &[
         payload TEXT NOT NULL,
         proof TEXT NOT NULL
     ) WITHOUT ROWID;",
+    // v19 — append-only completed continuous-sync generations. The current
+    // witnessed record links to the digest of its immediate predecessor.
+    "CREATE TABLE continuous_sync_archive (
+        pair_id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        proof TEXT NOT NULL,
+        PRIMARY KEY (pair_id, digest)
+    ) WITHOUT ROWID;",
 ];
 
 /// Live execution token. Not deserializable from the UI or from disk.
@@ -260,6 +271,10 @@ struct ContinuousSyncRecord {
     // One fixed-position observation per copy; old records omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy_observations: Option<Vec<bool>>,
+    // The exact previous completed generation's digest. Omission preserves
+    // every earlier authenticated record and redo encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_generation_digest: Option<String>,
 }
 
 /// Acknowledgements refer to the exact authenticated manifest order.
@@ -331,6 +346,9 @@ impl ContinuousSyncRecord {
     fn validate(&self) -> Result<()> {
         uuid::Uuid::parse_str(&self.generation)?;
         crate::sync::three_way::validate_scope(&self.plan_digest)?;
+        if let Some(digest) = &self.previous_generation_digest {
+            crate::sync::three_way::validate_scope(digest)?;
+        }
         if let Some(manifest) = &self.manifest {
             anyhow::ensure!(
                 !manifest.profile_id.is_empty()
@@ -1071,20 +1089,26 @@ impl Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        row.map(|(payload, proof)| {
-            let payload =
-                payload.context("Oversized or missing continuous sync journal payload")?;
-            let proof = proof.context("Oversized or missing continuous sync journal proof")?;
-            let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
-            crate::transfer::verify_sync_journal(&evidence, &proof)?;
-            use sha2::{Digest, Sha256};
-            let digest = format!("{:x}", Sha256::digest(&evidence));
-            drop(evidence);
-            let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
-            record.validate()?;
-            Ok((record, digest))
-        })
-        .transpose()
+        row.map(|(payload, proof)| self.decode_continuous_sync_record(pair_id, payload, proof))
+            .transpose()
+    }
+
+    fn decode_continuous_sync_record(
+        &self,
+        pair_id: &str,
+        payload: Option<String>,
+        proof: Option<String>,
+    ) -> Result<(ContinuousSyncRecord, String)> {
+        let payload = payload.context("Oversized or missing continuous sync journal payload")?;
+        let proof = proof.context("Oversized or missing continuous sync journal proof")?;
+        let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
+        crate::transfer::verify_sync_journal(&evidence, &proof)?;
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&evidence));
+        drop(evidence);
+        let record: ContinuousSyncRecord = serde_json::from_str(&payload)?;
+        record.validate()?;
+        Ok((record, digest))
     }
 
     fn read_witnessed_continuous_sync_row(
@@ -1168,9 +1192,10 @@ impl Db {
             row.as_ref().map(|(record, _)| record) == expected,
             "Continuous sync predecessor changed"
         );
+        next.validate()?;
+        self.validate_continuous_sync_archive_transition(conn, pair_id, row.as_ref(), next, false)?;
         let old_digest = row.map(|(_, digest)| digest);
         let redo = ContinuousSyncRedoRef { old_digest, next };
-        next.validate()?;
         // The first generation can have no predecessor digest. Reserve space
         // for its completion redo, which must include that digest.
         let limit = if next.completed {
@@ -1197,13 +1222,25 @@ impl Db {
         pair_id: &str,
         redo: &ContinuousSyncRedo,
     ) -> Result<()> {
-        let actual = self
-            .read_continuous_sync_row(conn, pair_id)?
-            .map(|(_, digest)| digest);
+        let previous = self.read_continuous_sync_row(conn, pair_id)?;
         anyhow::ensure!(
-            actual == redo.old_digest,
+            previous.as_ref().map(|(_, digest)| digest) == redo.old_digest.as_ref(),
             "Continuous sync redo predecessor mismatch"
         );
+        self.validate_continuous_sync_archive_transition(
+            conn,
+            pair_id,
+            previous.as_ref(),
+            &redo.next,
+            true,
+        )?;
+        if let Some((record, digest)) = previous.as_ref() {
+            if record.generation != redo.next.generation
+                && redo.next.previous_generation_digest.as_ref() == Some(digest)
+            {
+                self.append_continuous_sync_archive(conn, pair_id, digest)?;
+            }
+        }
         let payload = continuous_sync_json(&redo.next, MAX_CONTINUOUS_SYNC_RECORD_BYTES)
             .context("Serialize continuous sync journal")?;
         let evidence = self.continuous_sync_evidence(pair_id, &payload)?;
@@ -1298,12 +1335,18 @@ impl Db {
     pub(crate) fn ensure_continuous_sync_idle(&self, pair_id: &str) -> Result<()> {
         self.recover_continuous_sync(pair_id)?;
         let conn = self.conn.lock().unwrap();
+        let record = self.read_continuous_sync(&conn, pair_id)?;
         anyhow::ensure!(
-            self.read_continuous_sync(&conn, pair_id)?
-                .is_none_or(|record| record.completed),
+            record.as_ref().is_none_or(|record| record.completed),
             "Interrupted folder sync requires recovery review; automatic replay is blocked"
         );
-        Ok(())
+        self.verify_continuous_sync_archive(
+            &conn,
+            pair_id,
+            record
+                .as_ref()
+                .and_then(|record| record.previous_generation_digest.as_deref()),
+        )
     }
 
     pub(crate) fn begin_continuous_sync(
@@ -1335,10 +1378,10 @@ impl Db {
         self.recover_continuous_sync(pair_id)?;
         let previous = {
             let conn = self.conn.lock().unwrap();
-            self.read_continuous_sync(&conn, pair_id)?
+            self.read_witnessed_continuous_sync_row(&conn, pair_id)?
         };
         anyhow::ensure!(
-            previous.as_ref().is_none_or(|record| record.completed),
+            previous.as_ref().is_none_or(|(record, _)| record.completed),
             "Previous continuous sync journal remains unresolved"
         );
         // Even a boolean JSON array consumes at least five bytes per entry.
@@ -1359,8 +1402,13 @@ impl Db {
             results: manifest.as_ref().map(|_| ContinuousSyncResults::default()),
             manifest,
             copy_observations,
+            previous_generation_digest: previous.as_ref().map(|(_, digest)| digest.clone()),
         };
-        self.persist_continuous_sync(pair_id, previous.as_ref(), &record)?;
+        self.persist_continuous_sync(
+            pair_id,
+            previous.as_ref().map(|(record, _)| record),
+            &record,
+        )?;
         Ok(ContinuousSyncIntent {
             pair_id: pair_id.to_string(),
             record,
@@ -4699,6 +4747,7 @@ mod tests {
             manifest: None,
             results: None,
             copy_observations: None,
+            previous_generation_digest: None,
         };
         {
             let conn = db.conn.lock().unwrap();
@@ -4827,6 +4876,115 @@ mod tests {
             crate::credentials::clear_recovery_test_vault();
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn continuous_sync_archive_recovers_and_rejects_missing_history() {
+        let root = std::env::temp_dir()
+            .join(format!("ghostftp-continuous-archive-{}", uuid::Uuid::new_v4()));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let path = root.join("ghostftp.db");
+        let pair = "archive-pair";
+        let db = Db::open(&path).unwrap();
+        let first = db
+            .begin_continuous_sync_record(pair, &"a".repeat(64), 0, None)
+            .unwrap();
+        db.complete_continuous_sync(first).unwrap();
+        let (previous, digest) = {
+            let conn = db.conn.lock().unwrap();
+            db.read_witnessed_continuous_sync_row(&conn, pair)
+                .unwrap()
+                .unwrap()
+        };
+        let next = ContinuousSyncRecord {
+            generation: uuid::Uuid::new_v4().to_string(),
+            completed: false,
+            previous_generation_digest: Some(digest.clone()),
+            ..previous.clone()
+        };
+        // A prepared but unwitnessed generation must not archive anything.
+        {
+            let conn = db.conn.lock().unwrap();
+            db.prepare_continuous_sync_redo(&conn, pair, Some(&previous), &next)
+                .unwrap();
+        }
+        db.recover_continuous_sync(pair).unwrap();
+        db.ensure_continuous_sync_idle(pair).unwrap();
+        // Once the vault authorizes the next record, recovery must atomically
+        // retain the exact old generation and install its successor.
+        {
+            let conn = db.conn.lock().unwrap();
+            db.prepare_continuous_sync_redo(&conn, pair, Some(&previous), &next)
+                .unwrap();
+        }
+        let next_digest = db
+            .continuous_sync_digest(pair, &serde_json::to_string(&next).unwrap())
+            .unwrap();
+        db.write_sync_witness(&db.continuous_sync_account(pair).unwrap(), &next_digest)
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        db.recover_continuous_sync(pair).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let recovered = db.read_continuous_sync(&conn, pair).unwrap().unwrap();
+            assert_eq!(recovered, next);
+            db.verify_continuous_sync_archive(&conn, pair, Some(&digest))
+                .unwrap();
+        }
+        db.complete_continuous_sync(ContinuousSyncIntent {
+            pair_id: pair.into(),
+            record: next,
+        })
+        .unwrap();
+        let third = db
+            .begin_continuous_sync_record(pair, &"b".repeat(64), 0, None)
+            .unwrap();
+        db.complete_continuous_sync(third).unwrap();
+        db.ensure_continuous_sync_idle(pair).unwrap();
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let count: u64 = tx
+                .query_row(
+                    "SELECT count(*) FROM continuous_sync_archive WHERE pair_id = ?1",
+                    [pair],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 2);
+            let current = db.read_continuous_sync(&tx, pair).unwrap().unwrap();
+            tx.execute(
+                "UPDATE continuous_sync_archive SET proof = 'tampered'
+                 WHERE pair_id = ?1 AND digest = ?2",
+                rusqlite::params![pair, digest],
+            )
+            .unwrap();
+            assert!(db
+                .verify_continuous_sync_archive(
+                    &tx,
+                    pair,
+                    current.previous_generation_digest.as_deref(),
+                )
+                .is_err());
+            tx.rollback().unwrap();
+        }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM continuous_sync_archive WHERE pair_id = ?1 AND digest = ?2",
+                rusqlite::params![pair, digest],
+            )
+            .unwrap();
+        assert!(db.ensure_continuous_sync_idle(pair).is_err());
+        assert!(db
+            .begin_continuous_sync_record(pair, &"c".repeat(64), 0, None)
+            .is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
