@@ -1722,6 +1722,12 @@ impl Db {
             .context("begin atomic SQLite sync inventory snapshot")?;
         if let Some(intent) = intent {
             self.verify_live_continuous_sync(&tx, intent)?;
+            // Reject missing or corrupted history before replacing the baseline.
+            self.verify_continuous_sync_archive(
+                &tx,
+                pair_id,
+                intent.record.previous_generation_digest.as_deref(),
+            )?;
         }
         tx.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])
             .context("replace old sync inventory")?;
@@ -4984,6 +4990,64 @@ mod tests {
         assert!(db
             .begin_continuous_sync_record(pair, &"c".repeat(64), 0, None)
             .is_err());
+        drop(db);
+        crate::credentials::clear_recovery_test_vault();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continuous_sync_baseline_rejects_missing_archive_history() {
+        use crate::sync::{SyncDirection, SyncPlan, SyncStrategy};
+
+        let root = std::env::temp_dir().join(format!(
+            "ghostftp-continuous-baseline-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::credentials::configure_recovery_test_vault(root.join("vault"), None);
+        let db = Db::open(&root.join("ghostftp.db")).unwrap();
+        let pair = "baseline-pair";
+        let plan = SyncPlan {
+            direction: SyncDirection::LocalToRemote,
+            strategy: SyncStrategy::Mirror,
+            local_root: "/local".into(),
+            remote_root: "/remote".into(),
+            copies: vec![],
+            deletes: vec![],
+            total_bytes: 0,
+            inventory_fingerprint: String::new(),
+            preview_session_id: None,
+        };
+        let empty = std::collections::BTreeMap::new();
+        let first = db
+            .begin_continuous_sync(pair, &"a".repeat(64), "profile", &plan)
+            .unwrap();
+        db.replace_continuous_sync_state_snapshot(&first, &empty, 1)
+            .unwrap();
+        db.complete_continuous_sync(first).unwrap();
+        db.upsert_sync_state(pair, "previous.txt", 1, 1, None, 1)
+            .unwrap();
+        let next = db
+            .begin_continuous_sync(pair, &"b".repeat(64), "profile", &plan)
+            .unwrap();
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM continuous_sync_archive WHERE pair_id = ?1",
+                    [pair],
+                )
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .replace_continuous_sync_state_snapshot(&next, &empty, 2)
+            .is_err());
+        assert!(db
+            .load_sync_state(pair)
+            .unwrap()
+            .contains_key("previous.txt"));
+        assert!(db.complete_continuous_sync(next).is_err());
         drop(db);
         crate::credentials::clear_recovery_test_vault();
         std::fs::remove_dir_all(root).unwrap();
