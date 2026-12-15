@@ -19,6 +19,7 @@ impl Db {
         conn: &Connection,
         pair_id: &str,
         head: Option<&str>,
+        active: Option<&ContinuousSyncRecord>,
     ) -> Result<()> {
         let count: u64 = conn.query_row(
             "SELECT count(*) FROM continuous_sync_archive WHERE pair_id = ?1",
@@ -27,6 +28,7 @@ impl Db {
         )?;
         let mut next = head.map(str::to_owned);
         let mut visited = 0u64;
+        let mut operation_generations = 0u64;
         while let Some(digest) = next {
             anyhow::ensure!(visited < count, "Continuous sync archive chain is invalid");
             crate::sync::three_way::validate_scope(&digest)?;
@@ -47,6 +49,7 @@ impl Db {
             );
             if record.operation_log == Some(1) {
                 self.verify_continuous_sync_operation_archive(conn, pair_id, &record, &digest)?;
+                operation_generations += 1;
             }
             next = record.previous_generation_digest;
             visited += 1;
@@ -55,6 +58,37 @@ impl Db {
             visited == count,
             "Unexpected continuous sync archive records"
         );
+        // Each verified operation generation has exactly one retained seed.
+        // Count the whole partition to reject detached or fabricated seeds.
+        let seed_count: u64 = conn.query_row(
+            "SELECT count(*) FROM continuous_sync_operation_seeds WHERE pair_id = ?1",
+            [pair_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            seed_count == operation_generations,
+            "Unexpected continuous sync operation archive seeds"
+        );
+
+        // Every receipt must belong to a verified archived generation or the
+        // authenticated active seed. Do not silently ignore detached receipts.
+        let active_generation = active
+            .filter(|record| record.operation_log == Some(1))
+            .map(|record| record.generation.as_str());
+        let orphan: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM continuous_sync_operations AS op
+                WHERE op.pair_id = ?1
+                  AND (?2 IS NULL OR op.generation != ?2)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM continuous_sync_operation_seeds AS seed
+                    WHERE seed.pair_id = op.pair_id AND seed.generation = op.generation
+                  )
+             )",
+            rusqlite::params![pair_id, active_generation],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!orphan, "Detached continuous sync operation receipt");
         Ok(())
     }
 
@@ -77,6 +111,7 @@ impl Db {
                         conn,
                         pair_id,
                         record.previous_generation_digest.as_deref(),
+                        Some(record),
                     )?;
                 }
                 return Ok(());
@@ -94,6 +129,7 @@ impl Db {
                 conn,
                 pair_id,
                 record.previous_generation_digest.as_deref(),
+                Some(record),
             )?;
         } else {
             self.validate_new_continuous_sync_operation_seed(conn, pair_id, next)?;
@@ -101,7 +137,7 @@ impl Db {
                 next.previous_generation_digest.is_none(),
                 "Initial continuous sync generation has an archive predecessor"
             );
-            self.verify_continuous_sync_archive(conn, pair_id, None)?;
+            self.verify_continuous_sync_archive(conn, pair_id, None, None)?;
         }
         Ok(())
     }

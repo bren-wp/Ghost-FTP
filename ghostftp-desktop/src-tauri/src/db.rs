@@ -1481,6 +1481,7 @@ impl Db {
             record
                 .as_ref()
                 .and_then(|record| record.previous_generation_digest.as_deref()),
+            record.as_ref(),
         )
     }
 
@@ -1863,6 +1864,7 @@ impl Db {
                 &tx,
                 pair_id,
                 intent.record.previous_generation_digest.as_deref(),
+                Some(&intent.record),
             )?;
         }
         tx.execute("DELETE FROM sync_state WHERE pair_id = ?1", [pair_id])
@@ -4991,7 +4993,7 @@ mod tests {
                 .unwrap();
             assert_eq!(seed, base_payload);
             let head = pending.record.previous_generation_digest.as_deref();
-            db.verify_continuous_sync_archive(&tx, "pair", head)
+            db.verify_continuous_sync_archive(&tx, "pair", head, Some(&pending.record))
                 .unwrap();
             tx.execute(
                 "DELETE FROM continuous_sync_operations
@@ -5000,7 +5002,7 @@ mod tests {
             )
             .unwrap();
             assert!(db
-                .verify_continuous_sync_archive(&tx, "pair", head)
+                .verify_continuous_sync_archive(&tx, "pair", head, Some(&pending.record))
                 .is_err());
             tx.rollback().unwrap();
 
@@ -5012,7 +5014,7 @@ mod tests {
             )
             .unwrap();
             assert!(db
-                .verify_continuous_sync_archive(&tx, "pair", head)
+                .verify_continuous_sync_archive(&tx, "pair", head, Some(&pending.record))
                 .is_err());
             tx.rollback().unwrap();
 
@@ -5026,6 +5028,35 @@ mod tests {
             .unwrap();
             assert!(db.read_continuous_sync(&tx, "pair").is_err());
             tx.rollback().unwrap();
+
+            let detached = uuid::Uuid::new_v4().to_string();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO continuous_sync_operations (pair_id, generation, kind, op_index, proof)
+                 SELECT pair_id, ?1, kind, op_index, proof FROM continuous_sync_operations
+                 WHERE pair_id = 'pair' AND generation = ?2 AND kind = 0 AND op_index = 1",
+                rusqlite::params![detached, completed_generation],
+            )
+            .unwrap();
+            assert!(db
+                .verify_continuous_sync_archive(&tx, "pair", head, Some(&pending.record))
+                .is_err());
+            tx.rollback().unwrap();
+
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO continuous_sync_operation_seeds (pair_id, generation, payload, proof)
+                 SELECT pair_id, ?1, payload, proof FROM continuous_sync_operation_seeds
+                 WHERE pair_id = 'pair' AND generation = ?2",
+                rusqlite::params![detached, completed_generation],
+            )
+            .unwrap();
+            assert!(db
+                .verify_continuous_sync_archive(&tx, "pair", head, Some(&pending.record))
+                .is_err());
+            tx.rollback().unwrap();
+            db.verify_continuous_sync_archive(&conn, "pair", head, Some(&pending.record))
+                .unwrap();
         }
         assert_ne!(pending.transfer_id(0).unwrap(), id);
         // No acknowledgement can be synthesized from a live token alone.
@@ -5422,7 +5453,7 @@ mod tests {
             let conn = db.conn.lock().unwrap();
             let recovered = db.read_continuous_sync(&conn, pair).unwrap().unwrap();
             assert_eq!(recovered, next);
-            db.verify_continuous_sync_archive(&conn, pair, Some(&digest))
+            db.verify_continuous_sync_archive(&conn, pair, Some(&digest), Some(&recovered))
                 .unwrap();
         }
         db.complete_continuous_sync(ContinuousSyncIntent {
@@ -5458,6 +5489,7 @@ mod tests {
                     &tx,
                     pair,
                     current.previous_generation_digest.as_deref(),
+                    Some(&current),
                 )
                 .is_err());
             tx.rollback().unwrap();
